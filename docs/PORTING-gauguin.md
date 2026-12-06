@@ -1,0 +1,60 @@
+# Porting ios-sweet to gauguin (Xiaomi Mi 10T Lite)
+
+Base: `dipa-studio/ios-sweet` @ 45263be (2026-10-23), cloned in `ios-sweet/`.
+
+> Paths like `backup/`, `dt/` and `device/` are local working folders (partition dumps, live DT); they are kept out of git on purpose.
+Device facts read over adb are in `device/` (2026-12-06).
+
+## Phone vs. sweet
+
+| | sweet (Redmi Note 10 Pro), the reference | gauguin (yours), read over adb |
+|---|---|---|
+| SoC | SM7150 (sm6150 platform), A76 + A55 | SM7250 family, platform `lito`, A77 (0xd0d) + A55 (0x805) |
+| RAM | 6/8 GB | ~5.3 GB visible (6 GB model) |
+| Panel | 1080x2400 | 1080x2400 ✅ same, so the iPhone X 1125x2436 centring trick carries over |
+| Touch | Goodix GT9896 over GENI SPI | **Novatek** `NVTCapacitiveTouchScreen`: new driver needed |
+| Keys | qpnp_pon + gpio-keys | qpnp_pon + gpio-keys (same kind; GPIO numbers differ) |
+| Haptics | n/a | aw8624 (optional, later) |
+| Storage | UFS | UFS; userdata = sda35 |
+| Slots | A-only | A-only (`slot_suffix` empty), dynamic partitions |
+| Android | 11/12 | MIUI 14, Android 12, kernel 4.19.113 |
+| Bootloader | unlocked | unlocked (`verifiedbootstate=orange`) |
+
+## Hardware-specific code to change
+
+Values below were **read from the phone's live device tree** (`dt/live.dts`, taken from `/sys/firmware/fdt`
+in Lineage recovery on 2026-12-06). The DT model is "Qualcomm Technologies, Inc. Gauguin", compatible `qcom,lagoon`
+(SM7225 / Snapdragon 750G, part of the lito family).
+
+| Where | Constant | sweet | **gauguin (verified)** | Change? |
+|---|---|---|---|---|
+| `shim/shim.c`, `mkadt.py` | GICD / GICR | 0x17a00000 / 0x17a60000 (+0x100000) | 0x17a00000 / 0x17a60000 (+0x100000), stride 0x20000 | same |
+| `shim/ufs.c`, `mkadt.py` | UFS host | 0x01d84000 +0x3000 | 0x01d84000 +0x3000; PHY at 0x01d87000 | same base; check PHY init |
+| `shim/shim.c` | PSHOLD | 0x0c264000 | 0x0c264000 | same |
+| `shim/shim.c` | IMEM restart_reason | 0x146aa65c | 0x146aa000 + 0x65c = 0x146aa65c | same |
+| `console.h`, `mmu.h`, patches 0010/0012, `mkadt.py` | FB (cont_splash) | 0x9c000000 +0x1700000 | **0xa0000000 +0x2300000** | **change** |
+| patch 0010 | early-FB end marker | `0x9c000000 + 2368*4320` | recompute from 0xa0000000 and the real stride | **change** |
+| `mkadt.py` | RAM banks | 2G low + 0x1_00000000 +0xfcc00000 | 0x80000000 +0x3cc00000, 0xc0000000 +0x40000000, **0x1_00000000 +0x1_00000000** | **change** |
+| `mkadt.py` | PHYS_BASE / MEM_SIZE | 0xb0000000 / 0x4d000000 | low region is fragmented (modem ends 0x9b000000, splash 0xa0000000-0xa2400000, disp_rdump 0xac000000-0xad000000, removed_region 0xc0000000-0xc7b00000). Candidates: 0xc7b00000-0x100000000 (~904 MB), or put XNU in the clean 4 GB high bank (`--highmem`) | **change** |
+| `mkadt.py`, patch 0078 | CPUs | 8 cores, MPIDR 0x000-0x700 | 8 cores, MPIDR 0x000-0x700 (6x A55 + 2x A77) | same layout |
+| patch 0017 | arch timer | 19.2 MHz | 19.2 MHz (0x124f800), PPIs 1/2/3/0 | same |
+| patch 0072 | DWC3 | 0x0a600000 | 0x0a600000 (`qcom,dwc-usb3-msm`), GDSC 0x0011a004 | same |
+| patch 0072 | USB2 PHY | QUSB2 at 0x088e2000 | **QUSB2 v2 at 0x088e3000** (`qcom,qusb2phy-v2`), also touches 0x0780268, 0x088e7014, 0x088e2000 | **change address; check v2 tuning registers** |
+| patches 0060/0063 | touch | Goodix GT9896, I2C-style addr 0x5d over GENI | **Novatek NT36xxx over SPI**: `qupv3_se0_spi` at 0x00880000, CS 0, 10 MHz; reset GPIO 21, IRQ GPIO 22 (phandle 0x17, presumably TLMM; check); swrst-n8 0x3f0fe, spi-rd-fast 0x3f310 | **rewrite** (protocol from Xiaomi's `nt36xxx` driver) |
+| patch 0062 | battery / PMIC | PM6150 | PM7250B (`pm7250b_pdphy` etc.) | **change** |
+| patch 0059/0061 | panel | 1080x2400 | 1080x2400 | same |
+
+Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the root image) should carry over unchanged.
+
+## Steps
+
+1. ✅ **Backed up** (2026-12-06, `backup/`, each one SHA256-checked against the phone): persist, modemst1, modemst2, fsg, fsc, boot, dtbo,
+   vbmeta, vbmeta_system, recovery, abl, xbl, tz, devcfg. Taken with LineageOS 24.0 recovery (20261202) started by `fastboot boot`;
+   official TWRP 3.5.2 does not work on this firmware. **`userdata` (your own files) is NOT backed up.**
+2. ✅ **Device tree**: `dt/live.dtb` / `dt/live.dts`; stock boot unpacked in `dt/stock_boot_unpacked/`. (Originally: Either pull `boot`/`dtbo` in step 1 and run `tools/unpack_bootv2.py` plus `dtc -I dtb -O dts`,
+   or extract them from Xiaomi's official V14.0.4.0.SJSEUXM fastboot ROM. Also clone Xiaomi's gauguin kernel source (MiCode `Xiaomi_Kernel_OpenSource`) for the Novatek and USB PHY drivers.)
+3. Fill in the table above from the DTS. Fork ios-sweet to `ios-gauguin` and turn the constants into a per-device header.
+4. **First boot target: shim only.** `fastboot boot` the shim and get text on the framebuffer. This proves FB_BASE, the MMU and GIC are right. It is non-destructive and nothing is flashed.
+5. XNU to the panic screen (ADT memory map, CPUs, timer). Still non-destructive: use the mockfs ramdisk root (patches 0021/0022/0024) before touching userdata.
+6. UFS root on `userdata`. **This erases Android user data**, so do it only after step 1, and only when you confirm it.
+7. USB networking/log (new PHY), then display power, keys, Novatek touch, battery.
