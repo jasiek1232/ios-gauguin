@@ -84,5 +84,13 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
    0x1_00000000 bank for the kernel's text and its "Darwin Kernel Version" string) finds nothing after
    Power+VolDown -> fastboot, not even the kernel image. (First version matched its own needles in fastboot's
    download buffer at ~0x19c7de100; needles are now stored XOR'd.)
-6. UFS root on `userdata`. **This erases Android user data**, so do it only after step 1, and only when you confirm it.
+   **Hang found and fixed:** patch 0082 (`sweethang=N`, dumps every kernel_task thread from a thread call) showed the
+   boot thread (tid 101) in `lck_mtx_sleep` on `_max_cpus_initialized`, i.e. `ml_wait_max_cpus()`: no CPU driver had
+   called `ml_set_max_cpus()`. The CPU driver (0018) and AppleKeyStore (0038) match `IONameMatch 'qcom,kryo470'`, and the
+   gauguin ADT only said `qcom,kryo570`. Fix (mkadt ca0e0ae): CPU compatible `qcom,kryo570|qcom,kryo470|ARM,v8`.
+   **Result (2026-12-06 19:49): kernel init complete, waiting for root.** Skywalk self-tests PASSED, `bsd_autoconf:
+   calling kminit`, ifnet lo0/gif0/stf0, then `Waiting on <dict>IOProviderClass IOMedia, Content Apple_HFS</dict>` and
+   `Failed to write boot-picker-bringup-reason to NVRAM` (expected, no NVRAM). Same point as sweet's 0020 milestone.
+   Kernel: Actions run 47686171644 (with 0082), ADT `--highmem --device gauguin`.
+6. **Next:** UFS root on `userdata`. **This erases Android user data**, so do it only after step 1, and only when you confirm it.
 7. USB networking/log (new PHY), then display power, keys, Novatek touch, battery.
