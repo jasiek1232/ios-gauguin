@@ -129,22 +129,19 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      rising edge, not routed to the GIC). Blind 8 ms polling read half-updated frames (stray points).
    - Bring-up in the shim first (`PROBE=touch ./build.sh FW.bin`: firmware as the ramdisk, draws touches);
      the XNU driver is the same code. ADT 152 KB with the firmware.
-8. **USB (blocked, 2026-12-06).** `sweetusb=1` (default, report only) is safe; `sweetusb=2` does not work yet.
-   - GCC (lagoon offsets, patch 0084): GDSC 0x1a004 on, every USB branch on; DWC3 v3.30a readable, left
-     halted by ABL with its event buffer at 0xfdc3d000.
-   - The gadget start dies at the **first USB DMA** (ep0 setup TRB fetch; steps logged by 0085,
-     `sweetusbdelay=`/`sweetusbstep=` + `ufslogsecs=1`). Kernel RAM above 4 GiB: SoC reset. ABL's own
-     pages (0086-0089, `sweetusbdma=`): no reset, but the DMA never completes and the CPU stalls on the
-     next DWC3 register read; the phone resets ~1 min later.
-   - USB is behind apps_smmu (DT `iommus = <&apps_smmu 0x540 0>`, `qcom,iommu-dma = "atomic"`,
-     `qcom,skip-init`). UFS has no `iommus`, which is why its DMA works. ABL's TRBs/events are still at
-     the same PAs (0xfdc39010/0xfdc3a020/0xfdc3b030/0xfdc3c000, events 0xfdc3d000; data at 0xfdc3e000,
-     0xfec3e000, 0xffc3e000, 0xffc42000), so ABL's mapping was identity.
-   - **Any read of the SMMU (0x15000000) hangs** (shim `PROBE=usb`), even after an RPMh active vote for
-     SH2 (the TCU's BCM, cmd-db 0x5000c), SH0 and MC0 (TCS 0, completed). The SMMU's own bus path
-     (SN10 -> CN0) is the one the CPU already uses for DWC3. Most likely the hypervisor owns the SMMU
-     and USB's context was torn down when ABL exited. Open: how Linux on lagoon gets the SMMU
-     (hyp SCM calls?), or another way to put SID 0x540 in bypass.
-   - Probe tools: shim `PROBE=usb` (cmd-db lookup, RSC TCS dump, one BCM vote, SMMU walk).
-9. **Next:** power/volume keys (PM7250B PON + GPIO), display power, battery; USB when the SMMU question
-   is answered.
+8. **USB works (patch 0090, 2026-12-07).** Boot with `sweetusb=2`; on the PC `tools/sweet-usbnet.sh LOG`
+   (sudo; 192.168.7.1 <-> phone 192.168.7.2, live log on udp/5140). Enumerates as "Sweet iOS (USB
+   Ethernet)" ~70 s after boot (20 s `sweetusbdelay` + `sweetusbstep` pauses; `sweetusbstep=0` skips them);
+   ping ~1-4 ms. Under VMware the device is passed to the VM automatically.
+   - GCC (lagoon offsets, patch 0084): GDSC 0x1a004, USB branches on; DWC3 v3.30a left halted by ABL.
+   - **Cause of the hang:** USB (SID 0x540) is behind apps_smmu, which is enabled with unmatched
+     streams faulting (sCR0 0x00200406, USFCFG). ABL removes USB's SMR on exit, so every USB DMA
+     faulted: SoC reset or a stalled controller (0085-0089 narrowed it down; UFS has no `iommus`).
+   - **Fix (0090):** a free SMR for SID 0x540 pointing at the last context bank (62) with CBAR =
+     S1-translate/S2-bypass and SCTLR.M = 0 (IOVA == PA). The hypervisor mediating the global registers
+     turns S2CR "bypass" into "fault" (as Linux arm-smmu-qcom.c describes), so plain bypass does not work.
+     Read the TCU (0x15182018) and a TBU first: a first access straight to GR0 hung once.
+     SMMU: 71 SMRs, 63 banks, 4 KiB pages, banks at +0x80000.
+   - With the bypass, DMA buffers are back in kernel RAM; `sweetusbdma=` still selects ABL's low pages.
+   - Probe tools: shim `PROBE=usb` (cmd-db lookup, RSC TCS dump, BCM vote, SMMU regions/walk, bypass).
+9. **Next:** power/volume keys (PM7250B PON + GPIO), display power, battery.
