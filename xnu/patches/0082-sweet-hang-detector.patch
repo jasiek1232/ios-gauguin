@@ -12,22 +12,39 @@
  
  #include <sys/errno.h>
  #include <sys/kdebug.h>
-@@ -1847,6 +1852,67 @@
+@@ -1847,6 +1852,88 @@
  	__builtin_unreachable();
  }
  
 +#if defined(SWEET)
 +/*
 + * Hang detector, boot-arg sweethang=N (seconds, default off): N seconds after
-+ * the first timer interrupt, panic from the timer interrupt and report what
-+ * the interrupted CPU was running (PC, LR and a frame-pointer backtrace, all
-+ * unslid) plus how many timer interrupts arrived. No panic at all means the
-+ * timer interrupts themselves stopped.
++ * the first timer interrupt on CPU0, print what the interrupted CPU was
++ * running and one line per kernel_task thread (id, state, wait event,
++ * continuation, saved return addresses), then let the kernel carry on. No
++ * output at all means the timer interrupts themselves stopped.
++ * Addresses are printed as their low 32 bits (kernel image: 0xfffffe00xxxxxxxx).
 + */
++static void
++sweet_hang_bt(uint64_t fp, uint32_t *out, int n)
++{
++	for (int i = 0; i < n && fp != 0 && (fp & 0xf) == 0; i++) {
++		uint64_t frame[2];      /* saved fp, return address */
++		if (ml_nofault_copy((vm_offset_t)fp, (vm_offset_t)frame, sizeof(frame)) != sizeof(frame)) {
++			break;
++		}
++		out[i] = (uint32_t)frame[1];
++		if (frame[0] <= fp) {
++			break;
++		}
++		fp = frame[0];
++	}
++}
++
 +static void
 +sweet_hang_check(arm_saved_state_t *state)
 +{
-+	static int armed;               /* 0 = boot-arg not read yet, 1 = armed, -1 = off or fired */
++	static int armed;               /* 0 = boot-arg not read yet, 1 = armed, -1 = off or done */
 +	static uint64_t deadline;
 +	static uint32_t ticks;
 +
@@ -52,35 +69,39 @@
 +	}
 +	armed = -1;
 +
-+	uint64_t bt[10] = { 0 };
-+	uint64_t fp = get_saved_state_fp(state);
 +	bool user = PSR64_IS_USER(get_saved_state_cpsr(state));
-+	for (int i = 0; !user && i < 10 && fp != 0 && (fp & 0xf) == 0; i++) {
-+		uint64_t frame[2];      /* saved fp, return address */
-+		if (ml_nofault_copy((vm_offset_t)fp, (vm_offset_t)frame, sizeof(frame)) != sizeof(frame)) {
-+			break;
-+		}
-+		bt[i] = (uint64_t)VM_KERNEL_UNSLIDE(frame[1]);
-+		if (frame[0] <= fp) {
-+			break;
-+		}
-+		fp = frame[0];
-+	}
-+	panic("sweethang: %u timer irqs, %s pc=0x%llx lr=0x%llx thread=%p\n"
-+	    "bt %llx %llx %llx %llx %llx\n"
-+	    "bt %llx %llx %llx %llx %llx",
++	printf("SWEETHANG: %u timer irqs, %s pc=%x lr=%x cur=%llx slide=%lx\n",
 +	    ticks, user ? "user" : "kernel",
-+	    user ? get_saved_state_pc(state) : (uint64_t)VM_KERNEL_UNSLIDE(get_saved_state_pc(state)),
-+	    user ? get_saved_state_lr(state) : (uint64_t)VM_KERNEL_UNSLIDE(get_saved_state_lr(state)),
-+	    current_thread(),
-+	    bt[0], bt[1], bt[2], bt[3], bt[4], bt[5], bt[6], bt[7], bt[8], bt[9]);
++	    (uint32_t)get_saved_state_pc(state), (uint32_t)get_saved_state_lr(state),
++	    (uint64_t)current_thread()->thread_id, (unsigned long)vm_kernel_slide);
++
++	thread_t th;
++	int n = 0;
++	queue_iterate(&kernel_task->threads, th, thread_t, task_threads) {
++		uint32_t bt[5] = { 0 };
++		uint32_t lr = 0;
++		if (th->kernel_stack != 0 && th != current_thread()) {
++			arm_kernel_saved_state_t *ss = &thread_get_kernel_state(th)->machine.ss;
++			lr = (uint32_t)ss->lr;
++			sweet_hang_bt(ss->fp, bt, 5);
++		}
++		printf("SH %llu s=%x w=%llx c=%x lr=%x bt %x %x %x %x %x\n",
++		    (unsigned long long)th->thread_id, th->state,
++		    (unsigned long long)(th->wait_event & 0xffffffffffULL),
++		    (uint32_t)(uintptr_t)th->continuation, lr,
++		    bt[0], bt[1], bt[2], bt[3], bt[4]);
++		if (++n >= 40) {
++			break;
++		}
++	}
++	printf("SWEETHANG: %d threads listed\n", n);
 +}
 +#endif /* SWEET */
 +
  void
  sleh_irq(arm_saved_state_t *state)
  {
-@@ -1874,6 +1940,7 @@
+@@ -1874,6 +1961,7 @@
  		rtclock_intr(TRUE);
  		INTERRUPT_MASKED_DEBUG_END();
  		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
