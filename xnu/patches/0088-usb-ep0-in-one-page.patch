@@ -1,0 +1,39 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -298,19 +298,23 @@
+ #define TRBCTL_STATUS3  (4u << 4)
+ #define TRBCTL_DATA     (5u << 4)
+ 
+-/* DMA area layout */
+-#define UD_EVT          0x0000          /* event buffer, 4 KiB */
+-#define UD_EVT_SIZE     0x1000
+-#define UD_TRB_OUT      0x1000          /* ep0 OUT TRB */
+-#define UD_TRB_IN       0x1010          /* ep0 IN TRB */
+-#define UD_TRB_RX       0x1020          /* ep1 OUT (bulk, host -> phone) */
+-#define UD_TRB_TX       0x1030          /* ep1 IN (bulk, phone -> host) */
+-#define UD_TRB_INT      0x1050          /* ep2 IN (interrupt, notifications) */
+-#define UD_SETUP        0x1040          /* 8-byte setup packet */
+-#define UD_DATA         0x1100          /* ep0 data stage, 512 bytes */
+-#define UD_NOTIFY       0x1300          /* 16-byte notification */
+-#define UD_RX           0x2000          /* one received frame */
+-#define UD_TX           0x2800          /* one frame to send */
++/*
++ * DMA area layout. Everything endpoint 0 needs is in the first 4 KiB page
++ * (on gauguin only pages ABL mapped in apps_smmu may be reachable, and its
++ * event buffer page is the one known one); bulk frames follow.
++ */
++#define UD_EVT          0x0000          /* event buffer, 2 KiB */
++#define UD_EVT_SIZE     0x0800
++#define UD_TRB_OUT      0x0800          /* ep0 OUT TRB */
++#define UD_TRB_IN       0x0810          /* ep0 IN TRB */
++#define UD_TRB_RX       0x0820          /* ep1 OUT (bulk, host -> phone) */
++#define UD_TRB_TX       0x0830          /* ep1 IN (bulk, phone -> host) */
++#define UD_TRB_INT      0x0850          /* ep2 IN (interrupt, notifications) */
++#define UD_SETUP        0x0840          /* 8-byte setup packet */
++#define UD_DATA         0x0900          /* ep0 data stage, 512 bytes */
++#define UD_NOTIFY       0x0b00          /* 16-byte notification */
++#define UD_RX           0x1000          /* one received frame */
++#define UD_TX           0x1800          /* one frame to send */
+ #define UD_FRAME_MAX    0x800
+ #define UD_SIZE         0x4000
+ 
