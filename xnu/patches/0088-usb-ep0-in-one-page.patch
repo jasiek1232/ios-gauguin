@@ -37,3 +37,16 @@
  #define UD_FRAME_MAX    0x800
  #define UD_SIZE         0x4000
  
+@@ -1002,6 +1006,12 @@
+ 	printf("SWEET USB: DMA at 0x%llx\n", ud.dma_pa);
+ 	ud_step("create network interface");
+ 	ud_if_create();
++	/* What ABL left in the endpoint command parameters (StartTransfer:
++	 * PAR0/PAR1 = TRB address hi/lo), i.e. DMA pages ABL itself used. */
++	for (int ep = 0; ep < 4; ep++) {
++		printf("SWEET USB: ABL ep%d DEPCMD 0x%08x PAR0 0x%08x PAR1 0x%08x PAR2 0x%08x\n", ep,
++		    dwc_rd(DEPCMD(ep)), dwc_rd(DEPCMDPAR0(ep)), dwc_rd(DEPCMDPAR1(ep)), dwc_rd(DEPCMDPAR2(ep)));
++	}
+ 	ud_step("DCTL soft reset");
+ 
+ 	/* Device controller soft reset (PHY and global setup stay as ABL left them). */
