@@ -2,7 +2,8 @@
 """Build the minimal Apple Device Tree that the SWEET xnu needs to boot.
 
 Only what the early boot path actually reads (see NOTES.md); every MMIO
-address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem]
+address comes from the device's live FDT. Usage:
+  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--device sweet|gauguin]
 """
 import hashlib, os, struct, sys
 
@@ -34,6 +35,29 @@ FB_W, FB_H, FB_STRIDE = 1080, 2400, 1080 * 4
 # Internal UFS host (ufshc@1d84000 "ufs_mem"); QEMU virt has none
 UFS, UFS_SIZE = 0x01d84000, 0x3000
 TIMEBASE = 19200000
+
+# Per-device overrides of the sweet values above (live FDT of each device).
+DEVICES = {
+    'sweet': {},
+    # Xiaomi Mi 10T Lite (gauguin), SM7225 "lagoon". Memory node:
+    # <0x80000000 0x3cc00000>, <0xc0000000 0x40000000>, <0x1_00000000 0x1_00000000>.
+    # Low RAM is full of carve-outs (modem up to 0x9b000000, splash at
+    # 0xa0000000, disp_rdump 0xac000000, removed_region 0xc0000000-0xc7b00000),
+    # so the low option is the tail of the second bank; --highmem is preferred.
+    'gauguin': {
+        'PHYS_BASE': 0xc7b00000, 'MEM_SIZE': 0x38500000,
+        'HIGH_PHYS_BASE': 0x100000000, 'HIGH_MEM_SIZE': 0xff000000,
+        'FB': 0xa0000000, 'FB_SIZE': 0x2300000,
+        'COMPATIBLE': ('xiaomi,gauguin', 'qcom,sm7225'),
+        'CPU_COMPATIBLE': 'qcom,kryo570',
+        'CPU_FREQ': (1804800000, 2208000000),  # A55 / A77, descriptive only
+    },
+}
+DEVICE = 'sweet'
+
+
+def dev(key, default):
+    return DEVICES[DEVICE].get(key, default)
 VTIMER_INTID = 19
 # QEMU virt (-M virt,gic-version=3 -cpu cortex-a76): GICD/GICR and the generic timer's CNTFRQ
 QEMU_GICD, QEMU_GICR, QEMU_TIMEBASE = 0x08000000, 0x080a0000, 62500000
@@ -76,7 +100,10 @@ def node(name, props=(), children=()):
 
 def build(seed=None, qemu=False, highmem=False):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
-    phys_base, mem_size = (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else (PHYS_BASE, MEM_SIZE)
+    phys_base, mem_size = ((dev('HIGH_PHYS_BASE', HIGH_PHYS_BASE), dev('HIGH_MEM_SIZE', HIGH_MEM_SIZE)) if highmem
+                           else (dev('PHYS_BASE', PHYS_BASE), dev('MEM_SIZE', MEM_SIZE)))
+    fb, fb_size = dev('FB', FB), dev('FB_SIZE', FB_SIZE)
+    little_hz, big_hz = dev('CPU_FREQ', (1804800000, 2304000000))
     # Carve the panic log off the top so the kernel never allocates over it.
     panic_base = phys_base + mem_size - PANIC_LOG_SIZE
     mem_size -= PANIC_LOG_SIZE
@@ -138,7 +165,7 @@ def build(seed=None, qemu=False, highmem=False):
         cpu_nodes.append(node(f'cpu{core}', [
             ph(),
             ('device_type', cstr('cpu')),
-            ('compatible', cstr('qcom,kryo470') + cstr('ARM,v8')),
+            ('compatible', cstr(dev('CPU_COMPATIBLE', 'qcom,kryo470')) + cstr('ARM,v8')),
             ('reg', u32(core << 8)),  # actual MPIDR Aff1:Aff0, NOT logical ID
             ('cpu-id', u32(core)),   # descriptive: XNU assigns IDs by DT order
             ('cluster-id', u32(0)),  # descriptive; see ml_parse_cpu_topology
@@ -149,7 +176,7 @@ def build(seed=None, qemu=False, highmem=False):
             ('l3-cache-id', u32(0)),     # shared L3
             ('state', cstr('running' if core == 0 else 'stopped')),
             ('timebase-frequency', u32(timebase)),
-            ('clock-frequency', u32(2304000000 if core >= 6 else 1804800000)),
+            ('clock-frequency', u32(big_hz if core >= 6 else little_hz)),
             ('bus-frequency', u32(100000000)),
             ('memory-frequency', u32(1866000000)),
             ('peripheral-frequency', u32(timebase)),
@@ -191,7 +218,7 @@ def build(seed=None, qemu=False, highmem=False):
 
     fbcon = node('sweet-fbcon', [
         ph(),
-        ('reg', u64(FB, FB_SIZE)),
+        ('reg', u64(fb, fb_size)),
         ('width', u32(FB_W)),
         ('height', u32(FB_H)),
         ('stride', u32(FB_STRIDE)),
@@ -228,10 +255,12 @@ def build(seed=None, qemu=False, highmem=False):
 
     # Identity of the iPhone X whose userland runs here: compatible[0] is
     # hw.model/hw.target (D22AP), model is hw.machine/hw.product
-    # (iPhone10,3). 'xiaomi,sweet' stays for SweetPlatformExpert matching.
+    # (iPhone10,3). 'xiaomi,sweet' stays for SweetPlatformExpert matching on
+    # every device; other devices add their own names in front of it.
+    soc = [cstr(c) for c in dev('COMPATIBLE', ())] + [cstr('xiaomi,sweet'), cstr('qcom,sm7150')]
     return node('device-tree', [
         ph(),
-        ('compatible', cstr('D22AP') + cstr('iPhone10,3') + cstr('xiaomi,sweet') + cstr('qcom,sm7150') + cstr('AppleARM')),
+        ('compatible', cstr('D22AP') + cstr('iPhone10,3') + b''.join(soc) + cstr('AppleARM')),
         ('model', cstr('iPhone10,3')),
         ('target-type', cstr('D22')),
         ('target-sub-type', cstr('D22AP')),
@@ -242,6 +271,10 @@ def build(seed=None, qemu=False, highmem=False):
 
 
 if __name__ == '__main__':
+    if '--device' in sys.argv:
+        DEVICE = sys.argv[sys.argv.index('--device') + 1]
+        if DEVICE not in DEVICES:
+            raise SystemExit(f'unknown --device {DEVICE} ({", ".join(DEVICES)})')
     root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
