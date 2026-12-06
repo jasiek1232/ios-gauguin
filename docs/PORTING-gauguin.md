@@ -12,7 +12,7 @@ Device facts read over adb are in `device/` (2026-12-06).
 | SoC | SM7150 (sm6150 platform), A76 + A55 | SM7250 family, platform `lito`, A77 (0xd0d) + A55 (0x805) |
 | RAM | 6/8 GB | ~5.3 GB visible (6 GB model) |
 | Panel | 1080x2400 | 1080x2400 ✅ same, so the iPhone X 1125x2436 centring trick carries over |
-| Touch | Goodix GT9896 over GENI SPI | **Novatek** `NVTCapacitiveTouchScreen`: new driver needed |
+| Touch | Goodix GT9896 / Focaltech over GENI I2C | **Novatek NT36672C** over GENI SPI: patch 0083 ✅ |
 | Keys | qpnp_pon + gpio-keys | qpnp_pon + gpio-keys (same kind; GPIO numbers differ) |
 | Haptics | n/a | aw8624 (optional, later) |
 | Storage | UFS | UFS; userdata = sda35 |
@@ -109,5 +109,25 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      fresh root needs ~30+ minutes in total before SpringBoard draws.
    Logs are read with `tools/sweet-log-pull.sh` from Lineage recovery (`fastboot boot`, ADB on); `logs/` stays out of git.
    Expected noise: bluetoothd and fairplayd.H2 relaunch in a loop, driverkitd killed once.
-7. **Next:** input (power/volume keys via PM7250B PON + GPIO, Novatek NT36xxx touch on qupv3_se0_spi), then USB
-   networking/log (QUSB2 v2 PHY at 0x088e3000), display power, battery.
+7. ✅ **Touch works in iOS (2026-12-06), patch 0083.** Novatek NT36672C (TDDI) on QUPv3 wrap0 SE0 (0x880000) as
+   SPI master: CS0, mode 0, 8-bit, 9.6 MHz (19.2 MHz DFS level 0 / 2), polled FIFO mode; pins gpio0-3 = qup00
+   (mux 2,2,1,1), reset gpio21, IRQ gpio22. GCC votes 0x52000 bits 6-10; m_ahb/s_ahb are hardware-gated (HW_CTL),
+   so their CLK_OFF bit is not checked.
+   - Chip id (page 0x1f600, offset 0x4e after a bootloader reset): `0c 00 00 72 66 03` = Xiaomi trim row
+     `0C xx xx 72 66 03` -> **NT36675 register map, hw_crc 2** (EVENT_BUF 0x22d00, BOOT_RDY 0x3f10d, ILM/DLM
+     DES 0x3f128/0x3f12c, LEN 0x3f118/0x3f130, golden CRC 0x3f100/0x3f104, BLD_CRC_EN 0x3f30e).
+   - No flash: the firmware is uploaded at every start. Xiaomi built it into the stock kernel
+     (`CONFIG_EXTRA_FIRMWARE`: `novatek_nt36672c_j17_fw01.bin` Tianma, `fw02.bin` CSOT; this panel, "42 02 0b",
+     is CSOT -> fw02 v0x12). Extracted from the stock boot.img kernel through its `.rela.dyn` (built-in firmware
+     table pointers are relocations), kept in `research/touch-fw/` (not in git). `mkadt.py --touch-fw FW` puts
+     it into ADT `/gauguin-touch` "firmware"; `bsd/dev/gauguin_touch.c` reads it from there.
+   - Download as in the vendor hw_crc path: bootloader reset, write ILM/DLM/header in 63 KiB bursts (size+1
+     bytes), **skip size-0 reserved partitions** (writing them put 0x00 over ILM byte 0: crc flag 0x05),
+     program the two CRC banks, enable BLD CRC, clear 0x60 / write 0x50=0xae, BOOT_RDY=1, wait for state
+     0xa0..0xaf. FW info: ver 0x12, 1080x2400 = panel pixels (no scaling).
+   - Reports: 65 bytes from EVENT_BUF per rising edge of gpio22, latched by the TLMM (intr_cfg RAW_STATUS_EN,
+     rising edge, not routed to the GIC). Blind 8 ms polling read half-updated frames (stray points).
+   - Bring-up in the shim first (`PROBE=touch ./build.sh FW.bin`: firmware as the ramdisk, draws touches);
+     the XNU driver is the same code. ADT 152 KB with the firmware.
+8. **Next:** power/volume keys (PM7250B PON + GPIO), then USB networking/log (QUSB2 v2 PHY at 0x088e3000),
+   display power, battery.
