@@ -70,6 +70,13 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
    - Known issue: the "reset to bootloader" path (IMEM restart_reason 0x77665500, then PSCI SYSTEM_RESET) boots MIUI
      on gauguin instead of fastboot. Use Power + Volume Down for now.
    Next: step 5 (ADT for gauguin in `tools/mkadt.py`, then an XNU build on Actions).
-5. XNU to the panic screen (ADT memory map, CPUs, timer). Still non-destructive: use the mockfs ramdisk root (patches 0021/0022/0024) before touching userdata.
+5. ✅ **XNU boots on gauguin (2026-12-06)**, from RAM, no root, UFS read-only. Kernel from Actions run 47676070861
+   (`device=gauguin`, macos-15 / Xcode 16), `mkadt.py --highmem --device gauguin` (RAM 0x1_00000000 +0xfef00000),
+   boot-args `debug=0xc serial=3 cpus=1 keepsyms=1 -enable_kprintf_spam -noprogress wdt=-1 sweetusb=0 sweetkeys=0 sweettouch=0`.
+   Seen on screen: "iBoot version: sweet-shim", VM bootstrap / zone_init on the high bank, SWEET PRNG/pthread/AMFI,
+   platform expert registered (via xiaomi,sweet), AKS/WDT/SURF/HID stand-ins, battery static fallback, and
+   "SWEET FB: AppleCLCD 1080x2400 stride 4320 at 0xa0000000 ... presented as 1125x2436".
+   The persistent console log (0047) only writes with `ufsrw=1`, so this boot left no log on userdata.
+   Note: keys/touch/USB are off by boot-arg because they still use sweet's hardware.
 6. UFS root on `userdata`. **This erases Android user data**, so do it only after step 1, and only when you confirm it.
 7. USB networking/log (new PHY), then display power, keys, Novatek touch, battery.
