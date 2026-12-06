@@ -13,6 +13,7 @@
 #include "ufs.h"
 #include "device.h"
 #include "logscan.h"
+#include "touchprobe.h"
 
 #define RESTART_BOOTLOADER	0x77665500U
 
@@ -401,7 +402,17 @@ void shim_main(uint64_t dtb)
 	delay_ms(600000);	/* 10 min to photograph */
 	reset(20);
 #endif
-#if !defined(SHIM_PROBE_CPU) && !defined(SHIM_PROBE_LOG)
+#ifdef SHIM_PROBE_TOUCH
+	/* Touch SPI bring-up and Novatek chip id (gauguin), MMU off, see touchprobe.c. */
+	stage = "touch";
+	con_scale(2);
+	con_clear(RED);
+	con_str("SHIM", DEVICE_NAME " touch probe");
+	probe_touch(dtb);
+	delay_ms(600000);
+	reset(20);
+#endif
+#if !defined(SHIM_PROBE_CPU) && !defined(SHIM_PROBE_LOG) && !defined(SHIM_PROBE_TOUCH)
 	/* An xnu payload in the ramdisk means: boot it (MMU stays off). */
 	stage = "loader";
 	con_clear(RED);

@@ -1,0 +1,664 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -108,6 +108,7 @@
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
++bsd/dev/gauguin_touch.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -21,6 +21,7 @@
+ extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
+ extern void sweet_hid_touch(int finger, int down, int x, int y);
+ void sweet_touch_init(void);
++extern int gauguin_touch_init(void); /* bsd/dev/gauguin_touch.c */
+ 
+ #define TOUCH_SE_PA      0x00a84000u
+ #define TOUCH_GCC_PA     0x00100000u
+@@ -640,6 +641,10 @@
+ {
+ 	int enabled = 1;
+ 	thread_t thread;
++	/* gauguin: Novatek NT36672C over SPI (ADT /gauguin-touch), not sweet's I2C ICs. */
++	if (gauguin_touch_init()) {
++		return;
++	}
+ 	if (st.started) {
+ 		return;
+ 	}
+--- /dev/null
++++ b/bsd/dev/gauguin_touch.c
+@@ -0,0 +1,630 @@
++/*
++ * gauguin (Xiaomi Mi 10T Lite) touch: Novatek NT36672C TDDI on QUPv3 wrap0
++ * SE0 as SPI master (CS0, mode 0, 8-bit, 9.6 MHz), polled FIFO mode.
++ *
++ * The IC has no flash: its firmware (Xiaomi's novatek_nt36672c_j17_fw0N.bin)
++ * comes from the ADT node /gauguin-touch "firmware" (tools/mkadt.py --touch-fw)
++ * and is uploaded at every start, with the IC's hardware CRC check (NT36675
++ * register map, hw_crc 2). Reports are read once per rising edge of the touch
++ * IRQ (gpio22), which the TLMM latches with RAW_STATUS_EN and no GIC routing.
++ *
++ * Bring-up was done in the boot shim first (shim/touchprobe.c, PROBE=touch).
++ * Register layout reimplemented from Linux (GPL): clk/qcom/gcc-sm6350.c,
++ * pinctrl/qcom/pinctrl-sm6350.c, spi/spi-geni-qcom.c, soc/qcom/geni-se.h and
++ * Xiaomi's gauguin-r-oss drivers/input/touchscreen/nt36672c (SPI framing,
++ * set_page, reset and firmware download sequence).
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t thread_terminate(thread_t);
++extern void sweet_hid_touch(int finger, int down, int x, int y);
++int gauguin_touch_init(void);
++
++#define GT_GCC_PA	0x00100000u
++#define GT_GCC_SIZE	0x60000u
++#define GT_GCC_VOTE	0x52000u	/* wrap0: m_ahb 6, s_ahb 7, core 8, core2x 9, s0 10 */
++#define GT_S0_RCG	0x21148u
++#define GT_TLMM_PA	0x0f100000u
++#define GT_TLMM_SIZE	0x17000u
++#define GT_SE_PA	0x00880000u	/* qupv3_se0_spi */
++#define GT_SE_SIZE	0x4000u
++#define GT_RST_GPIO	21u
++#define GT_IRQ_GPIO	22u
++
++#define SE_STATUS	0x040u
++#define SE_MCLK		0x048u
++#define SE_IF_DIS	0x064u
++#define SE_FW		0x068u
++#define SE_CLK_SEL	0x07cu
++#define SPI_CPHA	0x224u
++#define SPI_LOOP	0x22cu
++#define SPI_CPOL	0x230u
++#define SPI_INV		0x24cu
++#define SPI_DEMUX	0x250u
++#define SE_DMA		0x258u
++#define SPI_TRANS_CFG	0x25cu
++#define SPI_WORD_LEN	0x268u
++#define SPI_TX_LEN	0x26cu
++#define SPI_RX_LEN	0x270u
++#define SE_CMD		0x600u
++#define SE_CTRL		0x604u
++#define SE_IRQ		0x610u
++#define SE_IRQ_EN	0x614u
++#define SE_IRQ_CLR	0x618u
++#define SE_TXF		0x700u
++#define SE_RXF		0x780u
++#define SE_TXF_ST	0x800u
++#define SE_RXF_ST	0x804u
++#define SE_TX_WM	0x80cu
++#define SE_HW0		0xe24u
++#define SE_ERRS		((1u << 1) | (1u << 2) | (1u << 3) | (1u << 24) | (1u << 25) | (1u << 28) | (1u << 29))
++#define PACK0		0x0007f8feu	/* geni_se_config_packing(8, 4, msb first) */
++#define PACK1		0x000ffefeu
++
++#define NVT_ENG_RST	0x7fff80u
++#define NVT_SWRST_N8	0x3f0feu	/* DT novatek,swrst-n8-addr */
++#define NVT_RD_FAST	0x3f310u	/* DT novatek,spi-rd-fast-addr */
++#define NVT_EVBUF	0x22d00u
++#define NVT_BOOT_RDY	0x3f10du
++#define NVT_BLD_CRC_EN	0x3f30eu
++#define NVT_CRC_FLAG	0x3f133u
++#define NVT_CHUNK	(63u * 1024u)
++#define NVT_MAX		10u
++#define NVT_W		1080
++#define NVT_H		2400
++
++struct gt_part {
++	uint32_t sram, size, bin, crc;
++};
++
++static struct {
++	vm_offset_t gcc, tlmm, se;
++	const uint8_t *fw;
++	uint32_t fwlen;
++	unsigned depth;
++	uint32_t active, last_irq;
++	int x[NVT_MAX], y[NVT_MAX];
++	bool started;
++} gt;
++static int gt_chan;
++
++static uint32_t
++gt_rd(vm_offset_t a)
++{
++	uint32_t v = *(volatile uint32_t *)a;
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++gt_wr(vm_offset_t a, uint32_t v)
++{
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)a = v;
++	__asm__ volatile ("dsb osh" ::: "memory");
++}
++
++static void
++gt_sleep(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&gt_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static bool
++gt_wait_clear(vm_offset_t a, uint32_t mask)
++{
++	for (unsigned i = 0; i < 10000; i++) {
++		if (!(gt_rd(a) & mask)) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static void
++gt_gpio(unsigned n, unsigned func, unsigned drv_ma, bool out, bool high)
++{
++	vm_offset_t c = gt.tlmm + 0x1000u * n;
++	if (out) {
++		gt_wr(c + 4, (gt_rd(c + 4) & ~2u) | (high ? 2u : 0u));
++	}
++	gt_wr(c, (gt_rd(c) & ~0x3ffu) | (func << 2) | ((drv_ma / 2 - 1) << 6) | (out ? 0x200u : 0u));
++}
++
++static void
++gt_gpio_set(unsigned n, bool high)
++{
++	vm_offset_t io = gt.tlmm + 0x1000u * n + 4;
++	gt_wr(io, (gt_rd(io) & ~2u) | (high ? 2u : 0u));
++}
++
++static bool
++gt_clocks(void)
++{
++	vm_offset_t rcg = gt.gcc + GT_S0_RCG;
++	gt_wr(gt.gcc + GT_GCC_VOTE, gt_rd(gt.gcc + GT_GCC_VOTE) | (0x1fu << 6));
++	if (gt_rd(rcg + 0x14) & 1u) {
++		/* DFS: CLK_SEL 0 = performance level 0, must be XO/1 = 19.2 MHz */
++		if ((gt_rd(rcg + 0x1c) & 0x71fu) != 1u) {
++			printf("GAUGUIN TOUCH: S0 DFS level 0 = %#x, not XO/1\n", gt_rd(rcg + 0x1c));
++			return false;
++		}
++	} else {
++		gt_wr(rcg + 4, (gt_rd(rcg + 4) & ~0x371fu) | 1u);
++		gt_wr(rcg, gt_rd(rcg) | 1u);
++		if (!gt_wait_clear(rcg, 1u)) {
++			printf("GAUGUIN TOUCH: S0 RCG update timeout\n");
++			return false;
++		}
++	}
++	static const uint32_t br[] = {0x21004, 0x21008, 0x2100c, 0x21014, 0x21144};
++	for (unsigned i = 0; i < sizeof(br) / sizeof(br[0]); i++) {
++		/* HW_CTL (bit 1): hardware gated, CLK_OFF may read 1 while idle */
++		if (!(gt_rd(gt.gcc + br[i]) & 2u) && !gt_wait_clear(gt.gcc + br[i], 1u << 31)) {
++			printf("GAUGUIN TOUCH: GCC branch %#x halted (%#x)\n", br[i], gt_rd(gt.gcc + br[i]));
++			return false;
++		}
++	}
++	return true;
++}
++
++static bool
++gt_se_init(void)
++{
++	vm_offset_t se = gt.se;
++	uint32_t fw = gt_rd(se + SE_FW), hw0 = gt_rd(se + SE_HW0);
++	gt.depth = (hw0 >> 16) & 0x3fu;
++	printf("GAUGUIN TOUCH: se0 fw=%#x hw0=%#x status=%#x\n", fw, hw0, gt_rd(se + SE_STATUS));
++	if (((fw >> 8) & 0xffu) != 1u || (gt_rd(se + SE_IF_DIS) & 1u) ||
++	    ((hw0 >> 24) & 0x3fu) != 32u || gt.depth < 4u) {
++		printf("GAUGUIN TOUCH: SE0 is not SPI with a 32-bit FIFO\n");
++		return false;
++	}
++	if (gt_rd(se + SE_STATUS) & 1u) {
++		gt_wr(se + SE_CTRL, 2);
++		delay(1000);
++	}
++	gt_wr(se + 0xe18, 0);
++	gt_wr(se + 0xe1c, 0);
++	gt_wr(se + 0x644, 0);
++	gt_wr(se + SE_IRQ_CLR, 0xffffffffu);
++	gt_wr(se + 0x648, 0xffffffffu);
++	gt_wr(se + SE_DMA, 0);
++	gt_wr(se + 0x28, gt_rd(se + 0x28) | 0x7fu);
++	gt_wr(se + 0xe30, gt_rd(se + 0xe30) | 0x0fu);
++	gt_wr(se + 0x24, 0x7f);
++	gt_wr(se + 0x20, 1);
++	gt_wr(se + SE_CLK_SEL, 0);
++	gt_wr(se + SE_MCLK, (2u << 4) | 1u);	/* 9.6 MHz (DT max 10 MHz) */
++	gt_wr(se + 0x254, 0);
++	gt_wr(se + 0x260, PACK0);
++	gt_wr(se + 0x264, PACK1);
++	gt_wr(se + 0x284, PACK0);
++	gt_wr(se + 0x288, PACK1);
++	gt_wr(se + SPI_WORD_LEN, 8 - 4);
++	gt_wr(se + SPI_LOOP, 0);
++	gt_wr(se + SPI_DEMUX, 0);
++	gt_wr(se + SPI_CPHA, 0);
++	gt_wr(se + SPI_CPOL, 0);
++	gt_wr(se + SPI_INV, 0);
++	gt_wr(se + SPI_TRANS_CFG, gt_rd(se + SPI_TRANS_CFG) & ~2u);
++	gt_wr(se + SE_TX_WM, 0);
++	gt_wr(se + 0x810, 0);
++	gt_wr(se + 0x814, gt.depth - 2);
++	gt_wr(se + SE_IRQ_EN, 0xffffffffu);
++	return true;
++}
++
++/* One chip-select-framed transfer of n bytes: head, then tx[0..n-2]; rx optional. */
++static int
++gt_xfer(uint8_t head, const uint8_t *tx, uint8_t *rx, unsigned n)
++{
++	vm_offset_t se = gt.se;
++	unsigned sent = 0, got = 0;
++	if (!gt_wait_clear(se + SE_STATUS, 1u)) {
++		return EBUSY;
++	}
++	gt_wr(se + SE_IRQ_CLR, 0xffffffffu);
++	gt_wr(se + SPI_TX_LEN, n);
++	if (rx) {
++		gt_wr(se + SPI_RX_LEN, n);
++	}
++	gt_wr(se + SE_CMD, (rx ? 3u : 1u) << 27);	/* full duplex / TX only */
++	for (unsigned spin = 0; spin < 200000u + n * 4u; spin++) {
++		while (sent < n && (gt_rd(se + SE_TXF_ST) & 0x0fffffffu) < gt.depth) {
++			uint32_t w = 0;
++			for (unsigned j = 0; j < 4 && sent < n; j++, sent++) {
++				w |= (uint32_t)(sent ? tx[sent - 1] : head) << (8 * j);
++			}
++			gt_wr(se + SE_TXF, w);
++		}
++		unsigned c = gt_rd(se + SE_RXF_ST) & 0x1ffffffu;
++		while (c--) {
++			uint32_t w = gt_rd(se + SE_RXF);
++			for (unsigned j = 0; j < 4; j++) {
++				if (rx && got < n) {
++					rx[got++] = (uint8_t)(w >> (8 * j));
++				}
++			}
++		}
++		uint32_t irq = gt.last_irq = gt_rd(se + SE_IRQ);
++		if ((irq & 1u) && sent == n && (!rx || got == n)) {
++			gt_wr(se + SE_IRQ_CLR, irq);
++			return 0;
++		}
++		if (irq & SE_ERRS) {
++			break;
++		}
++		delay(1);
++	}
++	gt_wr(se + SE_CTRL, 2);	/* abort */
++	delay(1000);
++	gt_wr(se + SE_IRQ_CLR, 0xffffffffu);
++	return EIO;
++}
++
++/* buf[0] = offset in the current page; NVT write flag is bit 7. */
++static int
++gt_write(const uint8_t *buf, unsigned n)
++{
++	return gt_xfer((uint8_t)(buf[0] | 0x80u), buf + 1, NULL, n);
++}
++
++static int
++gt_page(uint32_t a)
++{
++	const uint8_t b[3] = {0xff, (uint8_t)(a >> 15), (uint8_t)(a >> 7)};
++	return gt_write(b, 3);
++}
++
++static int
++gt_write_addr(uint32_t a, uint8_t v)
++{
++	const uint8_t b[2] = {(uint8_t)(a & 0x7fu), v};
++	int e = gt_page(a);
++	return e ? e : gt_write(b, 2);
++}
++
++/* n bytes from offset (a & 0x7f) of the current page; wire: cmd, dummy, data. */
++static int
++gt_read(uint32_t a, uint8_t *out, unsigned n)
++{
++	uint8_t z[80] = {0}, r[80];
++	if (n + 2 > sizeof(r)) {
++		return EINVAL;
++	}
++	int e = gt_xfer((uint8_t)(a & 0x7fu), z, r, n + 2);
++	if (!e) {
++		memcpy(out, r + 2, n);
++	}
++	return e;
++}
++
++static int
++gt_bootloader_reset(void)
++{
++	int e = gt_write_addr(NVT_SWRST_N8, 0x69);
++	delay(5000);
++	return e ? e : gt_write_addr(NVT_RD_FAST, 0x00);
++}
++
++static uint32_t
++gt_le32(const uint8_t *p)
++{
++	return p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static int
++gt_parse(struct gt_part *p, int max)
++{
++	const uint8_t *fw = gt.fw;
++	uint32_t end = gt_le32(fw), info = 0;
++	for (uint32_t pos = 0x30; pos < end; pos += 16) {
++		info++;
++	}
++	unsigned ovly = (fw[0x28] & 0x10u) ? (fw[0x28] & 0x0fu) : 0;
++	int n = 2 + (int)info + (int)ovly;
++	if (n > max || end > 0x1000) {
++		return -1;
++	}
++	for (int l = 0; l < n; l++) {
++		if (l < 2) {
++			p[l].bin = gt_le32(fw + l * 12);
++			p[l].sram = gt_le32(fw + 4 + l * 12);
++			p[l].size = gt_le32(fw + 8 + l * 12);
++			p[l].crc = gt_le32(fw + 0x18 + l * 4);
++		} else {
++			uint32_t q = l < 2 + (int)info ? 0x30u + 16u * (uint32_t)(l - 2) :
++			    p[1].bin + 16u * (uint32_t)(l - 2 - (int)info);
++			if (q + 16 > gt.fwlen) {
++				return -1;
++			}
++			p[l].sram = gt_le32(fw + q);
++			p[l].size = gt_le32(fw + q + 4);
++			p[l].bin = gt_le32(fw + q + 8);
++			p[l].crc = gt_le32(fw + q + 12);
++		}
++		if (p[l].size && p[l].bin + p[l].size + 1 > gt.fwlen) {
++			return -1;
++		}
++	}
++	return n;
++}
++
++static int
++gt_crc_bank(uint32_t des, uint32_t sram, uint32_t lenaddr, uint32_t size, uint32_t gaddr, uint32_t crc)
++{
++	const uint8_t a[4] = {(uint8_t)(des & 0x7fu), (uint8_t)sram, (uint8_t)(sram >> 8), (uint8_t)(sram >> 16)};
++	const uint8_t b[4] = {(uint8_t)(lenaddr & 0x7fu), (uint8_t)size, (uint8_t)(size >> 8), (uint8_t)((size >> 16) & 1u)};
++	const uint8_t c[5] = {(uint8_t)(gaddr & 0x7fu), (uint8_t)crc, (uint8_t)(crc >> 8), (uint8_t)(crc >> 16), (uint8_t)(crc >> 24)};
++	int e = gt_page(des);
++	e = e ? e : gt_write(a, 4);
++	e = e ? e : gt_write(b, 4);
++	return e ? e : gt_write(c, 5);
++}
++
++/* Upload the firmware and wait for its reset-complete state (0xA0..0xAF). */
++static int
++gt_download(void)
++{
++	struct gt_part p[24];
++	int n = gt_parse(p, 24);
++	if (n < 2) {
++		printf("GAUGUIN TOUCH: bad firmware header\n");
++		return EINVAL;
++	}
++	for (int t = 0; t < 3; t++) {
++		uint64_t t0 = mach_absolute_time();
++		int e = gt_bootloader_reset();
++		for (int l = 0; l < n && !e; l++) {
++			if (!p[l].size) {
++				continue;	/* reserved partition */
++			}
++			uint32_t left = p[l].size + 1, sram = p[l].sram, bin = p[l].bin;
++			while (left && !e) {
++				uint32_t c = left > NVT_CHUNK ? NVT_CHUNK : left;
++				e = gt_page(sram);
++				e = e ? e : gt_xfer((uint8_t)(0x80u | (sram & 0x7fu)), gt.fw + bin, NULL, c + 1);
++				sram += c;
++				bin += c;
++				left -= c;
++			}
++		}
++		e = e ? e : gt_crc_bank(0x3f128, p[0].sram, 0x3f118, p[0].size, 0x3f100, p[0].crc);
++		e = e ? e : gt_crc_bank(0x3f12c, p[1].sram, 0x3f130, p[1].size, 0x3f104, p[1].crc);
++		uint8_t v = 0, st = 0, flag = 0;
++		e = e ? e : gt_page(NVT_BLD_CRC_EN);
++		e = e ? e : gt_read(NVT_BLD_CRC_EN, &v, 1);
++		const uint8_t en[2] = {(uint8_t)(NVT_BLD_CRC_EN & 0x7fu), (uint8_t)(v | 0x80u)};
++		const uint8_t c60[2] = {0x60, 0x00}, c50[2] = {0x50, 0xae};
++		e = e ? e : gt_write(en, 2);
++		e = e ? e : gt_page(NVT_EVBUF);
++		e = e ? e : gt_write(c60, 2);
++		e = e ? e : gt_write(c50, 2);
++		e = e ? e : gt_write_addr(NVT_BOOT_RDY, 1);
++		delay(5000);
++		bool ok = false;
++		if (!e && !gt_page(NVT_EVBUF | 0x60)) {
++			for (int i = 0; i < 50 && !ok; i++) {
++				if (!gt_read(NVT_EVBUF | 0x60, &st, 1) && st >= 0xa0 && st <= 0xaf) {
++					ok = true;
++				} else {
++					gt_sleep(10);
++				}
++			}
++		}
++		uint64_t ns;
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		if (!ok) {
++			(void)gt_page(NVT_CRC_FLAG);
++			(void)gt_read(NVT_CRC_FLAG, &flag, 1);
++		}
++		printf("GAUGUIN TOUCH: firmware upload try %d: err=%d state=%#x crc-flag=%#x %llu ms\n",
++		    t, e, st, flag, ns / 1000000ull);
++		if (ok) {
++			return 0;
++		}
++	}
++	return EIO;
++}
++
++static void
++gt_report(uint32_t mask, const int *x, const int *y)
++{
++	for (unsigned id = 0; id < NVT_MAX; id++) {
++		uint32_t bit = 1u << id;
++		if (mask & bit) {
++			if (!(gt.active & bit) || x[id] != gt.x[id] || y[id] != gt.y[id]) {
++				sweet_hid_touch((int)id, 1, x[id], y[id]);
++			}
++			gt.x[id] = x[id];
++			gt.y[id] = y[id];
++		} else if (gt.active & bit) {
++			sweet_hid_touch((int)id, 0, gt.x[id], gt.y[id]);
++		}
++	}
++	gt.active = mask;
++}
++
++/* Bring the IC up: reset, chip id, firmware, info. Returns 0 when running. */
++static int
++gt_start_ic(void)
++{
++	gt_gpio(GT_RST_GPIO, 0, 2, true, false);
++	delay(1000);
++	int e = gt_write_addr(NVT_ENG_RST, 0x5a);
++	delay(1000);
++	gt_gpio_set(GT_RST_GPIO, true);
++	gt_sleep(10);
++	uint8_t id[6] = {0};
++	e = e ? e : gt_bootloader_reset();
++	e = e ? e : gt_page(0x1f600);
++	e = e ? e : gt_read(0x1f64e, id, 6);
++	printf("GAUGUIN TOUCH: chip id err=%d %02x %02x %02x %02x %02x %02x\n",
++	    e, id[0], id[1], id[2], id[3], id[4], id[5]);
++	if (e || id[0] != 0x0c || id[3] != 0x72 || id[4] != 0x66 || id[5] != 0x03) {
++		printf("GAUGUIN TOUCH: not an NT36672C (0c xx xx 72 66 03)\n");
++		return ENXIO;
++	}
++	e = gt_download();
++	if (e) {
++		return e;
++	}
++	uint8_t fi[16] = {0};
++	e = gt_page(NVT_EVBUF | 0x78);
++	e = e ? e : gt_read(NVT_EVBUF | 0x78, fi, 16);
++	printf("GAUGUIN TOUCH: fw ver %#x (bar %#x) %ux%u, max %ux%u\n",
++	    fi[0], fi[1], fi[2], fi[3], (fi[4] << 8) | fi[5], (fi[6] << 8) | fi[7]);
++	return e;
++}
++
++static void
++gt_thread(void *arg, wait_result_t result)
++{
++	unsigned delay_s = 45;
++	(void)arg;
++	(void)result;
++	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
++	printf("GAUGUIN TOUCH: Novatek NT36672C, firmware %u bytes, starting in %u s\n", gt.fwlen, delay_s);
++	gt_sleep(delay_s * 1000u);
++	gt.gcc = ml_io_map(GT_GCC_PA, GT_GCC_SIZE);
++	gt.tlmm = ml_io_map(GT_TLMM_PA, GT_TLMM_SIZE);
++	gt.se = ml_io_map(GT_SE_PA, GT_SE_SIZE);
++	if (!gt.gcc || !gt.tlmm || !gt.se || !gt_clocks() || !gt_se_init()) {
++		goto out;
++	}
++	gt_gpio(0, 2, 6, false, false);		/* MISO  qup00 */
++	gt_gpio(1, 2, 6, false, false);		/* MOSI  qup00 */
++	gt_gpio(2, 1, 6, false, false);		/* CLK   qup00 */
++	gt_gpio(3, 1, 6, false, false);		/* CS0   qup00 */
++	gt_gpio(GT_IRQ_GPIO, 0, 2, false, false);
++	if (gt_start_ic()) {
++		goto out;
++	}
++	/* Latch rising edges of the touch IRQ: RAW_STATUS_EN, rising, not routed. */
++	vm_offset_t icfg = gt.tlmm + 0x1000u * GT_IRQ_GPIO + 8, ist = icfg + 4;
++	gt_wr(icfg, (gt_rd(icfg) & ~0xffu) | (1u << 4) | (1u << 2) | (1u << 1));
++	gt_wr(ist, 0);
++	(void)gt_page(NVT_EVBUF);
++	printf("GAUGUIN TOUCH: running (1080x2400, IRQ-edge polled)\n");
++	unsigned errors = 0, idle = 0, bad = 0;
++	uint64_t frames = 0;
++	for (;;) {
++		if (!(gt_rd(ist) & 1u)) {
++			/* No frame for 100 ms with fingers down: treat as lifted. */
++			if (gt.active && ++idle >= 50) {
++				gt_report(0, gt.x, gt.y);
++			}
++			gt_sleep(2);
++			continue;
++		}
++		idle = 0;
++		gt_wr(ist, 0);
++		uint8_t b[65];
++		if (gt_read(NVT_EVBUF, b, sizeof(b))) {
++			if ((errors++ % 100u) == 0) {
++				printf("GAUGUIN TOUCH: read error irq=%#x (%u)\n", gt.last_irq, errors);
++			}
++			continue;
++		}
++		frames++;
++		/* 0x77 (ESD) or 0xfd/0xfe (watchdog) patterns: firmware needs a reload. */
++		bool esd = true;
++		for (int i = 0; i < 6; i++) {
++			esd = esd && (b[i] == 0x77 || b[i] == 0xfd || b[i] == 0xfe);
++		}
++		if (esd) {
++			if (++bad >= 10) {
++				printf("GAUGUIN TOUCH: firmware recovery pattern %#x, reloading\n", b[0]);
++				gt_report(0, gt.x, gt.y);
++				bad = 0;
++				if (gt_start_ic()) {
++					goto out;
++				}
++				(void)gt_page(NVT_EVBUF);
++				gt_wr(ist, 0);
++			}
++			continue;
++		}
++		bad = 0;
++		int x[NVT_MAX] = {0}, y[NVT_MAX] = {0};
++		uint32_t mask = 0;
++		for (unsigned i = 0; i < NVT_MAX; i++) {
++			const uint8_t *r = b + 6 * i;
++			unsigned id = r[0] >> 3, st = r[0] & 7u;
++			if (!id || id > NVT_MAX || (st != 1 && st != 2)) {
++				continue;
++			}
++			int px = (r[1] << 4) | (r[3] >> 4), py = (r[2] << 4) | (r[3] & 0x0f);
++			if (px >= NVT_W || py >= NVT_H) {
++				continue;
++			}
++			mask |= 1u << (id - 1);
++			x[id - 1] = px;
++			y[id - 1] = py;
++		}
++		gt_report(mask, x, y);
++		if (frames == 1 || (frames % 5000u) == 0) {
++			printf("GAUGUIN TOUCH: %llu frames\n", frames);
++		}
++	}
++out:
++	printf("GAUGUIN TOUCH: stopped\n");
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/*
++ * Called from sweet_touch_init(). Returns 1 when this device has the
++ * /gauguin-touch ADT node (gauguin), so the sweet driver must not start.
++ */
++int
++gauguin_touch_init(void)
++{
++	DTEntry node;
++	void const *fw = NULL;
++	unsigned int size = 0;
++	int enabled = 1;
++	thread_t thread;
++
++	if (SecureDTLookupEntry(NULL, "/gauguin-touch", &node) != kSuccess) {
++		return 0;
++	}
++	if (gt.started) {
++		return 1;
++	}
++	gt.started = true;
++	(void)PE_parse_boot_argn("sweettouch", &enabled, sizeof(enabled));
++	if (!enabled) {
++		printf("GAUGUIN TOUCH: disabled (sweettouch=0)\n");
++		return 1;
++	}
++	if (SecureDTGetProperty(node, "firmware", &fw, &size) != kSuccess || size < 0x20000 || size > 0x40000) {
++		printf("GAUGUIN TOUCH: no firmware in /gauguin-touch (mkadt.py --touch-fw)\n");
++		return 1;
++	}
++	gt.fw = fw;
++	gt.fwlen = size;
++	kern_return_t kr = kernel_thread_start(gt_thread, NULL, &thread);
++	if (kr == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("GAUGUIN TOUCH: kernel_thread_start failed %d\n", kr);
++	}
++	return 1;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */

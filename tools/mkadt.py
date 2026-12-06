@@ -3,7 +3,7 @@
 
 Only what the early boot path actually reads (see NOTES.md); every MMIO
 address comes from the device's live FDT. Usage:
-  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--device sweet|gauguin]
+  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--device sweet|gauguin] [--touch-fw FW.bin]
 """
 import hashlib, os, struct, sys
 
@@ -271,7 +271,26 @@ def build(seed=None, qemu=False, highmem=False):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram] + product + ([] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram] + product + ([] if qemu else [ufs]) + touch_fw_node(ph))
+
+
+TOUCH_FW = None     # --touch-fw FILE
+
+
+def touch_fw_node(ph):
+    """gauguin: bsd/dev/gauguin_touch.c (patch 0083) uploads this Novatek NT36672C
+    firmware over SPI at every boot. The blob is Xiaomi's (built into the stock
+    kernel as novatek_nt36672c_j17_fw0N.bin); it only ever goes into a local ADT."""
+    if not TOUCH_FW:
+        return []
+    fw = open(TOUCH_FW, 'rb').read()
+    if not 0x20000 <= len(fw) <= 0x40000:
+        raise SystemExit(f'{TOUCH_FW}: unexpected size {len(fw)}')
+    return [node('gauguin-touch', [
+        ph(),
+        ('compatible', cstr('novatek,nt36672c')),
+        ('firmware', fw),
+    ])]
 
 
 if __name__ == '__main__':
@@ -279,6 +298,8 @@ if __name__ == '__main__':
         DEVICE = sys.argv[sys.argv.index('--device') + 1]
         if DEVICE not in DEVICES:
             raise SystemExit(f'unknown --device {DEVICE} ({", ".join(DEVICES)})')
+    if '--touch-fw' in sys.argv:
+        TOUCH_FW = sys.argv[sys.argv.index('--touch-fw') + 1]
     root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
