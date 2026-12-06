@@ -54,7 +54,9 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
 2. ✅ **Device tree**: `dt/live.dtb` / `dt/live.dts`; stock boot unpacked in `dt/stock_boot_unpacked/`. (Originally: Either pull `boot`/`dtbo` in step 1 and run `tools/unpack_bootv2.py` plus `dtc -I dtb -O dts`,
    or extract them from Xiaomi's official V14.0.4.0.SJSEUXM fastboot ROM. Also clone Xiaomi's gauguin kernel source (MiCode `Xiaomi_Kernel_OpenSource`) for the Novatek and USB PHY drivers.)
 3. Fill in the table above from the DTS. Fork ios-sweet to `ios-gauguin` and turn the constants into a per-device header.
-4. **First boot target: shim only.** `fastboot boot` the shim and get text on the framebuffer. This proves FB_BASE, the MMU and GIC are right. It is non-destructive and nothing is flashed.
+4. ✅ **Shim boots (2026-12-06).** `DEVICE=gauguin shim/build.sh` (constants in `shim/device.h`, stock DTB in
+   `dtb/gauguin/dtb`), then `fastboot boot shim/out/shim-boot.img`: red screen with readable text, so the splash FB at
+   0xa0000000 is a8r8g8b8 with stride 1080*4. Next: read the UFS probe lines, then the MMU/GIC/SMP probe (milestone 3 path).
 5. XNU to the panic screen (ADT memory map, CPUs, timer). Still non-destructive: use the mockfs ramdisk root (patches 0021/0022/0024) before touching userdata.
 6. UFS root on `userdata`. **This erases Android user data**, so do it only after step 1, and only when you confirm it.
 7. USB networking/log (new PHY), then display power, keys, Novatek touch, battery.
