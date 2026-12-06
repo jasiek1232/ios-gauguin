@@ -1,0 +1,57 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -39,6 +39,7 @@
+ #include <sys/kern_event.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
+ void sweet_usb_probe(void);
+ static void sweet_usb_gadget_start(vm_offset_t dwc);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+@@ -958,16 +959,37 @@
+ 
+ 	ud.dwc = dwc;
+ 	ud_step("alloc DMA");
+-	if (kmem_alloc_contig(kernel_map, &ud.dma, UD_SIZE, PAGE_MASK, 0, 0,
+-	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+-		printf("SWEET USB: no DMA memory\n");
+-		return;
+-	}
+-	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)ud.dma);
+-	if (!pn) {
+-		return;
++	if (usb_is_gauguin()) {
++		/*
++		 * gauguin: the controller reaches memory only through apps_smmu
++		 * (SID 0x540, set up by ABL, registers not accessible from here),
++		 * and the first DMA to kernel RAM (all above 4 GiB) reset the SoC.
++		 * ABL's own event buffer sits at 0xfdc3d000 in the low DDR bank,
++		 * which the kernel does not manage and no carve-out covers: reuse
++		 * that range, mapped write-combined (uncached normal memory, so no
++		 * cache maintenance is needed and unaligned copies are fine).
++		 */
++		uint64_t pa = 0xfdc3d000ULL;
++		PE_parse_boot_argn("sweetusbdma", &pa, sizeof(pa));
++		ud.dma = ml_io_map_wcomb((vm_offset_t)pa, UD_SIZE);
++		if (ud.dma == 0) {
++			printf("SWEET USB: DMA map of 0x%llx failed\n", pa);
++			return;
++		}
++		bzero((void *)ud.dma, UD_SIZE);
++		ud.dma_pa = pa;
++	} else {
++		if (kmem_alloc_contig(kernel_map, &ud.dma, UD_SIZE, PAGE_MASK, 0, 0,
++		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++			printf("SWEET USB: no DMA memory\n");
++			return;
++		}
++		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)ud.dma);
++		if (!pn) {
++			return;
++		}
++		ud.dma_pa = ptoa_64(pn);
+ 	}
+-	ud.dma_pa = ptoa_64(pn);
+ 	printf("SWEET USB: DMA at 0x%llx\n", ud.dma_pa);
+ 	ud_step("create network interface");
+ 	ud_if_create();
