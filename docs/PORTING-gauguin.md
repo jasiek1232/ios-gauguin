@@ -129,5 +129,22 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      rising edge, not routed to the GIC). Blind 8 ms polling read half-updated frames (stray points).
    - Bring-up in the shim first (`PROBE=touch ./build.sh FW.bin`: firmware as the ramdisk, draws touches);
      the XNU driver is the same code. ADT 152 KB with the firmware.
-8. **Next:** power/volume keys (PM7250B PON + GPIO), then USB networking/log (QUSB2 v2 PHY at 0x088e3000),
-   display power, battery.
+8. **USB (blocked, 2026-12-06).** `sweetusb=1` (default, report only) is safe; `sweetusb=2` does not work yet.
+   - GCC (lagoon offsets, patch 0084): GDSC 0x1a004 on, every USB branch on; DWC3 v3.30a readable, left
+     halted by ABL with its event buffer at 0xfdc3d000.
+   - The gadget start dies at the **first USB DMA** (ep0 setup TRB fetch; steps logged by 0085,
+     `sweetusbdelay=`/`sweetusbstep=` + `ufslogsecs=1`). Kernel RAM above 4 GiB: SoC reset. ABL's own
+     pages (0086-0089, `sweetusbdma=`): no reset, but the DMA never completes and the CPU stalls on the
+     next DWC3 register read; the phone resets ~1 min later.
+   - USB is behind apps_smmu (DT `iommus = <&apps_smmu 0x540 0>`, `qcom,iommu-dma = "atomic"`,
+     `qcom,skip-init`). UFS has no `iommus`, which is why its DMA works. ABL's TRBs/events are still at
+     the same PAs (0xfdc39010/0xfdc3a020/0xfdc3b030/0xfdc3c000, events 0xfdc3d000; data at 0xfdc3e000,
+     0xfec3e000, 0xffc3e000, 0xffc42000), so ABL's mapping was identity.
+   - **Any read of the SMMU (0x15000000) hangs** (shim `PROBE=usb`), even after an RPMh active vote for
+     SH2 (the TCU's BCM, cmd-db 0x5000c), SH0 and MC0 (TCS 0, completed). The SMMU's own bus path
+     (SN10 -> CN0) is the one the CPU already uses for DWC3. Most likely the hypervisor owns the SMMU
+     and USB's context was torn down when ABL exited. Open: how Linux on lagoon gets the SMMU
+     (hyp SCM calls?), or another way to put SID 0x540 in bypass.
+   - Probe tools: shim `PROBE=usb` (cmd-db lookup, RSC TCS dump, one BCM vote, SMMU walk).
+9. **Next:** power/volume keys (PM7250B PON + GPIO), display power, battery; USB when the SMMU question
+   is answered.

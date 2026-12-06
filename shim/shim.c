@@ -14,6 +14,7 @@
 #include "device.h"
 #include "logscan.h"
 #include "touchprobe.h"
+#include "usbprobe.h"
 
 #define RESTART_BOOTLOADER	0x77665500U
 
@@ -412,7 +413,16 @@ void shim_main(uint64_t dtb)
 	delay_ms(600000);
 	reset(20);
 #endif
-#if !defined(SHIM_PROBE_CPU) && !defined(SHIM_PROBE_LOG) && !defined(SHIM_PROBE_TOUCH)
+#ifdef SHIM_PROBE_USB
+	stage = "usb";
+	con_scale(2);
+	con_clear(RED);
+	con_str("SHIM", DEVICE_NAME " usb probe (RPMh SH2 vote)");
+	probe_usb();
+	delay_ms(600000);
+	reset(20);
+#endif
+#if !defined(SHIM_PROBE_CPU) && !defined(SHIM_PROBE_LOG) && !defined(SHIM_PROBE_TOUCH) && !defined(SHIM_PROBE_USB)
 	/* An xnu payload in the ramdisk means: boot it (MMU stays off). */
 	stage = "loader";
 	con_clear(RED);

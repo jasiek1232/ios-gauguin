@@ -63,6 +63,117 @@ static void smmu_walk(const char *label, uint64_t ttbr, uint32_t t0sz, uint64_t 
 	}
 }
 
+/*
+ * RPMh: cmd-db (reserved-memory 0x80860000, Linux
+ * drivers/soc/qcom/cmd-db.c layout) for the bus BCM addresses, then what
+ * the apps RSC's HLOS DRV (drv-2 at 0x18220000, TCSs at +0xd00, stride
+ * 0x2a0; drivers/soc/qcom/rpmh-rsc.c) still holds: ABL's last BCM votes.
+ */
+#define CMDDB	0x80860000UL
+#define RSC	(0x18220000UL + 0xd00)
+
+static uint32_t rd8(uintptr_t a)
+{
+	return *(volatile uint8_t *)a;
+}
+
+static uint32_t rd16(uintptr_t a)
+{
+	return *(volatile uint16_t *)a;
+}
+
+static uint32_t cmddb_find(uint32_t name)	/* name: up to 4 chars, little-endian */
+{
+	uintptr_t data = CMDDB + 144;
+	for (int slv = 0; slv < 8; slv++) {
+		uintptr_t h = CMDDB + 8 + 16 * slv;
+		uint32_t hoff = rd16(h + 2), cnt = rd16(h + 6);
+		for (uint32_t i = 0; i < cnt && i < 512; i++) {
+			uintptr_t e = data + hoff + 24 * i;
+			if (rd(e) == name && rd(e + 4) == 0)
+				return rd(e + 16);
+		}
+	}
+	return 0;
+}
+
+static inline void wr(uintptr_t a, uint32_t v)
+{
+	__asm__ volatile("dsb st" ::: "memory");
+	*(volatile uint32_t *)a = v;
+}
+
+/*
+ * One active-only BCM vote through active TCS 0 (Linux rpmh-rsc.c
+ * __tcs_buffer_write + __tcs_set_trigger; data = BCM_TCS_CMD(commit,
+ * valid, vote_x, vote_y) as in interconnect/qcom/bcm-voter.c). x = y = 1:
+ * the smallest non-zero bandwidth, enough to keep the BCM's clock on.
+ */
+#define BCM_CMD(x, y)	((1U << 30) | (1U << 29) | ((uint32_t)(x) << 14) | (y))
+static void rpmh_vote_bcm(uint32_t a0, uint32_t a1, uint32_t a2)
+{
+	uintptr_t tb = RSC;		/* active TCS 0 */
+	uint32_t addr[3] = { a0, a1, a2 };
+	uint32_t n = 0, en = 0;
+	for (uint32_t i = 0; i < 3; i++) {
+		if (!addr[i])
+			continue;
+		wr(tb + 0x30 + 0x14 * n, (1U << 16) | (1U << 8) | 8);	/* write, response, len 8 */
+		wr(tb + 0x34 + 0x14 * n, addr[i]);
+		wr(tb + 0x38 + 0x14 * n, BCM_CMD(1, 1));
+		en |= 1U << n;
+		n++;
+	}
+	if (!n) {
+		con_str("RPMH", "no BCM addresses, no vote");
+		return;
+	}
+	wr(tb + 0x10, en);		/* wait for completion of each */
+	wr(tb + 0x1c, en);		/* command enable */
+	uint32_t ctl = rd(tb + 0x14);
+	ctl &= ~(1U << 24); wr(tb + 0x14, ctl);
+	ctl &= ~(1U << 16); wr(tb + 0x14, ctl);
+	ctl |= 1U << 16;    wr(tb + 0x14, ctl);	/* AMC mode */
+	ctl |= 1U << 24;    wr(tb + 0x14, ctl);	/* trigger */
+	con_hex2("RPMH", "sent n=", n, "ctl=", ctl);
+	uint32_t st = 0;
+	for (uint32_t i = 0; i < 2000000; i++) {
+		st = rd(RSC + 0x04);	/* IRQ status, one bit per TCS */
+		if (st & 1)
+			break;
+	}
+	con_hex2("RPMH", "irq=", st, "cmd0st=", rd(tb + 0x3c));
+	wr(RSC + 0x08, 1);		/* clear */
+	wr(tb + 0x1c, 0);
+}
+
+static void rpmh_probe(void)
+{
+	con_hex2("CMDDB", "ver=", rd(CMDDB), "magic=", rd(CMDDB + 4));
+	uint32_t sh2 = cmddb_find(0x00324853);	/* "SH2" */
+	uint32_t sh0 = cmddb_find(0x00304853);	/* "SH0" */
+	uint32_t cn0 = cmddb_find(0x00304e43);	/* "CN0" */
+	uint32_t mc0 = cmddb_find(0x0030434d);	/* "MC0" */
+	uint32_t acv = cmddb_find(0x00564341);	/* "ACV" */
+	con_hex2(" bcm", "SH2=", sh2, "SH0=", sh0);
+	con_hex2(" bcm", "CN0=", cn0, "MC0=", mc0);
+	con_hex2(" bcm", "ACV=", acv, 0, 0);
+	for (uint32_t t = 0; t < 9; t++) {
+		uintptr_t tb = RSC + 0x2a0 * t;
+		uint32_t en = rd(tb + 0x1c);
+		con_hex2(" tcs", "n=", t, "en=", en);
+		for (uint32_t c = 0; c < 16; c++) {
+			if (!(en & (1U << c)))
+				continue;
+			uint32_t a = rd(tb + 0x34 + 0x14 * c), d = rd(tb + 0x38 + 0x14 * c);
+			if (a == sh2 || a == sh0 || a == cn0 || a == mc0 || a == acv)
+				con_hex2("  cmd", "a=", a, "d=", d);
+		}
+	}
+	(void)rd8;
+	rpmh_vote_bcm(sh2, sh0, mc0);
+}
+
 static void smmu_probe(void)
 {
 	uint32_t idr0 = rd(SMMU + 0x20), idr1 = rd(SMMU + 0x24);
@@ -108,6 +219,15 @@ static void smmu_probe(void)
 
 void probe_usb(void)
 {
+	/* GCC/DWC3/QSCRATCH state is known (probe_usb_state); only RPMh/SMMU now. */
+	rpmh_probe();
+	con_str("USB", "rpmh done; reading SMMU (may hang)");
+	smmu_probe();
+	con_str("USB", "probe done");
+}
+
+__attribute__((unused)) static void probe_usb_state(void)
+{
 	uint32_t v;
 	uint32_t gdsc = G(" gdsc", 0x1a004);
 	uint32_t master = G(" master", 0x1a00c);
@@ -138,6 +258,4 @@ void probe_usb(void)
 	con_str("USB", "reading QSCRATCH");
 	con_hex2(" qs", "hs=", rd(QS + 0x10), "ss=", rd(QS + 0x30));
 	con_hex2(" qs", "gen=", rd(QS + 0x08), 0, 0);
-	smmu_probe();
-	con_str("USB", "probe done");
 }
