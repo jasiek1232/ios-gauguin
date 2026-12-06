@@ -1,0 +1,85 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -303,18 +303,44 @@
+  * (on gauguin only pages ABL mapped in apps_smmu may be reachable, and its
+  * event buffer page is the one known one); bulk frames follow.
+  */
+-#define UD_EVT          0x0000          /* event buffer, 2 KiB */
+-#define UD_EVT_SIZE     0x0800
+-#define UD_TRB_OUT      0x0800          /* ep0 OUT TRB */
+-#define UD_TRB_IN       0x0810          /* ep0 IN TRB */
+-#define UD_TRB_RX       0x0820          /* ep1 OUT (bulk, host -> phone) */
+-#define UD_TRB_TX       0x0830          /* ep1 IN (bulk, phone -> host) */
+-#define UD_TRB_INT      0x0850          /* ep2 IN (interrupt, notifications) */
+-#define UD_SETUP        0x0840          /* 8-byte setup packet */
+-#define UD_DATA         0x0900          /* ep0 data stage, 512 bytes */
+-#define UD_NOTIFY       0x0b00          /* 16-byte notification */
+-#define UD_RX           0x1000          /* one received frame */
+-#define UD_TX           0x1800          /* one frame to send */
++#define UD_EVT_SIZE     0x0800          /* event buffer, 2 KiB */
++static struct {
++	uint32_t evt;           /* event buffer */
++	uint32_t trb_out;       /* ep0 OUT TRB */
++	uint32_t trb_in;        /* ep0 IN TRB */
++	uint32_t trb_rx;        /* ep1 OUT (bulk, host -> phone) */
++	uint32_t trb_tx;        /* ep1 IN (bulk, phone -> host) */
++	uint32_t trb_int;       /* ep2 IN (interrupt, notifications) */
++	uint32_t setup;         /* 8-byte setup packet */
++	uint32_t data;          /* ep0 data stage, 512 bytes */
++	uint32_t notify;        /* 16-byte notification */
++	uint32_t rx;            /* one received frame */
++	uint32_t tx;            /* one frame to send */
++} ud_lay = {
++	0x0000, 0x0800, 0x0810, 0x0820, 0x0830, 0x0850, 0x0840, 0x0900, 0x0b00, 0x1000, 0x1800,
++};
++/*
++ * gauguin (0089): ABL's own DMA area, 0xfdc39000-0xfdc3dfff, with every
++ * TRB exactly where ABL had it (its DEPCMDPAR1 values: ep0 OUT 0xfdc3c000,
++ * ep0 IN 0xfdc3b030, ep1 OUT 0xfdc39010, ep1 IN 0xfdc3a020) and the event
++ * buffer at its GEVNTADR, 0xfdc3d000.
++ */
++#define UD_GAUGUIN_PA   0xfdc39000ULL
++#define UD_GAUGUIN_SIZE 0x5000
++static const typeof(ud_lay) ud_lay_gauguin = {
++	0x4000, 0x3000, 0x2030, 0x0010, 0x1020, 0x3050, 0x3040, 0x3100, 0x3300, 0x0100, 0x1100,
++};
++#define UD_EVT          (ud_lay.evt)
++#define UD_TRB_OUT      (ud_lay.trb_out)
++#define UD_TRB_IN       (ud_lay.trb_in)
++#define UD_TRB_RX       (ud_lay.trb_rx)
++#define UD_TRB_TX       (ud_lay.trb_tx)
++#define UD_TRB_INT      (ud_lay.trb_int)
++#define UD_SETUP        (ud_lay.setup)
++#define UD_DATA         (ud_lay.data)
++#define UD_NOTIFY       (ud_lay.notify)
++#define UD_RX           (ud_lay.rx)
++#define UD_TX           (ud_lay.tx)
+ #define UD_FRAME_MAX    0x800
+ #define UD_SIZE         0x4000
+ 
+@@ -981,14 +1007,22 @@
+ 		 * that range, mapped write-combined (uncached normal memory, so no
+ 		 * cache maintenance is needed and unaligned copies are fine).
+ 		 */
+-		uint64_t pa = 0xfdc3d000ULL;
++		uint64_t pa = UD_GAUGUIN_PA;
+ 		PE_parse_boot_argn("sweetusbdma", &pa, sizeof(pa));
+-		ud.dma = ml_io_map_wcomb((vm_offset_t)pa, UD_SIZE);
++		ud.dma = ml_io_map_wcomb((vm_offset_t)pa, UD_GAUGUIN_SIZE);
+ 		if (ud.dma == 0) {
+ 			printf("SWEET USB: DMA map of 0x%llx failed\n", pa);
+ 			return;
+ 		}
+-		bzero((void *)ud.dma, UD_SIZE);
++		ud_lay = ud_lay_gauguin;
++		/* What ABL left there: TRBs (buffer lo/hi, size, control) and events. */
++		static const uint32_t look[] = { 0x0010, 0x1020, 0x2030, 0x3000, 0x4000 };
++		for (unsigned k = 0; k < sizeof(look) / sizeof(look[0]); k++) {
++			volatile uint32_t *w = (volatile uint32_t *)(ud.dma + look[k]);
++			printf("SWEET USB: ABL @0x%llx: %08x %08x %08x %08x %08x %08x %08x %08x\n",
++			    pa + look[k], w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
++		}
++		bzero((void *)ud.dma, UD_GAUGUIN_SIZE);
+ 		ud.dma_pa = pa;
+ 		ud_dma_uncached = true;
+ 	} else {
