@@ -1,0 +1,97 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -990,14 +990,93 @@
+ 	}
+ }
+ 
++/*
++ * gauguin: USB (SID 0x540) is behind apps_smmu, enabled with unmatched
++ * streams faulting (sCR0.USFCFG), and ABL removes USB's stream-match entry
++ * when it exits, so every USB DMA faulted. Give SID 0x540 an SMR again.
++ * The hypervisor that mediates the global registers turns S2CR "bypass"
++ * into "fault" (as Linux arm-smmu-qcom.c describes), so the stream goes to
++ * the last context bank with translation off instead: CBAR type S1
++ * translate / S2 bypass, SCTLR.M = 0, i.e. IOVA == PA. Found with the shim
++ * (PROBE=usb). Read the TCU and a TBU first: a first access straight to
++ * GR0 hung there, after them it did not.
++ */
++#define SMMU_PA         0x15000000
++#define SMMU_SIZE       0x100000
++#define USB_SID         0x540
++
++static bool
++usb_smmu_open_gauguin(void)
++{
++	vm_offset_t tcu = ml_io_map(0x15182000, 0x1000);
++	vm_offset_t tbu = ml_io_map(0x15189000, 0x1000);
++	vm_offset_t smmu = ml_io_map(SMMU_PA, SMMU_SIZE);
++	if (!tcu || !tbu || !smmu) {
++		printf("SWEET USB: SMMU map failed\n");
++		return false;
++	}
++	printf("SWEET USB: SMMU TCU version 0x%08x, TBU 0x%08x\n", usb_rd(tcu, 0x18), usb_rd(tbu, 0x20));
++	uint32_t cr0 = usb_rd(smmu, 0x0), idr0 = usb_rd(smmu, 0x20), idr1 = usb_rd(smmu, 0x24);
++	uint32_t nsmr = idr0 & 0xff, ncb = idr1 & 0xff;
++	uint32_t pgsz = (idr1 & (1u << 31)) ? 0x10000 : 0x1000;
++	uint32_t numpage = 1u << (((idr1 >> 28) & 7) + 1);
++	printf("SWEET USB: SMMU sCR0 0x%08x IDR0 0x%08x IDR1 0x%08x: %u SMRs, %u banks\n",
++	    cr0, idr0, idr1, nsmr, ncb);
++	if (ncb == 0 || (vm_size_t)(numpage + ncb) * pgsz > SMMU_SIZE) {
++		return false;
++	}
++	uint32_t n, free_n = nsmr;
++	for (n = 0; n < nsmr; n++) {
++		uint32_t smr = usb_rd(smmu, 0x800 + 4 * n);
++		if (!(smr & (1u << 31))) {
++			if (free_n == nsmr) {
++				free_n = n;
++			}
++			continue;
++		}
++		if (!(((smr & 0x7fff) ^ USB_SID) & ~((smr >> 16) & 0x7fff) & 0x7fff)) {
++			break;
++		}
++	}
++	if (n == nsmr) {
++		if (free_n == nsmr) {
++			printf("SWEET USB: SMMU no free SMR\n");
++			return false;
++		}
++		n = free_n;
++	}
++	uint32_t cb = ncb - 1;
++	vm_offset_t gr1 = smmu + pgsz, cbb = smmu + (vm_offset_t)(numpage + cb) * pgsz;
++	*(volatile uint32_t *)(cbb + 0x0) = 0;                  /* SCTLR: translation off */
++	*(volatile uint32_t *)(gr1 + 0x800 + 4 * cb) = 1;       /* CBA2R: VA64 */
++	*(volatile uint32_t *)(gr1 + 4 * cb) = 1u << 16;        /* CBAR: S1 trans, S2 bypass */
++	*(volatile uint32_t *)(smmu + 0xc00 + 4 * n) = cb;      /* S2CR: translate via cb */
++	*(volatile uint32_t *)(smmu + 0x800 + 4 * n) = (1u << 31) | USB_SID;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	uint32_t smr = usb_rd(smmu, 0x800 + 4 * n), s2cr = usb_rd(smmu, 0xc00 + 4 * n);
++	uint32_t cbar = usb_rd(gr1, 4 * cb), sctlr = usb_rd(cbb, 0);
++	printf("SWEET USB: SMMU SMR%u 0x%08x S2CR 0x%08x, bank %u CBAR 0x%08x SCTLR 0x%08x\n",
++	    n, smr, s2cr, cb, cbar, sctlr);
++	return smr == ((1u << 31) | USB_SID) && s2cr == cb && cbar == (1u << 16) && !(sctlr & 1);
++}
++
+ static void
+ sweet_usb_gadget_start(vm_offset_t dwc)
+ {
+ 	thread_t thread;
+ 
+ 	ud.dwc = dwc;
+-	ud_step("alloc DMA");
++	ud_step("SMMU stream for USB");
++	bool low = false;
+ 	if (usb_is_gauguin()) {
++		uint64_t forced = 0;
++		bool smmu_ok = usb_smmu_open_gauguin();
++		low = !smmu_ok || PE_parse_boot_argn("sweetusbdma", &forced, sizeof(forced));
++		printf("SWEET USB: SMMU bypass for SID 0x540 %s; DMA in %s\n",
++		    smmu_ok ? "set" : "FAILED", low ? "ABL's low pages" : "kernel RAM");
++	}
++	ud_step("alloc DMA");
++	if (low) {
+ 		/*
+ 		 * gauguin: the controller reaches memory only through apps_smmu
+ 		 * (SID 0x540, set up by ABL, registers not accessible from here),

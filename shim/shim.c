@@ -417,7 +417,7 @@ void shim_main(uint64_t dtb)
 	stage = "usb";
 	con_scale(2);
 	con_clear(RED);
-	con_str("SHIM", DEVICE_NAME " usb probe (RPMh SH2 vote)");
+	con_str("SHIM", DEVICE_NAME " usb probe (SMMU bypass SID 0x540)");
 	probe_usb();
 	delay_ms(600000);
 	reset(20);

@@ -155,9 +155,10 @@ static void rpmh_probe(void)
 	uint32_t cn0 = cmddb_find(0x00304e43);	/* "CN0" */
 	uint32_t mc0 = cmddb_find(0x0030434d);	/* "MC0" */
 	uint32_t acv = cmddb_find(0x00564341);	/* "ACV" */
+	uint32_t sn10 = cmddb_find(0x30314e53);	/* "SN10" */
 	con_hex2(" bcm", "SH2=", sh2, "SH0=", sh0);
 	con_hex2(" bcm", "CN0=", cn0, "MC0=", mc0);
-	con_hex2(" bcm", "ACV=", acv, 0, 0);
+	con_hex2(" bcm", "ACV=", acv, "SN10=", sn10);
 	for (uint32_t t = 0; t < 9; t++) {
 		uintptr_t tb = RSC + 0x2a0 * t;
 		uint32_t en = rd(tb + 0x1c);
@@ -171,7 +172,62 @@ static void rpmh_probe(void)
 		}
 	}
 	(void)rd8;
-	rpmh_vote_bcm(sh2, sh0, mc0);
+	/* apps_smmu's own bus vote (DT qcom,msm-bus): gemnoc->snoc (SN10) -> cnoc (CN0) */
+	rpmh_vote_bcm(sn10, cn0, sh2);
+	(void)sh0; (void)mc0;
+}
+
+/*
+ * Give SID 0x540 a stream-match entry. First S2CR type bypass; Linux
+ * arm-smmu-qcom.c notes the hypervisor on some Qualcomm SoCs ignores that
+ * (reads back as fault), and then uses a context bank with translation off:
+ * S2CR -> translate via the last bank, CBAR type 1 (S1 translate, S2
+ * bypass), SCTLR.M = 0.
+ */
+static void smmu_bypass_usb(uint32_t nsmr, uint32_t ncb, uint32_t pgsz, uint32_t numpage)
+{
+	uint32_t n;
+	for (n = 0; n < nsmr; n++)
+		if (!(rd(SMMU + 0x800 + 4 * n) & (1U << 31)))
+			break;
+	if (n == nsmr) {
+		con_str("SMMU", "no free SMR");
+		return;
+	}
+	con_hex2(" free", "smr=", n, "s2cr=", rd(SMMU + 0xc00 + 4 * n));
+	wr(SMMU + 0xc00 + 4 * n, 1U << 16);			/* S2CR: bypass */
+	wr(SMMU + 0x800 + 4 * n, (1U << 31) | USB_SID);	/* SMR: valid, id, mask 0 */
+	__asm__ volatile("dsb sy" ::: "memory");
+	uint32_t s2cr = rd(SMMU + 0xc00 + 4 * n);
+	con_hex2(" set", "smr=", rd(SMMU + 0x800 + 4 * n), "s2cr=", s2cr);
+	if (((s2cr >> 16) & 3) == 1) {
+		con_str("SMMU", "SID 0x540 BYPASS ok");
+		return;
+	}
+	uint32_t cb = ncb - 1;
+	uintptr_t gr1 = SMMU + pgsz;
+	uintptr_t cbb = SMMU + (uintptr_t)(numpage + cb) * pgsz;
+	con_hex2(" cb", "idx=", cb, "cbar=", rd(gr1 + 4 * cb));
+	wr(cbb + 0x0, 0);				/* SCTLR: M = 0, translation off */
+	wr(gr1 + 0x800 + 4 * cb, 1);			/* CBA2R: VA64 */
+	wr(gr1 + 4 * cb, 1U << 16);			/* CBAR: S1 translate, S2 bypass */
+	wr(SMMU + 0xc00 + 4 * n, cb);			/* S2CR: translate via cb */
+	__asm__ volatile("dsb sy" ::: "memory");
+	con_hex2(" cb", "cbar=", rd(gr1 + 4 * cb), "sctlr=", rd(cbb));
+	con_hex2(" set", "s2cr=", rd(SMMU + 0xc00 + 4 * n), 0, 0);
+}
+
+/* One read per SMMU region, label first, so a hang names the region. */
+#define TRY(label, addr)	do { con_hex2(label, "rd ", (uint32_t)(addr), 0, 0); \
+	con_hex2(label, "val=", rd(addr), 0, 0); } while (0)
+static void smmu_regions(void)
+{
+	TRY(" tcu ver", 0x15182000UL + 0x18);	/* TCU_HW_VERSION_HLOS1 (Linux reads directly) */
+	TRY(" tbu1 st", 0x15182200UL);		/* anoc_1_tbu status-reg */
+	TRY(" tbu2 ack", 0x15189000UL + 0x20);	/* anoc_2_tbu DEBUG_SR_HALT_ACK */
+	TRY(" gr1 cbar", 0x15001000UL);		/* GR1 CBAR0 */
+	TRY(" cb0 sctl", 0x15080000UL);		/* CB0 SCTLR if 4 KiB pages, 128 banks */
+	TRY(" gr0 idr0", 0x15000020UL);		/* GR0 (hypervisor-mediated) */
 }
 
 static void smmu_probe(void)
@@ -213,15 +269,18 @@ static void smmu_probe(void)
 		smmu_walk(" abl evt", ttbr, tcr & 0x3f, ((uint64_t)evhi << 32) | evlo);
 		smmu_walk(" high pa", ttbr, tcr & 0x3f, 0x1046c4000ULL);
 	}
-	if (!found)
+	if (!found) {
 		con_str("SMMU", "no SMR matches SID 0x540");
+		smmu_bypass_usb(nsmr, ncb, pgsz, numpage);
+	}
 }
 
 void probe_usb(void)
 {
 	/* GCC/DWC3/QSCRATCH state is known (probe_usb_state); only RPMh/SMMU now. */
 	rpmh_probe();
-	con_str("USB", "rpmh done; reading SMMU (may hang)");
+	con_str("USB", "rpmh done; SMMU regions (may hang)");
+	smmu_regions();
 	smmu_probe();
 	con_str("USB", "probe done");
 }
