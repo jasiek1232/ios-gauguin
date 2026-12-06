@@ -56,7 +56,11 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
 3. Fill in the table above from the DTS. Fork ios-sweet to `ios-gauguin` and turn the constants into a per-device header.
 4. ✅ **Shim boots (2026-12-06).** `DEVICE=gauguin shim/build.sh` (constants in `shim/device.h`, stock DTB in
    `dtb/gauguin/dtb`), then `fastboot boot shim/out/shim-boot.img`: red screen with readable text, so the splash FB at
-   0xa0000000 is a8r8g8b8 with stride 1080*4. Next: read the UFS probe lines, then the MMU/GIC/SMP probe (milestone 3 path).
+   0xa0000000 is a8r8g8b8 with stride 1080*4. UFS probe (read-only) all OK: host enabled, link up
+   (hcs=0x10f), our UTRL taken; TUR/READ CAPACITY/READ(10) rc=0; LUN0 lastlba=0x01d82bff, 4K blocks (~118 GiB);
+   MBR 0xaa55 type 0xee, GPT "EFI PART"; partitions readable, **userdata on LUN0** at LBA 0x2c1000 (~107 GiB, f2fs),
+   so the sweet UFS root path should carry over. ABL put the ramdisk at 0xaa3fe000 (lo) - keep payload placement clear of it.
+   Next: MMU/GIC/SMP probe (milestone 3 path).
 5. XNU to the panic screen (ADT memory map, CPUs, timer). Still non-destructive: use the mockfs ramdisk root (patches 0021/0022/0024) before touching userdata.
 6. UFS root on `userdata`. **This erases Android user data**, so do it only after step 1, and only when you confirm it.
 7. USB networking/log (new PHY), then display power, keys, Novatek touch, battery.
