@@ -1,0 +1,28 @@
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -355,9 +355,17 @@
+ 	return usb_rd(ud.dwc, off);
+ }
+ 
++/* gauguin: the DMA buffer is outside kernel RAM, mapped uncached (0086). */
++static bool ud_dma_uncached;
++
+ static void
+ ud_sync(uint32_t off, uint32_t len)
+ {
++	if (ud_dma_uncached) {
++		/* No cache to maintain (and no kernel VA for its PA): order only. */
++		__asm__ volatile ("dsb sy" ::: "memory");
++		return;
++	}
+ 	flush_dcache64((addr64_t)(ud.dma_pa + off), len, TRUE);
+ }
+ 
+@@ -978,6 +986,7 @@
+ 		}
+ 		bzero((void *)ud.dma, UD_SIZE);
+ 		ud.dma_pa = pa;
++		ud_dma_uncached = true;
+ 	} else {
+ 		if (kmem_alloc_contig(kernel_map, &ud.dma, UD_SIZE, PAGE_MASK, 0, 0,
+ 		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
