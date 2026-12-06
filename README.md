@@ -1,5 +1,12 @@
 # ios-sweet
 
+> **About this repository (ios-gauguin):** this is effectively a fork of
+> [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet), just not one GitHub marks as a fork
+> (GitHub allows only one fork of a repo per account, and this account already has one for another phone).
+> `main` mirrors upstream. The port to the Xiaomi Mi 10T Lite (`gauguin`, SM7225) lives on the
+> [`gauguin`](https://github.com/jasiek1232/ios-gauguin/tree/gauguin) branch; see `docs/PORTING-gauguin.md` there.
+> All credit for ios-sweet goes to its authors; it is used under its MIT license.
+
 **Apple's iOS 16 running on a Redmi Note 10 Pro.**
 
 This project ports Apple's open-source XNU kernel (xnu-8796, the iOS 16 generation) to the Xiaomi Redmi Note 10 Pro (`sweet`, Qualcomm SM7150 / Snapdragon 732G). On top of it runs the **unmodified iOS 16.7.16 (20H392) userland of the iPhone X**: launchd, the system daemons, backboardd, SpringBoard and the stock apps.
