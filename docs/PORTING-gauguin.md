@@ -78,5 +78,11 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
    "SWEET FB: AppleCLCD 1080x2400 stride 4320 at 0xa0000000 ... presented as 1125x2436".
    The persistent console log (0047) only writes with `ufsrw=1`, so this boot left no log on userdata.
    Note: keys/touch/USB are off by boot-arg because they still use sweet's hardware.
+   **Hang:** the last console line is "SWEET FB: AppleCLCD ... presented as 1125x2436", then nothing (no panic drawn,
+   console not muted). On sweet the next lines are Skywalk self-tests, lo0, `BSD`, `Waiting on <dict>...`.
+   **RAM is not kept across a forced restart on gauguin:** `PROBE=log` (shim/logscan.c, read-only scan of the
+   0x1_00000000 bank for the kernel's text and its "Darwin Kernel Version" string) finds nothing after
+   Power+VolDown -> fastboot, not even the kernel image. (First version matched its own needles in fastboot's
+   download buffer at ~0x19c7de100; needles are now stored XOR'd.)
 6. UFS root on `userdata`. **This erases Android user data**, so do it only after step 1, and only when you confirm it.
 7. USB networking/log (new PHY), then display power, keys, Novatek touch, battery.

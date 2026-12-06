@@ -56,6 +56,7 @@ extern char _head[], _end[];
 
 /* 1 L2 + up to 2 L3 tables, plus slack to align to 16K at runtime */
 static uint64_t pt_pool[4 * NENT] __attribute__((aligned(4096)));
+static uint64_t *l2_live;
 
 void dcache_inval_range(uintptr_t start, uintptr_t end)
 {
@@ -104,6 +105,7 @@ int mmu_enable(struct mmu_info *info)
 		l2[blk] = (uintptr_t)l3 | D_TABLE;
 	}
 	info->n_l3 = n_l3;
+	l2_live = l2;
 
 	/* Image lines may be stale in the cache from ABL; we wrote memory directly. */
 	dcache_inval_range(img_lo, img_hi);
@@ -121,6 +123,20 @@ int mmu_enable(struct mmu_info *info)
 	wsr("sctlr_el1", sctlr);
 	__asm__ volatile("isb" ::: "memory");
 	info->sctlr_after = rsr("sctlr_el1");
+	return 0;
+}
+
+/*
+ * After mmu_enable(): map [lo, hi) (32MB aligned, plain DRAM only, never a
+ * carve-out) as Normal write-back, read-mostly, execute-never.
+ */
+int mmu_map_ram(uint64_t lo, uint64_t hi)
+{
+	if (!l2_live || (lo | hi) & (BLK_SIZE - 1) || hi > (8UL << 30))
+		return -1;
+	for (uint64_t pa = lo; pa < hi; pa += BLK_SIZE)
+		l2_live[pa >> BLK_SHIFT] = pa | WB_FLAGS | D_PXN | D_BLOCK;
+	__asm__ volatile("dsb ishst; tlbi vmalle1; dsb ish; isb" ::: "memory");
 	return 0;
 }
 

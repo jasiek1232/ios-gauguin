@@ -17,6 +17,9 @@
 #define GICR_SIZE		0x100000UL
 #define PSHOLD			0x0c264000UL	/* restart@c264000 */
 #define IMEM_RESTART_REASON	0x146aa65cUL	/* qcom,msm-imem@146aa000 restart_reason@65c */
+/* RAM bank XNU runs in (mkadt.py --highmem): plain DRAM, no carve-outs */
+#define LOG_RAM_LO		0x100000000UL
+#define LOG_RAM_HI		0x200000000UL
 
 #elif defined(DEVICE_SWEET) || !defined(DEVICE_NAME)
 /* Redmi Note 10 Pro (sweet), SM7150. */
@@ -31,6 +34,8 @@
 #define GICR_SIZE		0x100000UL
 #define PSHOLD			0x0c264000UL
 #define IMEM_RESTART_REASON	0x146aa65cUL	/* qcom,msm-imem restart_reason@65c */
+#define LOG_RAM_LO		0x100000000UL	/* mkadt.py --highmem bank */
+#define LOG_RAM_HI		0x1fe000000UL	/* 0x1_00000000 + 0xfcc00000, 32MB-aligned down */
 
 #else
 #error "unknown DEVICE"

@@ -5,7 +5,7 @@
 #include "console.h"
 #include "font.h"
 
-#define SCALE		3
+static int SCALE = 3;
 #define CH_W		(8 * SCALE)
 #define CH_H		(16 * SCALE)
 #define MARGIN		24
@@ -59,6 +59,28 @@ static void fmt_hex(char *buf, uint64_t v, int digits)
 	for (int i = 0; i < digits; i++)
 		buf[i] = hex[(v >> (4 * (digits - 1 - i))) & 0xf];
 	buf[digits] = 0;
+}
+
+void con_scale(int s)
+{
+	SCALE = s;
+}
+
+int con_cols(void)
+{
+	return (FB_W - 2 * MARGIN) / CH_W;
+}
+
+int con_rows_left(void)
+{
+	return (FB_H - MARGIN) / CH_H - row;
+}
+
+/* One full-width line of plain text (no label column). */
+void con_line(const char *s, uint32_t fg)
+{
+	put_str(0, s, fg);
+	row++;
 }
 
 void con_skip(void)

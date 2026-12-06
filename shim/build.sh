@@ -15,17 +15,19 @@ DTB="${DTB:-../dtb/$([ "$DEVICE" = sweet ] && echo boot_unpacked || echo "$DEVIC
 # PROBE=cpu: skip the loader/UFS path and run the MMU, PSCI, SMP and GIC probe.
 PROBE_FLAGS=""
 [ "${PROBE:-}" = cpu ] && PROBE_FLAGS="-DSHIM_PROBE_CPU"
+# PROBE=log: after a hung kernel and a forced restart, show its console text from RAM.
+[ "${PROBE:-}" = log ] && PROBE_FLAGS="-DSHIM_PROBE_LOG"
 CFLAGS="$PROBE_FLAGS -DDEVICE_${DEVICE^^} -O2 -ffreestanding -nostdlib -fno-pic -mgeneral-regs-only -mstrict-align -fno-stack-protector -Wall -Wextra"
 mkdir -p out
-for f in start.S shim.c console.c mmu.c fdt.c loader.c ufs.c; do
+for f in start.S shim.c console.c mmu.c fdt.c loader.c ufs.c logscan.c; do
 	$CC $CFLAGS -c $f -o out/${f%.*}.o
 done
 # The image runs wherever ABL puts it with no relocation pass: only the
 # header's image_size (start.o, linked at 0) may be an absolute address.
-abs=$(aarch64-linux-gnu-readelf -r out/shim.o out/console.o out/mmu.o out/fdt.o out/loader.o out/ufs.o | grep -c ABS64 || true)
+abs=$(aarch64-linux-gnu-readelf -r out/shim.o out/console.o out/mmu.o out/fdt.o out/loader.o out/ufs.o out/logscan.o | grep -c ABS64 || true)
 [ "$abs" = 0 ] || { echo "error: $abs absolute relocations in C objects" >&2; exit 1; }
 $CC $CFLAGS -static -T shim.ld -Wl,--build-id=none -Wl,--no-warn-rwx-segments -Wl,-N \
-	out/start.o out/shim.o out/console.o out/mmu.o out/fdt.o out/loader.o out/ufs.o -o out/shim.elf
+	out/start.o out/shim.o out/console.o out/mmu.o out/fdt.o out/loader.o out/ufs.o out/logscan.o -o out/shim.elf
 $OBJCOPY -O binary out/shim.elf out/Image
 # ABL copies the file; pad to image_size so .bss/stacks exist as zeroed bytes.
 size=$(aarch64-linux-gnu-nm out/shim.elf | awk '$3=="_end"{print strtonum("0x"$1)}')

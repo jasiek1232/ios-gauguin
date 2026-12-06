@@ -12,6 +12,7 @@
 #include "loader.h"
 #include "ufs.h"
 #include "device.h"
+#include "logscan.h"
 
 #define RESTART_BOOTLOADER	0x77665500U
 
@@ -384,7 +385,23 @@ void shim_main(uint64_t dtb)
 {
 	struct mmu_info mi;
 
-#ifndef SHIM_PROBE_CPU
+#ifdef SHIM_PROBE_LOG
+	/* Previous kernel's console text from RAM (read-only), see logscan.c. */
+	stage = "log";
+	con_scale(2);
+	con_clear(RED);
+	if (mmu_enable(&mi) || mmu_map_ram(LOG_RAM_LO, LOG_RAM_HI)) {
+		con_str("LOG", "mmu setup failed");
+	} else {
+		con_str("SHIM", DEVICE_NAME " log probe: scanning RAM (read-only)");
+		uint64_t t = now();
+		probe_log(LOG_RAM_LO, LOG_RAM_HI);
+		con_hex2("SCAN", "ms=", (uint32_t)((now() - t) / 19200), 0, 0);
+	}
+	delay_ms(600000);	/* 10 min to photograph */
+	reset(20);
+#endif
+#if !defined(SHIM_PROBE_CPU) && !defined(SHIM_PROBE_LOG)
 	/* An xnu payload in the ramdisk means: boot it (MMU stays off). */
 	stage = "loader";
 	con_clear(RED);
