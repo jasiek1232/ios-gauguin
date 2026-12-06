@@ -92,5 +92,22 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
    calling kminit`, ifnet lo0/gif0/stf0, then `Waiting on <dict>IOProviderClass IOMedia, Content Apple_HFS</dict>` and
    `Failed to write boot-picker-bringup-reason to NVRAM` (expected, no NVRAM). Same point as sweet's 0020 milestone.
    Kernel: Actions run 47686171644 (with 0082), ADT `--highmem --device gauguin`.
-6. **Next:** UFS root on `userdata`. **This erases Android user data**, so do it only after step 1, and only when you confirm it.
-7. USB networking/log (new PHY), then display power, keys, Novatek touch, battery.
+6. ✅ **iOS 16.7.16 lock screen on gauguin (2026-12-06).** Root: `tools/mkiosroot.sh` + `sweet-root-tweaks.py` on the
+   20H392 IPSW -> 16 GiB journaled HFS+, `fastboot flash userdata` (Android data erased, user-approved).
+   Linux `fsck.hfsplus -n` always reports "Volume header needs minor repair" on the fresh journaled volume even after
+   `-fy` (same quirk as upstream image v4); the build trusts `-fy` reporting "appears to be OK".
+   Boot-args: `debug=0xc serial=3 cpus=6 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1
+   ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 sweetfb_noconsole=1
+   sweetfb_hz=30 sweetusb=0 sweetkeys=0 sweettouch=0` (+ `sweetsample=lsd,SpringBoard,installcoordinationd` on the
+   boot that reached the lock screen). `cpus=6`: all six A55 cores come up via PSCI (`6/6 CPUs initialized`).
+   - Boot 1 (`cpus=1`, console over the GUI): root mounted (`userdata` LUN 0, 109595 MiB, read-write), ~100 daemons,
+     backboardd opens AppleCLCD and swaps frames (the Apple logo), datamigrator runs; kernel text hid the logo.
+   - Boot 2 (`cpus=6`, `sweetfb_noconsole=1`): Apple logo only. Samples symbolicated against the SystemOS cryptex's
+     dyld cache: SpringBoard blocked in `_LSContextInitCommon` / `__LAUNCH_SERVICES_IS_RESEEDING_ITS_DATABASE_AND_MAY_BLOCK__`
+     (first-boot LaunchServices database build by `lsd`); backboardd idle in its run loop.
+   - Boot 3: lock screen. The root is writable, so lsd's work from earlier boots carried over: the first boot on a
+     fresh root needs ~30+ minutes in total before SpringBoard draws.
+   Logs are read with `tools/sweet-log-pull.sh` from Lineage recovery (`fastboot boot`, ADB on); `logs/` stays out of git.
+   Expected noise: bluetoothd and fairplayd.H2 relaunch in a loop, driverkitd killed once.
+7. **Next:** input (power/volume keys via PM7250B PON + GPIO, Novatek NT36xxx touch on qupv3_se0_spi), then USB
+   networking/log (QUSB2 v2 PHY at 0x088e3000), display power, battery.
