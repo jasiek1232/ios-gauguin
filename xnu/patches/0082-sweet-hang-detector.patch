@@ -1,0 +1,90 @@
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -60,6 +60,11 @@
+ #include <vm/pmap.h>
+ #include <vm/vm_fault.h>
+ #include <vm/vm_kern.h>
++#if defined(SWEET)
++#include <pexpert/pexpert.h>
++#include <kern/clock.h>
++#include <arm/machine_routines.h>
++#endif
+ 
+ #include <sys/errno.h>
+ #include <sys/kdebug.h>
+@@ -1847,6 +1852,67 @@
+ 	__builtin_unreachable();
+ }
+ 
++#if defined(SWEET)
++/*
++ * Hang detector, boot-arg sweethang=N (seconds, default off): N seconds after
++ * the first timer interrupt, panic from the timer interrupt and report what
++ * the interrupted CPU was running (PC, LR and a frame-pointer backtrace, all
++ * unslid) plus how many timer interrupts arrived. No panic at all means the
++ * timer interrupts themselves stopped.
++ */
++static void
++sweet_hang_check(arm_saved_state_t *state)
++{
++	static int armed;               /* 0 = boot-arg not read yet, 1 = armed, -1 = off or fired */
++	static uint64_t deadline;
++	static uint32_t ticks;
++
++	if (armed < 0 || cpu_number() != 0) {
++		return;
++	}
++	if (armed == 0) {
++		uint32_t secs = 0;
++		uint64_t abs = 0;
++		if (!PE_parse_boot_argn("sweethang", &secs, sizeof(secs)) || secs == 0) {
++			armed = -1;
++			return;
++		}
++		nanoseconds_to_absolutetime((uint64_t)secs * NSEC_PER_SEC, &abs);
++		deadline = mach_absolute_time() + abs;
++		armed = 1;
++		return;
++	}
++	ticks++;
++	if (mach_absolute_time() < deadline) {
++		return;
++	}
++	armed = -1;
++
++	uint64_t bt[10] = { 0 };
++	uint64_t fp = get_saved_state_fp(state);
++	bool user = PSR64_IS_USER(get_saved_state_cpsr(state));
++	for (int i = 0; !user && i < 10 && fp != 0 && (fp & 0xf) == 0; i++) {
++		uint64_t frame[2];      /* saved fp, return address */
++		if (ml_nofault_copy((vm_offset_t)fp, (vm_offset_t)frame, sizeof(frame)) != sizeof(frame)) {
++			break;
++		}
++		bt[i] = (uint64_t)VM_KERNEL_UNSLIDE(frame[1]);
++		if (frame[0] <= fp) {
++			break;
++		}
++		fp = frame[0];
++	}
++	panic("sweethang: %u timer irqs, %s pc=0x%llx lr=0x%llx thread=%p\n"
++	    "bt %llx %llx %llx %llx %llx\n"
++	    "bt %llx %llx %llx %llx %llx",
++	    ticks, user ? "user" : "kernel",
++	    user ? get_saved_state_pc(state) : (uint64_t)VM_KERNEL_UNSLIDE(get_saved_state_pc(state)),
++	    user ? get_saved_state_lr(state) : (uint64_t)VM_KERNEL_UNSLIDE(get_saved_state_lr(state)),
++	    current_thread(),
++	    bt[0], bt[1], bt[2], bt[3], bt[4], bt[5], bt[6], bt[7], bt[8], bt[9]);
++}
++#endif /* SWEET */
++
+ void
+ sleh_irq(arm_saved_state_t *state)
+ {
+@@ -1874,6 +1940,7 @@
+ 		rtclock_intr(TRUE);
+ 		INTERRUPT_MASKED_DEBUG_END();
+ 		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
++		sweet_hang_check(state);
+ 	} else if (intid < 16) {
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_IPI);
+ 		/* Ack before handling so an IPI raised meanwhile is not lost */
