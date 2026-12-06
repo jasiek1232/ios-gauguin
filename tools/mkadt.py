@@ -49,7 +49,11 @@ DEVICES = {
         'HIGH_PHYS_BASE': 0x100000000, 'HIGH_MEM_SIZE': 0xff000000,
         'FB': 0xa0000000, 'FB_SIZE': 0x2300000,
         'COMPATIBLE': ('xiaomi,gauguin', 'qcom,sm7225'),
-        'CPU_COMPATIBLE': 'qcom,kryo570',
+        # kryo470 must stay: the CPU driver (patch 0018) and AppleKeyStore
+        # (0038) match IONameMatch 'qcom,kryo470'. Without it no CPU driver
+        # attaches, ml_set_max_cpus() is never called and the boot thread
+        # sleeps forever in ml_wait_max_cpus() (seen on gauguin, 2026-12-06).
+        'CPU_COMPATIBLE': ('qcom,kryo570', 'qcom,kryo470'),
         'CPU_FREQ': (1804800000, 2208000000),  # A55 / A77, descriptive only
     },
 }
@@ -165,7 +169,7 @@ def build(seed=None, qemu=False, highmem=False):
         cpu_nodes.append(node(f'cpu{core}', [
             ph(),
             ('device_type', cstr('cpu')),
-            ('compatible', cstr(dev('CPU_COMPATIBLE', 'qcom,kryo470')) + cstr('ARM,v8')),
+            ('compatible', b''.join(cstr(c) for c in dev('CPU_COMPATIBLE', ('qcom,kryo470',))) + cstr('ARM,v8')),
             ('reg', u32(core << 8)),  # actual MPIDR Aff1:Aff0, NOT logical ID
             ('cpu-id', u32(core)),   # descriptive: XNU assigns IDs by DT order
             ('cluster-id', u32(0)),  # descriptive; see ml_parse_cpu_topology
