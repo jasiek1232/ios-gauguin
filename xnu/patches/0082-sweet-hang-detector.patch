@@ -1,6 +1,6 @@
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -60,6 +60,11 @@
+@@ -60,6 +60,12 @@
  #include <vm/pmap.h>
  #include <vm/vm_fault.h>
  #include <vm/vm_kern.h>
@@ -8,23 +8,29 @@
 +#include <pexpert/pexpert.h>
 +#include <kern/clock.h>
 +#include <arm/machine_routines.h>
++#include <kern/thread_call.h>
 +#endif
  
  #include <sys/errno.h>
  #include <sys/kdebug.h>
-@@ -1847,6 +1852,88 @@
+@@ -1847,6 +1853,90 @@
  	__builtin_unreachable();
  }
  
 +#if defined(SWEET)
 +/*
-+ * Hang detector, boot-arg sweethang=N (seconds, default off): N seconds after
-+ * the first timer interrupt on CPU0, print what the interrupted CPU was
-+ * running and one line per kernel_task thread (id, state, wait event,
-+ * continuation, saved return addresses), then let the kernel carry on. No
-+ * output at all means the timer interrupts themselves stopped.
-+ * Addresses are printed as their low 32 bits (kernel image: 0xfffffe00xxxxxxxx).
++ * Hang detector, boot-arg sweethang=N (seconds, default off). The first
++ * timer interrupt on CPU0 arms a statically allocated thread call for N
++ * seconds later; it runs in an ordinary kernel thread (console output is not
++ * allowed from interrupt context) and prints one line per kernel_task thread:
++ * id, state, wait event, continuation, saved lr and frame-pointer return
++ * addresses, then returns. Addresses are printed as their low 32 bits
++ * (kernel image: 0xfffffe00xxxxxxxx). No output at all means thread calls
++ * (or timer interrupts) stopped as well.
 + */
++static thread_call_data_t sweet_hang_call;
++static volatile uint32_t sweet_hang_ticks;
++
 +static void
 +sweet_hang_bt(uint64_t fp, uint32_t *out, int n)
 +{
@@ -42,41 +48,13 @@
 +}
 +
 +static void
-+sweet_hang_check(arm_saved_state_t *state)
++sweet_hang_dump(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 +{
-+	static int armed;               /* 0 = boot-arg not read yet, 1 = armed, -1 = off or done */
-+	static uint64_t deadline;
-+	static uint32_t ticks;
-+
-+	if (armed < 0 || cpu_number() != 0) {
-+		return;
-+	}
-+	if (armed == 0) {
-+		uint32_t secs = 0;
-+		uint64_t abs = 0;
-+		if (!PE_parse_boot_argn("sweethang", &secs, sizeof(secs)) || secs == 0) {
-+			armed = -1;
-+			return;
-+		}
-+		nanoseconds_to_absolutetime((uint64_t)secs * NSEC_PER_SEC, &abs);
-+		deadline = mach_absolute_time() + abs;
-+		armed = 1;
-+		return;
-+	}
-+	ticks++;
-+	if (mach_absolute_time() < deadline) {
-+		return;
-+	}
-+	armed = -1;
-+
-+	bool user = PSR64_IS_USER(get_saved_state_cpsr(state));
-+	printf("SWEETHANG: %u timer irqs, %s pc=%x lr=%x cur=%llx slide=%lx\n",
-+	    ticks, user ? "user" : "kernel",
-+	    (uint32_t)get_saved_state_pc(state), (uint32_t)get_saved_state_lr(state),
-+	    (uint64_t)current_thread()->thread_id, (unsigned long)vm_kernel_slide);
-+
 +	thread_t th;
 +	int n = 0;
++
++	printf("SWEETHANG: %u timer irqs, dumper tid %llu, slide=%lx\n", sweet_hang_ticks,
++	    (unsigned long long)current_thread()->thread_id, (unsigned long)vm_kernel_slide);
 +	queue_iterate(&kernel_task->threads, th, thread_t, task_threads) {
 +		uint32_t bt[5] = { 0 };
 +		uint32_t lr = 0;
@@ -96,12 +74,37 @@
 +	}
 +	printf("SWEETHANG: %d threads listed\n", n);
 +}
++
++static void
++sweet_hang_check(__unused arm_saved_state_t *state)
++{
++	static int armed;               /* 0 = boot-arg not read yet, 1 = armed, -1 = off */
++
++	if (armed < 0 || cpu_number() != 0) {
++		return;
++	}
++	sweet_hang_ticks++;
++	/* Arm only once boot is well past thread_call_initialize(). */
++	if (armed == 1 || sweet_hang_ticks < 50) {
++		return;
++	}
++	uint32_t secs = 0;
++	uint64_t abs = 0;
++	if (!PE_parse_boot_argn("sweethang", &secs, sizeof(secs)) || secs == 0) {
++		armed = -1;
++		return;
++	}
++	nanoseconds_to_absolutetime((uint64_t)secs * NSEC_PER_SEC, &abs);
++	thread_call_setup(&sweet_hang_call, sweet_hang_dump, NULL);
++	thread_call_enter_delayed(&sweet_hang_call, mach_absolute_time() + abs);
++	armed = 1;
++}
 +#endif /* SWEET */
 +
  void
  sleh_irq(arm_saved_state_t *state)
  {
-@@ -1874,6 +1961,7 @@
+@@ -1874,6 +1964,7 @@
  		rtclock_intr(TRUE);
  		INTERRUPT_MASKED_DEBUG_END();
  		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
