@@ -11,3 +11,5 @@ struct mmu_info {
 
 int mmu_enable(struct mmu_info *info);
 uint64_t mmu_probe(uintptr_t va);
+/* Discard cached copies of [start, end): memory written by MMU-off cores. */
+void dcache_inval_range(uintptr_t start, uintptr_t end);

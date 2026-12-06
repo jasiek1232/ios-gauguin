@@ -12,7 +12,10 @@ esac
 # Stock DTB from the device's own boot.img (tools/unpack_bootv2.py); kept out of git.
 DTB="${DTB:-../dtb/$([ "$DEVICE" = sweet ] && echo boot_unpacked || echo "$DEVICE")/dtb}"
 [ -f "$DTB" ] || { echo "error: no stock DTB at $DTB (set DTB=...)" >&2; exit 1; }
-CFLAGS="-DDEVICE_${DEVICE^^} -O2 -ffreestanding -nostdlib -fno-pic -mgeneral-regs-only -mstrict-align -fno-stack-protector -Wall -Wextra"
+# PROBE=cpu: skip the loader/UFS path and run the MMU, PSCI, SMP and GIC probe.
+PROBE_FLAGS=""
+[ "${PROBE:-}" = cpu ] && PROBE_FLAGS="-DSHIM_PROBE_CPU"
+CFLAGS="$PROBE_FLAGS -DDEVICE_${DEVICE^^} -O2 -ffreestanding -nostdlib -fno-pic -mgeneral-regs-only -mstrict-align -fno-stack-protector -Wall -Wextra"
 mkdir -p out
 for f in start.S shim.c console.c mmu.c fdt.c loader.c ufs.c; do
 	$CC $CFLAGS -c $f -o out/${f%.*}.o

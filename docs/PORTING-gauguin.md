@@ -60,7 +60,16 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
    (hcs=0x10f), our UTRL taken; TUR/READ CAPACITY/READ(10) rc=0; LUN0 lastlba=0x01d82bff, 4K blocks (~118 GiB);
    MBR 0xaa55 type 0xee, GPT "EFI PART"; partitions readable, **userdata on LUN0** at LBA 0x2c1000 (~107 GiB, f2fs),
    so the sweet UFS root path should carry over. ABL put the ramdisk at 0xaa3fe000 (lo) - keep payload placement clear of it.
-   Next: MMU/GIC/SMP probe (milestone 3 path).
+   **CPU probe** (`DEVICE=gauguin PROBE=cpu shim/build.sh`), all pass on 2026-12-06:
+   - MMU on with the 16K granule (`tg16=1`, PARange 40-bit); image WB, FB non-cacheable, GIC device; caches give
+     ~40x on the FB fill and ~120x on the memory loop.
+   - PSCI 1.1, SMCCC 1.1. CPU_ON returns 0 for CPU1-7 and each reports MPIDR 0x81000100..0x81000700.
+     (Needed a cache invalidate on the boot core: the secondaries write with the MMU off.)
+   - GICv3: GICD_CTLR 0x10 -> 0x12, redistributor at 0x17a60000 awake; virtual timer is INTID 19 (30 IRQs/300 ms at
+     10 ms), SGI1 10/10.
+   - Known issue: the "reset to bootloader" path (IMEM restart_reason 0x77665500, then PSCI SYSTEM_RESET) boots MIUI
+     on gauguin instead of fastboot. Use Power + Volume Down for now.
+   Next: step 5 (ADT for gauguin in `tools/mkadt.py`, then an XNU build on Actions).
 5. XNU to the panic screen (ADT memory map, CPUs, timer). Still non-destructive: use the mockfs ramdisk root (patches 0021/0022/0024) before touching userdata.
 6. UFS root on `userdata`. **This erases Android user data**, so do it only after step 1, and only when you confirm it.
 7. USB networking/log (new PHY), then display power, keys, Novatek touch, battery.

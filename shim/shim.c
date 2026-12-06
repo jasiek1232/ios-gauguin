@@ -55,8 +55,17 @@ static inline void wr8(uintptr_t a, uint8_t v) { *(volatile uint8_t *)a = v; }
 extern char secondary_entry[];
 
 static const char *stage;	/* set at runtime: no absolute pointers in data */
-static volatile uint64_t sec_mpidr[NR_CPUS];
-static volatile uint64_t sec_probe[4];	/* CPU1 redistributor write test */
+/*
+ * Written by MMU-off secondaries, read by the boot core after a cache
+ * invalidate: keep them alone in their own cache lines.
+ */
+static volatile struct {
+	uint64_t mpidr[NR_CPUS];
+	uint64_t probe[4];	/* CPU1 redistributor write test */
+	uint64_t pad[4];
+} __attribute__((aligned(128))) secd;
+#define sec_mpidr secd.mpidr
+#define sec_probe secd.probe
 static volatile uint32_t irq_count, irq_other, irq_last;
 static volatile int irq_src;
 
@@ -188,6 +197,11 @@ static void __attribute__((unused)) test_smp(void)
 	for (int i = 1; i < NR_CPUS; i++)
 		ret[i] = smc(PSCI_CPU_ON, (uint64_t)i << 8, (uintptr_t)secondary_entry, i);
 	delay_ms(500);
+	/*
+	 * Secondaries run with the MMU off and write straight to memory; if this
+	 * core has its MMU and caches on, drop any stale cached copy first.
+	 */
+	dcache_inval_range((uintptr_t)&secd, (uintptr_t)&secd + sizeof(secd));
 	for (int i = 1; i < NR_CPUS; i++) {
 		char label[] = "CPU0";
 		label[3] = '0' + i;
@@ -370,6 +384,7 @@ void shim_main(uint64_t dtb)
 {
 	struct mmu_info mi;
 
+#ifndef SHIM_PROBE_CPU
 	/* An xnu payload in the ramdisk means: boot it (MMU stays off). */
 	stage = "loader";
 	con_clear(RED);
@@ -387,6 +402,7 @@ void shim_main(uint64_t dtb)
 	con_str("UFS", "probe done, reset in ~3 min");
 	delay_ms(180000);
 	reset(20);
+#endif
 
 	stage = "fill off";
 	uint64_t fill_off = ticks_fill(RED);
@@ -424,8 +440,17 @@ void shim_main(uint64_t dtb)
 	stage = "psci";
 	con_hex2("PSCI", "ver=", smc(PSCI_VERSION, 0, 0, 0), "smccc=", smc(SMCCC_VERSION, 0, 0, 0));
 	con_skip();
+#ifdef SHIM_PROBE_CPU
+	test_smp();
+	con_skip();
+#endif
 	test_gic();
 
 	stage = "done";
+#ifdef SHIM_PROBE_CPU
+	con_skip();
+	con_str("PROBE", "done, reset in ~3 min");
+	delay_ms(180000);
+#endif
 	reset(40);
 }

@@ -57,7 +57,7 @@ extern char _head[], _end[];
 /* 1 L2 + up to 2 L3 tables, plus slack to align to 16K at runtime */
 static uint64_t pt_pool[4 * NENT] __attribute__((aligned(4096)));
 
-static void dcache_inval_range(uintptr_t start, uintptr_t end)
+void dcache_inval_range(uintptr_t start, uintptr_t end)
 {
 	uint64_t line = 4UL << ((rsr("ctr_el0") >> 16) & 0xf);
 
