@@ -386,21 +386,11 @@ static int gmu_boot(void)
 	wr(GMU_REG(GMU_ICACHE_CFG), 1);
 	wr(GMU_REG(GMU_DCACHE_CFG), 1);
 	wr(GMU_REG(GMU_PWRCOL_CTRL), 0x9c40400);
-	/*
-	 * 3l: leave RPMH_CTRL alone (no GMU RPMh client): if the HFI start no
-	 * longer wedges memory, the GMU's RPMh votes were the cause.
-	 */
-	if (0)
 	wr(GMU_REG(GMU_RPMH_CTRL), rd(GMU_REG(GMU_RPMH_CTRL)) |
 	   1 | (1u << 4) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11));
 
 	con_str("STEP", "start cm3, wait init");
 	wr(GMU_REG(GMU_SYSRESET), 1);
-	/*
-	 * 3h: the CPU stalls on HFI_CTRL_INIT once the GMU runs. Write it now,
-	 * with the CM3 held in reset: a stall here means the register path
-	 * itself, not the firmware's reaction.
-	 */
 	con_hex2("fence", "ctrl", rd(GMU_REG(GMU_FENCE_CTRL)), "status", rd(GMU_REG(GMU_FENCE_ST)));
 	/*
 	 * 3j: SMMU address translation op (ATS1PR) for VA_HFI from the CPU:
@@ -414,45 +404,18 @@ static int gmu_boot(void)
 		con_hex2(" atos", "par", rd(cc + 0x50), "parhi", rd(cc + 0x54));
 		con_hex2(" atos", "timeout", to ? 1 : 0, "want", (uint32_t)GMEM_HFI);
 	}
-	con_str("3h", "write hfi_ctrl_init, cm3 in reset");
-	wr(GMU_REG(GMU_HFI_CTRL_INIT), 1);
-	__asm__ volatile("dsb sy" ::: "memory");
-	con_hex2("3h written", "hfic", rd(GMU_REG(GMU_HFI_CTRL)), "init", rd(GMU_REG(GMU_HFI_CTRL_INIT)));
-	wr(GMU_REG(GMU_CP_RESP), 0);
-	uintptr_t c3 = SMMU_CB(cb);
-	con_hex2("3i pre", "cbfsr", rd(c3 + CB_FSR), "q0 rd", rd(QHDR(0) + 40));
-	wr(GMU_REG(GMU_SYSRESET), 0);
-	__asm__ volatile("dsb sy" ::: "memory");
 	/*
-	 * 3h: written with the CM3 in reset the register works; the hang
-	 * comes when the firmware starts HFI. 3i: from here on touch no GMU
-	 * register (that stalls the CPU); watch only the SMMU, the queue
-	 * memory the GMU should read, and GPUCC, for 2 s.
+	 * 3m: kgsl's a6xx_gmu_start clears GBIF_HALT before releasing the CM3
+	 * ("may have asserted gbif halt ... not cleared if the gdsc was not
+	 * reset"); Linux clears it too (a619 has a GBIF). 3i-3l: the GMU's
+	 * first memory access after HFI start hangs without an SMMU fault.
 	 */
-	con_str("3i", "cm3 released, watching smmu/mem only");
-	uint32_t lastv[5] = { ~0u, ~0u, ~0u, ~0u, ~0u };
-	int nl = 0;
-	for (uint32_t ms = 0; ms <= 2000 && nl < 12; ms += 50) {
-		uint32_t v[5] = { rd(c3 + CB_FSR), rd(SMMU + 0x48), rd(c3 + CB_FAR),
-				  rd(QHDR(0) + 40), rd(GMEM_HFI) };
-		int ch = 0;
-		for (int i = 0; i < 5; i++)
-			if (v[i] != lastv[i])
-				ch = 1;
-		if (ch) {
-			con_hex2("3i ms/cbfsr", "ms", ms, "fsr", v[0]);
-			con_hex2(" gfsr/far", "gfsr", v[1], "far", v[2]);
-			con_hex2(" fsynr0/gfsynr", "fsynr0", rd(c3 + CB_FSYNR0), "gfsynr0", rd(SMMU + 0x50));
-			con_hex2(" mem", "q0 rd", v[3], "tbl0", v[4]);
-			nl += 4;
-			for (int i = 0; i < 5; i++)
-				lastv[i] = v[i];
-		}
-		spin_ms(50);
-	}
-	con_hex2("3i end", "farhi", rd(c3 + CB_FAR + 4), "gxgdsc", rd(GPUCC + GPUCC_GX_GDSCR));
-	con_hex2("3i end", "q1 wr", rd(QHDR(1) + 44), "log0", rd(GMEM_LOG));
-	con_str("3i", "now reading gmu init result (may stall)");
+	con_hex2("gbif", "halt", rd(GPU + 4 * 0x3c45), "ack", rd(GPU + 4 * 0x3c46));
+	con_hex2("gbif", "cx_cfg", rd(GPU + 4 * 0x3c00), "qsb0", rd(GPU + 4 * 0x3c03));
+	wr(GPU + 4 * 0x3c45, 0);
+	con_hex2("gbif cleared", "halt", rd(GPU + 4 * 0x3c45), "ack", rd(GPU + 4 * 0x3c46));
+	wr(GMU_REG(GMU_CP_RESP), 0);
+	wr(GMU_REG(GMU_SYSRESET), 0);
 	uint32_t r = 0;
 	int ok = 0;
 	for (int i = 0; i < 2000; i++) {
@@ -651,9 +614,26 @@ static void gmu_hfi(void)
 	wr(GMU_REG(GMU_G2H_CLR), 0xffffffff);
 
 	/* a6xx_gmu_fw_start, legacy: a6xx_gmu_gfx_rail_on (highest level) */
-	/* 3l: no GX rail (needs RPMh) and no SPTPRAC; HFI start alone. */
-	con_str("3l", "skip gfx rail + sptprac");
-		/*
+	step("gfx rail on (boot_slumber)");
+	wr(GMU_REG(GMU_BOOT_SLUMBER), 0);
+	wr(GMU_REG(GMU_GX_VOTE_IDX), gx[NGPU - 1] & 0xff);
+	wr(GMU_REG(GMU_MX_VOTE_IDX), (gx[NGPU - 1] >> 8) & 0xff);
+	if (oob("oob boot_slumber", 22, 30, 30, 0))
+		return;
+
+	/* a6xx_sptprac_enable */
+	step("sptprac enable");
+	wr(GMU_REG(GMU_SPTPRAC_CTL), 0x778000);
+	int to = 1;
+	for (int i = 0; i < 100 && to; i++) {
+		if ((rd(GMU_REG(GMU_SPTPRAC_ST)) & 0x38) == 0x28)
+			to = 0;
+		else
+			spin_ms(1);
+	}
+	con_hex2("sptprac", "status", rd(GMU_REG(GMU_SPTPRAC_ST)), "timeout", (uint32_t)to);
+
+	/*
 	 * Probe 3c reset the phone a few seconds after the BOOT_SLUMBER vote,
 	 * during "hfi ctrl init". Wait 10 s here first: a reset in this loop
 	 * means the GX/MX vote itself, not the HFI start.
@@ -674,8 +654,7 @@ static void gmu_hfi(void)
 	 * never acked it). 3g: MMU on, device memory is Device-nGnRE, so the
 	 * write can be acked early; read the rest without barriers.
 	 */
-	/* 3h: HFI_CTRL_INIT was written before the CM3 started; only watch. */
-	con_str("3h", "no write here, watching");
+	wr(GMU_REG(GMU_HFI_CTRL_INIT), 1);
 	uint32_t last[6] = { ~0u, ~0u, ~0u, ~0u, ~0u, ~0u };
 	int lines = 0;
 	rc = 1;

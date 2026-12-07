@@ -46,6 +46,31 @@ static void put_char(int col, char ch, uint32_t fg)
 		}
 }
 
+
+/*
+ * Start a line: past the bottom, wrap to the top. Clear this line and
+ * the next one, so the newest output is the text just above a blank band.
+ */
+static void clear_row(int r)
+{
+	int y0 = MARGIN + r * CH_H;
+	for (int y = y0; y < y0 + CH_H && y < FB_H; y++) {
+		volatile uint32_t *line = con_fb + y * (FB_STRIDE / 4);
+		for (int x = 0; x < FB_W; x++)
+			line[x] = con_bg;
+	}
+}
+
+static void begin_line(void)
+{
+	int rows = (FB_H - MARGIN) / CH_H;
+	if (row >= rows)
+		row = 0;
+	clear_row(row);
+	if (row + 1 < rows)
+		clear_row(row + 1);
+}
+
 static int put_str(int col, const char *s, uint32_t fg)
 {
 	while (*s)
@@ -79,6 +104,7 @@ int con_rows_left(void)
 /* One full-width line of plain text (no label column). */
 void con_line(const char *s, uint32_t fg)
 {
+	begin_line();
 	put_str(0, s, fg);
 	row++;
 }
@@ -90,6 +116,7 @@ void con_skip(void)
 
 void con_str(const char *label, const char *s)
 {
+	begin_line();
 	put_str(0, label, YELLOW);
 	put_str(LABEL_COLS, s, WHITE);
 	row++;
@@ -104,6 +131,7 @@ void con_hex(const char *label, uint64_t v)
 
 void con_hex2(const char *label, const char *a, uint32_t va, const char *b, uint32_t vb)
 {
+	begin_line();
 	char buf[9];
 	int col = put_str(0, label, YELLOW);
 	col = col < LABEL_COLS ? LABEL_COLS : col + 1;
