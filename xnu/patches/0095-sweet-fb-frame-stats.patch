@@ -1,0 +1,108 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -36,6 +36,11 @@
+  */
+ #include "SweetSurface.h"
+ 
++#include <kern/cpu_number.h>
++#include <kern/clock.h>
++
++static uint64_t sweet_fb_swap_count;
++
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ 
+ #if defined(SWEET)
+@@ -115,13 +120,22 @@
+ 	bool          fDirty;
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+-	uint32_t      fFadeStep;      /* fade-out steps done while off */
++	uint32_t      fFadeStep;
++	/* Frame statistics, logged every 5 s (SWEET FB: stats ...). */
++	uint64_t      fStatT0;        /* window start (mach_absolute_time) */
++	uint64_t      fStatVsync0;    /* fVsyncCount at window start */
++	uint64_t      fStatSwaps0;    /* sweet_fb_swap_count at window start */
++	uint32_t      fStatPresents;  /* panel copies in this window */
++	uint64_t      fStatCopyAbs;   /* total copy time (abs units) */
++	uint64_t      fStatCopyMax;   /* longest copy (abs units) */
++	uint32_t      fStatCpus;      /* CPUs that ran a copy (bit mask) */      /* fade-out steps done while off */
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+ 	void present(const uint8_t *rec);
++	void stats(uint64_t now);
+ };
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+@@ -253,12 +267,61 @@
+ 	}
+ 	IOLockUnlock(fb->fLock);
+ 	if (rec != NULL) {
++		uint64_t t0 = mach_absolute_time();
+ 		fb->present(rec);
++		uint64_t dt = mach_absolute_time() - t0;
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
++		fb->fStatPresents++;
++		fb->fStatCopyAbs += dt;
++		if (dt > fb->fStatCopyMax) {
++			fb->fStatCopyMax = dt;
++		}
++		fb->fStatCpus |= 1u << (cpu_number() & 31);
+ 	}
++	fb->stats(now);
+ 	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ }
+ 
++/* Every 5 s: swaps/s from iOS, panel copies/s, copy time, real vsync rate. */
++void
++AppleCLCD::stats(uint64_t now)
++{
++	if (fStatT0 == 0) {
++		fStatT0 = now;
++		fStatVsync0 = fVsyncCount;
++		fStatSwaps0 = sweet_fb_swap_count;
++		return;
++	}
++	uint64_t win_ns, avg_ns = 0, max_ns;
++	absolutetime_to_nanoseconds(now - fStatT0, &win_ns);
++	if (win_ns < 5ULL * NSEC_PER_SEC) {
++		return;
++	}
++	if (fStatPresents != 0) {
++		absolutetime_to_nanoseconds(fStatCopyAbs / fStatPresents, &avg_ns);
++	}
++	absolutetime_to_nanoseconds(fStatCopyMax, &max_ns);
++	uint64_t ms = win_ns / 1000000;
++	uint64_t swaps = sweet_fb_swap_count - fStatSwaps0;
++	uint64_t vsyncs = fVsyncCount - fStatVsync0;
++	char line[200];
++	snprintf(line, sizeof(line),
++	    "swaps %llu.%llu/s presents %llu.%llu/s vsync %llu.%llu/s copy avg %llu us max %llu us cpus 0x%x",
++	    swaps * 1000 / ms, (swaps * 10000 / ms) % 10,
++	    (uint64_t)fStatPresents * 1000 / ms, ((uint64_t)fStatPresents * 10000 / ms) % 10,
++	    vsyncs * 1000 / ms, (vsyncs * 10000 / ms) % 10,
++	    avg_ns / 1000, max_ns / 1000, fStatCpus);
++	IOLog("SWEET FB: stats %s\n", line);
++	setProperty("sweet-fb-stats", line);
++	fStatT0 = now;
++	fStatVsync0 = fVsyncCount;
++	fStatSwaps0 = sweet_fb_swap_count;
++	fStatPresents = 0;
++	fStatCopyAbs = 0;
++	fStatCopyMax = 0;
++	fStatCpus = 0;
++}
++
+ void
+ AppleCLCD::addClient(IOMobileFramebufferUserClient *client)
+ {
+@@ -287,7 +350,6 @@
+ }
+ 
+ static uint32_t sweet_fb_swaps_logged;
+-static uint64_t sweet_fb_swap_count;
+ 
+ /* Copy each enabled layer's surface into the panel memory (no scaling). */
+ /*
