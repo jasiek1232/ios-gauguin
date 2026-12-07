@@ -23,17 +23,25 @@ PROBE_FLAGS=""
 [ "${PROBE:-}" = usb ] && PROBE_FLAGS="-DSHIM_PROBE_USB"
 # PROBE=gpu (gauguin): Adreno 619 stage 1 (GPU CX power, GMU TCM, SMMU ids).
 [ "${PROBE:-}" = gpu ] && PROBE_FLAGS="-DSHIM_PROBE_GPU"
+# Its GMU firmware is the phone's own a619_gmu.bin (vendor partition dump, gitignored).
+GMU_FW_FLAGS=""
+if [ "${PROBE:-}" = gpu ]; then
+	GMU_FW="${GMU_FW:-$PWD/../research/vendor/x/firmware/a619_gmu.bin}"
+	[ -f "$GMU_FW" ] || { echo "error: no GMU firmware at $GMU_FW (set GMU_FW=...)" >&2; exit 1; }
+	GMU_FW_FLAGS="-DGMU_FW_PATH=\"$GMU_FW\""
+fi
 CFLAGS="$PROBE_FLAGS -DDEVICE_${DEVICE^^} -O2 -ffreestanding -nostdlib -fno-pic -mgeneral-regs-only -mstrict-align -fno-stack-protector -Wall -Wextra"
 mkdir -p out
 for f in start.S shim.c console.c mmu.c fdt.c loader.c ufs.c logscan.c touchprobe.c usbprobe.c gpuprobe.c; do
 	$CC $CFLAGS -c $f -o out/${f%.*}.o
 done
+$CC $CFLAGS $GMU_FW_FLAGS -c gpufw.S -o out/gpufw.o
 # The image runs wherever ABL puts it with no relocation pass: only the
 # header's image_size (start.o, linked at 0) may be an absolute address.
 abs=$(aarch64-linux-gnu-readelf -r out/shim.o out/console.o out/mmu.o out/fdt.o out/loader.o out/ufs.o out/logscan.o out/touchprobe.o out/usbprobe.o out/gpuprobe.o | grep -c ABS64 || true)
 [ "$abs" = 0 ] || { echo "error: $abs absolute relocations in C objects" >&2; exit 1; }
 $CC $CFLAGS -static -T shim.ld -Wl,--build-id=none -Wl,--no-warn-rwx-segments -Wl,-N \
-	out/start.o out/shim.o out/console.o out/mmu.o out/fdt.o out/loader.o out/ufs.o out/logscan.o out/touchprobe.o out/usbprobe.o out/gpuprobe.o -o out/shim.elf
+	out/start.o out/shim.o out/console.o out/mmu.o out/fdt.o out/loader.o out/ufs.o out/logscan.o out/touchprobe.o out/usbprobe.o out/gpuprobe.o out/gpufw.o -o out/shim.elf
 $OBJCOPY -O binary out/shim.elf out/Image
 # ABL copies the file; pad to image_size so .bss/stacks exist as zeroed bytes.
 size=$(aarch64-linux-gnu-nm out/shim.elf | awk '$3=="_end"{print strtonum("0x"$1)}')
