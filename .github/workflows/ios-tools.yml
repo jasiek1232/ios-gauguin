@@ -1,0 +1,111 @@
+name: ios-tools
+
+# Userland tools for the phone's iOS root (SSH over the USB link):
+# dropbear (SSH server, scp), bash (/bin/sh) and toybox (ls, cat, ps, ...),
+# built from their official upstream sources at pinned tags for arm64
+# iOS 16 with the iPhoneOS SDK and ad-hoc signed (the SWEET AMFI makes any
+# signed binary on the root a platform binary). Each tool builds on its own;
+# the artifact holds what built, the logs, and the exact source commits.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dropbear_tag:
+        description: tag in https://github.com/mkj/dropbear
+        default: DROPBEAR_2024.86
+      bash_tag:
+        description: tag in https://git.savannah.gnu.org/git/bash.git
+        default: bash-5.2
+      toybox_tag:
+        description: tag in https://github.com/landley/toybox
+        default: "0.8.11"
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          brew install autoconf automake >/dev/null 2>&1 || true
+          SDK=$(xcrun -sdk iphoneos --show-sdk-path)
+          CLANG=$(xcrun -sdk iphoneos -f clang)
+          echo "SDK=$SDK" >> $GITHUB_ENV
+          echo "CLANG=$CLANG" >> $GITHUB_ENV
+          echo "XFLAGS=-arch arm64 -isysroot $SDK -miphoneos-version-min=16.0" >> $GITHUB_ENV
+          mkdir -p out/bin out/logs
+          xcrun -sdk iphoneos --show-sdk-version | tee out/logs/sdk-version.txt
+
+      - name: Sources
+        run: |
+          set -e
+          git clone -q --depth 1 --branch "${{ inputs.dropbear_tag }}" https://github.com/mkj/dropbear src-dropbear
+          git clone -q --depth 1 --branch "${{ inputs.bash_tag }}" https://git.savannah.gnu.org/git/bash.git src-bash
+          git clone -q --depth 1 --branch "${{ inputs.toybox_tag }}" https://github.com/landley/toybox src-toybox
+          for d in dropbear bash toybox; do
+            echo "$d $(git -C src-$d describe --tags --always) $(git -C src-$d rev-parse HEAD)"
+          done | tee out/SOURCES.txt
+
+      - name: dropbear
+        continue-on-error: true
+        run: |
+          set -ex
+          cd src-dropbear
+          [ -x configure ] || autoconf
+          [ -f config.h.in ] || autoheader
+          cat > localoptions.h <<'EOF'
+          /* SWEET: key-only root login over the USB link */
+          #define DROPBEAR_SVR_PASSWORD_AUTH 0
+          #define DROPBEAR_SVR_PAM_AUTH 0
+          #define DEFAULT_PATH "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+          #define DEFAULT_ROOT_PATH "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+          #define DROPBEAR_SFTPSERVER 0
+          EOF
+          ./configure --host=aarch64-apple-darwin CC="$CLANG" CFLAGS="$XFLAGS -O2" LDFLAGS="$XFLAGS" \
+            --disable-zlib --disable-lastlog --disable-utmp --disable-utmpx --disable-wtmp \
+            --disable-wtmpx --disable-pututline --disable-pututxline --disable-harden \
+            > ../out/logs/dropbear-configure.log 2>&1 || { tail -60 ../out/logs/dropbear-configure.log; exit 1; }
+          make -j4 PROGRAMS="dropbear dropbearkey scp dbclient" MULTI=1 > ../out/logs/dropbear-make.log 2>&1 \
+            || { tail -60 ../out/logs/dropbear-make.log; exit 1; }
+          cp dropbearmulti ../out/bin/
+
+      - name: bash
+        continue-on-error: true
+        run: |
+          set -ex
+          cd src-bash
+          ./configure --host=aarch64-apple-darwin --build=$(./support/config.guess) \
+            CC="$CLANG" CFLAGS="$XFLAGS -O2" LDFLAGS="$XFLAGS" CC_FOR_BUILD=clang \
+            --without-bash-malloc --disable-nls --without-installed-readline \
+            > ../out/logs/bash-configure.log 2>&1 || { tail -60 ../out/logs/bash-configure.log; exit 1; }
+          make -j4 > ../out/logs/bash-make.log 2>&1 || { tail -80 ../out/logs/bash-make.log; exit 1; }
+          cp bash ../out/bin/
+
+      - name: toybox
+        continue-on-error: true
+        run: |
+          set -ex
+          cd src-toybox
+          make macos_defconfig > ../out/logs/toybox-config.log 2>&1
+          make -j4 toybox HOSTCC=clang CC="$CLANG" CFLAGS="$XFLAGS -O2" LDFLAGS="$XFLAGS" \
+            > ../out/logs/toybox-make.log 2>&1 || { tail -80 ../out/logs/toybox-make.log; exit 1; }
+          cp toybox ../out/bin/
+          ./toybox 2>/dev/null | head -1 || true
+
+      - name: Sign and list
+        run: |
+          set -x
+          cd out/bin
+          for f in *; do
+            codesign -s - -f "$f"
+            file "$f"
+            codesign -dv "$f" 2>&1 | grep -E 'Identifier|Format|CodeDirectory' || true
+            otool -L "$f" | tail -n +2
+          done | tee ../logs/binaries.txt
+          cd .. && shasum -a 256 bin/* | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-tools
+          path: out
