@@ -177,4 +177,14 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
    - Limits: no DVFS/thermal policy (LMh in firmware still caps), and the ADT presents one homogeneous cluster, so
      XNU does not prefer the A77s for single-threaded work (a single job usually lands on an A55).
    Boot-args now: `cpus=8 ... sweetcpufreq=1` (image `shim/out/shim-boot-cpu92max.img`).
-12. **Next:** P/E clusters in the ADT so the scheduler prefers the A77s; display power, battery.
+12. **Scheduler prefers the A77s (2026-12-07, patches 0093-0094).** Real P/E clusters are out of reach for now: the
+   SWEET board config has `MAX_CPU_CLUSTERS 1`, so `__ARM_AMP__` and the Edge scheduler are compiled out, and Edge
+   expects Apple's CLPC to drive core recommendations. Instead the SMP scheduler gets a big-core mask,
+   `sweetfast=0xc0` (logical cpu6/7; unset = unchanged behaviour, so sweet is unaffected):
+   - 0093: `choose_processor` and `machine_choose_processor` take an idle big CPU before the lowest-numbered idle CPU.
+   - 0094: a little CPU sheds its ordinary (non-RT, unbound) thread when a big CPU is idle (`csw_check_locked`,
+     `thread_select`), and a big CPU going idle IPIs one busy little CPU (`sched_SMT_balance`).
+   bash busy-loop timings (A77 2208 MHz, A55 1804 MHz): 1 job 6.0 s (0092) -> 4.5 s (0093) -> **1.1 s** (0094);
+   2 jobs 6.7 -> 1.2 s; 6 jobs 4.4 -> 2.8 s; 8 jobs ~4.2 s unchanged.
+   Boot-args now: `cpus=8 ... sweetcpufreq=1 sweetfast=0xc0` (image `shim/out/shim-boot-fast94.img`).
+13. **Next:** display power, battery; later DVFS/thermal policy instead of fixed max clocks.
