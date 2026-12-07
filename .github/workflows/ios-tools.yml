@@ -14,8 +14,8 @@ on:
         description: tag in https://github.com/mkj/dropbear
         default: DROPBEAR_2024.86
       bash_tag:
-        description: tag in https://git.savannah.gnu.org/git/bash.git
-        default: bash-5.2
+        description: release tarball in https://ftp.gnu.org/gnu/bash/ (GPG-verified)
+        default: bash-5.2.37
       toybox_tag:
         description: tag in https://github.com/landley/toybox
         default: "0.8.11"
@@ -26,7 +26,7 @@ on:
 
 env:
   DROPBEAR_TAG: ${{ inputs.dropbear_tag || 'DROPBEAR_2024.86' }}
-  BASH_TAG: ${{ inputs.bash_tag || 'bash-5.2' }}
+  BASH_TAG: ${{ inputs.bash_tag || 'bash-5.2.37' }}
   TOYBOX_TAG: ${{ inputs.toybox_tag || '0.8.11' }}
 
 jobs:
@@ -47,14 +47,22 @@ jobs:
           xcrun -sdk iphoneos --show-sdk-version | tee out/logs/sdk-version.txt
 
       - name: Sources
+        continue-on-error: true
         run: |
-          set -e
-          git clone -q --depth 1 --branch "$DROPBEAR_TAG" https://github.com/mkj/dropbear src-dropbear
-          git clone -q --depth 1 --branch "$BASH_TAG" https://git.savannah.gnu.org/git/bash.git src-bash
-          git clone -q --depth 1 --branch "$TOYBOX_TAG" https://github.com/landley/toybox src-toybox
-          for d in dropbear bash toybox; do
-            echo "$d $(git -C src-$d describe --tags --always) $(git -C src-$d rev-parse HEAD)"
-          done | tee out/SOURCES.txt
+          for r in "dropbear $DROPBEAR_TAG https://github.com/mkj/dropbear" \
+                   "toybox $TOYBOX_TAG https://github.com/landley/toybox"; do
+            set -- $r
+            git clone -q --depth 1 --branch "$2" "$3" "src-$1" \
+              && echo "$1 $2 $3 $(git -C src-$1 rev-parse HEAD)" | tee -a out/SOURCES.txt
+          done
+          # bash: GNU release tarball, signature checked against the GNU keyring
+          base=https://ftp.gnu.org/gnu/bash
+          curl -fsSLO "$base/$BASH_TAG.tar.gz" && curl -fsSLO "$base/$BASH_TAG.tar.gz.sig" \
+            && curl -fsSLO https://ftp.gnu.org/gnu/gnu-keyring.gpg \
+            && gpg --no-default-keyring --keyring ./gnu-keyring.gpg --verify "$BASH_TAG.tar.gz.sig" "$BASH_TAG.tar.gz" 2>&1 | tee out/logs/bash-gpg.txt \
+            && grep -q 'Good signature' out/logs/bash-gpg.txt \
+            && mkdir src-bash && tar -xzf "$BASH_TAG.tar.gz" -C src-bash --strip-components=1 \
+            && echo "bash $BASH_TAG $base/$BASH_TAG.tar.gz sha256 $(shasum -a 256 $BASH_TAG.tar.gz | cut -d' ' -f1) (GPG good)" | tee -a out/SOURCES.txt
 
       - name: dropbear
         continue-on-error: true
