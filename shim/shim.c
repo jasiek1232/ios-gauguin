@@ -427,7 +427,7 @@ void shim_main(uint64_t dtb)
 	stage = "gpu";
 	con_scale(2);
 	con_clear(RED);
-	con_str("SHIM", DEVICE_NAME " gpu probe stage 1 (Adreno 619 CX)");
+	con_str("SHIM", DEVICE_NAME " gpu probe stage 3 (Adreno 619 HFI + GX)");
 	probe_gpu();
 	delay_ms(600000);
 	reset(20);

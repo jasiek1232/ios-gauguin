@@ -19,6 +19,8 @@
  *
  * Stage 1b: the SH0 bus vote starts gpu_memnoc_gfx and gpu_snoc_dvm_gfx.
  * Stage 2 (gmu_boot): GMU cold boot, see below.
+ * Stage 3 (gmu_hfi): HFI v1 handshake, DCVS to 253 MHz, OOB GPU_SET, then a
+ * GPU register test if the GX GDSC came on.
  *
  * Each step prints its label first: a hung bus access leaves that label as
  * the last line on screen.
@@ -313,6 +315,7 @@ static void rpmh_init(void)
 static void hfi_table(void)
 {
 	/* Table header (6 dwords), then 3 queue headers (12 dwords each). */
+	static const uint32_t qid[3] = { 0, 4, 5 };
 	uintptr_t t = GMEM_HFI;
 	wr(t + 0, 0);
 	wr(t + 4, 6 * 4 + 3 * 12 * 4);
@@ -324,7 +327,7 @@ static void hfi_table(void)
 		uintptr_t h = t + 24 + 48 * q;
 		wr(h + 0, 1);					/* status */
 		wr(h + 4, VA_HFI + 0x1000 * (q + 1));		/* iova */
-		wr(h + 8, (10u << 8) | (uint32_t)q);		/* type: ids 0 1 2 */
+		wr(h + 8, (10u << 8) | qid[q]);			/* legacy GMU: ids 0 4 5 */
 		wr(h + 12, 0x1000 >> 2);
 		wr(h + 24, 1);
 		wr(h + 28, 1);
@@ -332,30 +335,27 @@ static void hfi_table(void)
 	}
 }
 
-static void gmu_boot(void)
+static int gmu_cb;
+
+static int gmu_boot(void)
 {
 	uint32_t fwsize = (uint32_t)(gmu_fw_end - gmu_fw);
 	con_hex2("gmu fw", "size", fwsize, "word0", fwsize >= 4 ? *(const uint32_t *)gmu_fw : 0);
 	if (fwsize == 0 || fwsize > 0x8000 || (fwsize & 3)) {
 		con_str("gmu fw", "BAD SIZE, stop");
-		return;
+		return -1;
 	}
 	con_str("STEP", "adreno smmu setup");
 	int cb = smmu_setup();
 	if (cb < 0)
-		return;
+		return -1;
+	gmu_cb = cb;
 	con_str("STEP", "rscc");
 	rpmh_init();
 	hfi_table();
 
-	con_str("STEP", "rsc wake");
+	/* Cold boot: no RSC wake (Linux only does it when PDC_SLEEP is set). */
 	wr(GMU_REG(GMU_GENERAL_7), 1);			/* TCM retention */
-	wr(GMU_REG(GMU_RSCC_REQ), 1u << 1);
-	int rc = wait_bit(GMU_REG(GMU_RSCC_ACK), 1u << 1, 1, 200);
-	int rc2 = wait_bit(RSCC_REG(0x0101), 0xffffffff, 0, 10);
-	wr(GMU_REG(GMU_RSCC_REQ), 0);
-	con_hex2("rsc wake", "ack_to", rc ? 1 : 0, "busy_to", rc2 ? 1 : 0);
-	con_hex2("rsc", "status0", rd(RSCC_REG(0x0004)), "pdc_en", rd(PDC_REG(0x1140)));
 
 	con_str("STEP", "load fw into itcm");
 	for (uint32_t o = 0; o < fwsize; o += 4)
@@ -394,10 +394,267 @@ static void gmu_boot(void)
 	}
 	uintptr_t c = SMMU_CB(cb);
 	con_hex2(ok ? "GMU BOOTED" : "gmu TIMEOUT", "init", r, "hfictl", rd(GMU_REG(GMU_HFI_CTRL)));
-	con_hex2("gmu fw ver", "ver", rd(GMU_REG(GMU_FW_VERSION)), "gfsr", rd(SMMU + 0x48));
-	con_hex2("cb fault", "fsr", rd(c + CB_FSR), "far", rd(c + CB_FAR));
-	con_hex2("cb fault", "farhi", rd(c + CB_FAR + 4), "fsynr0", rd(c + CB_FSYNR0));
-	con_hex2("gmu log", "w0", rd(GMEM_LOG), "w1", rd(GMEM_LOG + 4));
+	if (!ok) {
+		con_hex2("cb fault", "fsr", rd(c + CB_FSR), "far", rd(c + CB_FAR));
+		con_hex2("cb fault", "farhi", rd(c + CB_FAR + 4), "fsynr0", rd(c + CB_FSYNR0));
+	}
+	return ok ? 0 : -1;
+}
+
+/* ---- stage 3: HFI v1 (legacy GMU), DCVS, OOB GPU_SET ---- */
+
+#define GMU_H2G_SET	0x1f994		/* HOST2GMU_INTR_SET */
+#define GMU_G2H_INFO	0x1f992		/* GMU2HOST_INTR_INFO */
+#define GMU_G2H_CLR	0x1f991		/* GMU2HOST_INTR_CLR */
+#define GMU_DCVS_ACK	0x1cbfc
+#define GMU_DCVS_PERF	0x1cbfd
+#define GMU_DCVS_BW	0x1cbfe
+#define GMU_DCVS_RET	0x1cbff
+#define CMDDB		0x80860000UL
+
+#define QHDR(q)		(GMEM_HFI + 24 + 48 * (q))
+#define QDATA(q)	(GMEM_HFI + 0x1000 * ((q) + 1))
+#define QSIZE		(0x1000 / 4)
+
+/*
+ * Lagoon GPU levels (stock DT speed-bin 0 / Linux sm6350.dtsi): RPMh level
+ * per frequency; index 0 is "off", as in a6xx_gmu_build_freq_table.
+ */
+#define NGPU	8
+static const uint32_t gpu_khz[NGPU] = { 0, 253000, 355000, 430000, 565000, 650000, 800000, 850000 };
+static const uint32_t gpu_lvl[NGPU] = { 0, 64, 128, 192, 256, 320, 384, 416 };
+static const uint32_t gmu_khz[2] = { 0, 200000 };
+static const uint32_t gmu_lvl[2] = { 0, 48 };	/* MIN_SVS */
+
+static uint32_t hfi_seq;
+static uint32_t hfi_resp[4];
+
+/* cmd-db aux data (u16 levels) for an id of up to 8 chars, e.g. "gfx.lvl". */
+static int cmddb_aux(uint32_t id0, uint32_t id1, uintptr_t *aux, uint32_t *len)
+{
+	uintptr_t data = CMDDB + 144;
+	for (int slv = 0; slv < 8; slv++) {
+		uintptr_t h = CMDDB + 8 + 16 * slv;
+		uint32_t w0 = rd(h), w1 = rd(h + 4);
+		uint32_t hoff = w0 >> 16, doff = w1 & 0xffff, cnt = w1 >> 16;
+		for (uint32_t e = 0; e < cnt && e < 512; e++) {
+			uintptr_t ent = data + hoff + 24 * e;
+			if (rd(ent) != id0 || rd(ent + 4) != id1)
+				continue;
+			uint32_t w5 = rd(ent + 20);
+			*len = w5 & 0xffff;
+			*aux = data + doff + (w5 >> 16);
+			return 0;
+		}
+	}
+	return -1;
+}
+
+static uint32_t aux16(uintptr_t aux, uint32_t i)
+{
+	return (rd(aux + 2 * (i & ~1u)) >> (16 * (i & 1))) & 0xffff;
+}
+
+#define ID_GFX	0x2e786667u, 0x006c766cu	/* "gfx.lvl" */
+#define ID_CX	0x6c2e7863u, 0x00006c76u	/* "cx.lvl" */
+#define ID_MX	0x6c2e786du, 0x00006c76u	/* "mx.lvl" */
+
+/* a6xx_gmu_rpmh_arc_votes_init */
+static int arc_votes(uint32_t *votes, const uint32_t *lvl, int n,
+		     uint32_t p0, uint32_t p1, uint32_t s0, uint32_t s1)
+{
+	uintptr_t pri, sec;
+	uint32_t plen, slen;
+	if (cmddb_aux(p0, p1, &pri, &plen) || cmddb_aux(s0, s1, &sec, &slen))
+		return -1;
+	plen /= 2;
+	slen /= 2;
+	for (int i = 0; i < n; i++) {
+		uint32_t pindex = 0, sindex = 0, j;
+		for (j = 0; j < plen; j++)
+			if (aux16(pri, j) >= lvl[i]) {
+				pindex = j;
+				break;
+			}
+		if (j == plen)
+			return -2;
+		for (j = 0; j < slen; j++) {
+			if (aux16(sec, j) >= lvl[i]) {
+				sindex = j;
+				break;
+			} else if (aux16(sec, j)) {
+				sindex = j;
+			}
+		}
+		votes[i] = (aux16(pri, pindex) << 16) | (sindex << 8) | pindex;
+	}
+	return 0;
+}
+
+/* a6xx_hfi_send_msg + a6xx_hfi_wait_for_ack. Returns the GMU's error code. */
+static int hfi_send(uint32_t id, uint32_t *msg, uint32_t dwords)
+{
+	uint32_t seq = ++hfi_seq & 0xfff;
+	msg[0] = (seq << 20) | (dwords << 8) | id;
+	uintptr_t h = QHDR(0);
+	uint32_t w = rd(h + 44);
+	for (uint32_t i = 0; i < dwords; i++) {
+		wr(QDATA(0) + 4 * w, msg[i]);
+		w = (w + 1) % QSIZE;
+	}
+	for (; w % 4; w = (w + 1) % QSIZE)
+		wr(QDATA(0) + 4 * w, 0xfafafafa);
+	wr(h + 44, w);
+	wr(GMU_REG(GMU_H2G_SET), 1);
+
+	for (int t = 0; t < 1000; t++) {
+		if (rd(GMU_REG(GMU_G2H_INFO)) & 1) {
+			wr(GMU_REG(GMU_G2H_CLR), 1);
+			uintptr_t rh = QHDR(1);
+			while (rd(rh + 40) != rd(rh + 44)) {
+				uint32_t r = rd(rh + 40), hdr = rd(QDATA(1) + 4 * r);
+				uint32_t n = (hdr >> 8) & 0xff, buf[8] = { 0 };
+				for (uint32_t i = 0; i < n; i++) {
+					uint32_t v = rd(QDATA(1) + 4 * r);
+					if (i < 8)
+						buf[i] = v;
+					r = (r + 1) % QSIZE;
+				}
+				r = ((r + 3) & ~3u) % QSIZE;
+				wr(rh + 40, r);
+				if ((hdr & 0xff) == 100) {	/* F2H error */
+					con_hex2("hfi F2H ERROR", "code", buf[1], "p0", buf[2]);
+					continue;
+				}
+				if ((buf[1] >> 20) == seq) {
+					for (int i = 0; i < 4; i++)
+						hfi_resp[i] = buf[3 + i];
+					return (int)buf[2];
+				}
+			}
+		}
+		spin_ms(1);
+	}
+	con_hex2("hfi NO ACK", "id", id, "g2h", rd(GMU_REG(GMU_G2H_INFO)));
+	return -1;
+}
+
+/* Legacy OOB: set bit, wait ack bit, ack it, then clear (a6xx_gmu_set/clear_oob). */
+static int oob(const char *name, int set, int ack, int clear, int do_clear)
+{
+	wr(GMU_REG(GMU_H2G_SET), 1u << set);
+	int rc = wait_bit(GMU_REG(GMU_G2H_INFO), 1u << ack, 1, 1000);
+	wr(GMU_REG(GMU_G2H_CLR), 1u << ack);
+	if (do_clear)
+		wr(GMU_REG(GMU_H2G_SET), 1u << clear);
+	con_hex2(name, "timeout", rc ? 1 : 0, "g2h", rd(GMU_REG(GMU_G2H_INFO)));
+	return rc;
+}
+
+static void gmu_hfi(void)
+{
+	static uint32_t msg[192];
+	uint32_t gx[NGPU], cx[2];
+
+	con_str("STEP", "arc votes from cmd-db");
+	int rc = arc_votes(gx, gpu_lvl, NGPU, ID_GFX, ID_MX);
+	int rc2 = arc_votes(cx, gmu_lvl, 2, ID_CX, ID_MX);
+	if (rc || rc2) {
+		con_hex2("arc votes FAILED", "gx", (uint32_t)rc, "cx", (uint32_t)rc2);
+		return;
+	}
+	con_hex2("votes", "gx253", gx[1], "gx850", gx[7]);
+	con_hex2("votes", "cx200", cx[1], "gx565", gx[4]);
+
+	con_str("STEP", "hfi init");
+	for (int i = 0; i < 192; i++)
+		msg[i] = 0;
+	msg[1] = 0;			/* seg_id */
+	msg[2] = VA_DEBUG;
+	msg[3] = 0x4000;
+	msg[4] = 0;			/* GMU_COLD_BOOT */
+	rc = hfi_send(0, msg, 5);
+	con_hex2("hfi init", "rc", (uint32_t)rc, "seq", hfi_seq);
+	if (rc)
+		return;
+
+	msg[1] = (1u << 28) | (1u << 19) | (1u << 17);
+	rc = hfi_send(1, msg, 2);
+	con_hex2("hfi fw version", "rc", (uint32_t)rc, "ver", hfi_resp[0]);
+
+	/* perf_table_v1: header, ngpu, ngmu, gx[16]{vote,freq}, cx[4]{vote,freq} */
+	for (int i = 0; i < 192; i++)
+		msg[i] = 0;
+	msg[1] = NGPU;
+	msg[2] = 2;
+	for (int i = 0; i < NGPU; i++) {
+		msg[3 + 2 * i] = gx[i];
+		msg[4 + 2 * i] = gpu_khz[i];
+	}
+	for (int i = 0; i < 2; i++) {
+		msg[35 + 2 * i] = cx[i];
+		msg[36 + 2 * i] = gmu_khz[i];
+	}
+	int rp = hfi_send(4, msg, 43);
+
+	/* bw table (a619_build_bw_table): 13 levels, 3 DDR cmds, 1 CNOC cmd */
+	static const uint32_t ddr[13][3] = {
+		{ 0x40000000, 0x40000000, 0x40000000 },
+		{ 0x6000030c, 0x600000db, 0x60000008 },
+		{ 0x60000618, 0x600001b6, 0x60000008 },
+		{ 0x60000925, 0x60000291, 0x60000008 },
+		{ 0x60000dc1, 0x600003dc, 0x60000008 },
+		{ 0x600010ad, 0x600004ae, 0x60000008 },
+		{ 0x600014c3, 0x600005d4, 0x60000008 },
+		{ 0x6000176a, 0x60000693, 0x60000008 },
+		{ 0x60001f01, 0x600008b5, 0x60000008 },
+		{ 0x60002940, 0x60000b95, 0x60000008 },
+		{ 0x60002f68, 0x60000d50, 0x60000008 },
+		{ 0x60003700, 0x60000f71, 0x60000008 },
+		{ 0x60003fce, 0x600011ea, 0x60000008 },
+	};
+	for (int i = 0; i < 192; i++)
+		msg[i] = 0;
+	msg[1] = 13;			/* bw_level_num */
+	msg[2] = 1;			/* cnoc_cmds_num */
+	msg[3] = 3;			/* ddr_cmds_num */
+	msg[6] = 0x50054;		/* cnoc_cmds_addrs[0] */
+	msg[12] = 0x40000000;		/* cnoc_cmds_data[0][0] */
+	msg[24] = 0x50000;		/* ddr_cmds_addrs */
+	msg[25] = 0x50004;
+	msg[26] = 0x50080;
+	for (int l = 0; l < 13; l++)
+		for (int c = 0; c < 3; c++)
+			msg[32 + 8 * l + c] = ddr[l][c];
+	int rb = hfi_send(3, msg, 160);
+	con_hex2("hfi tables", "perf", (uint32_t)rp, "bw", (uint32_t)rb);
+
+	rc = hfi_send(5, msg, 1);	/* TEST: no more HFI until next boot */
+	con_hex2("hfi test", "rc", (uint32_t)rc, "fw ver", rd(GMU_REG(GMU_FW_VERSION)));
+
+	/* a6xx_gmu_set_freq, legacy path: 253 MHz (index 1), bw from table */
+	con_str("STEP", "dcvs 253 MHz");
+	wr(GMU_REG(GMU_DCVS_ACK), 0);
+	wr(GMU_REG(GMU_DCVS_PERF), (3u << 28) | 1);
+	wr(GMU_REG(GMU_DCVS_BW), 0xff);
+	oob("oob dcvs_set", 23, 31, 31, 1);
+	con_hex2("dcvs", "return", rd(GMU_REG(GMU_DCVS_RET)), "rpmh", rd(GMU_REG(GMU_RPMH_STATE)));
+
+	/* OOB GPU_SET (legacy bits 16/24): the GMU powers the GX side. Kept set. */
+	con_str("STEP", "oob gpu_set");
+	oob("oob gpu_set", 16, 24, 24, 0);
+	uint32_t gx_gdsc = rd(GPUCC + GPUCC_GX_GDSCR);
+	con_hex2("gx gdsc", "reg", gx_gdsc, "rsc st0", rd(RSCC_REG(0x0004)));
+	con_hex2("gmu log", "w4", rd(GMEM_LOG + 16), "w5", rd(GMEM_LOG + 20));
+	con_hex2("cb fault", "fsr", rd(SMMU_CB(gmu_cb) + CB_FSR), "far", rd(SMMU_CB(gmu_cb) + CB_FAR));
+	if (!(gx_gdsc & (1u << 31))) {
+		con_str("gpu", "GX NOT POWERED, not touching gpu regs");
+		return;
+	}
+	con_str("STEP", "gpu register test");
+	con_hex2("gpu", "rbbm_stat", rd(GPU + 4 * 0x210), "cb fsr", rd(SMMU_CB(gmu_cb) + CB_FSR));
+	wr(GPU + 4 * 0x883, 0x41445245);
+	con_hex2("gpu", "scratch0", rd(GPU + 4 * 0x883), "want", 0x41445245);
 }
 
 static void bus_votes(void)
@@ -444,6 +701,7 @@ void probe_gpu(void)
 
 	con_hex2("smmu idr0/idr1", "idr0", rd(SMMU + 0x20), "idr1", rd(SMMU + 0x24));
 	bus_votes();
-	gmu_boot();
+	if (gmu_boot() == 0)
+		gmu_hfi();
 	con_str("DONE", "gpu probe finished");
 }
