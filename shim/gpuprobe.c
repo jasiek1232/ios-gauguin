@@ -397,6 +397,18 @@ static int gmu_boot(void)
 	 * itself, not the firmware's reaction.
 	 */
 	con_hex2("fence", "ctrl", rd(GMU_REG(GMU_FENCE_CTRL)), "status", rd(GMU_REG(GMU_FENCE_ST)));
+	/*
+	 * 3j: SMMU address translation op (ATS1PR) for VA_HFI from the CPU:
+	 * does the SMMU's page-table walk to our tables complete?
+	 */
+	{
+		uintptr_t cc = SMMU_CB(cb);
+		con_str("3j", "atos va_hfi (smmu table walk)");
+		wr64(cc + 0x800, VA_HFI);
+		int to = wait_bit(cc + 0x8f0, 1, 0, 100);
+		con_hex2(" atos", "par", rd(cc + 0x50), "parhi", rd(cc + 0x54));
+		con_hex2(" atos", "timeout", to ? 1 : 0, "want", (uint32_t)GMEM_HFI);
+	}
 	con_str("3h", "write hfi_ctrl_init, cm3 in reset");
 	wr(GMU_REG(GMU_HFI_CTRL_INIT), 1);
 	__asm__ volatile("dsb sy" ::: "memory");
@@ -812,9 +824,18 @@ static void gmu_hfi(void)
 
 static void bus_votes(void)
 {
-	uint32_t sh0 = cmddb_find(0x00304853);	/* "SH0": starts memnoc + snoc_dvm (probe 1b) */
-	rpmh_vote_bcm(sh0, 0, 0);
-	clocks_after("after SH0");
+	/*
+	 * 3j: Linux votes the GPU's path to DDR (gfx-mem: qxm_gpu -> qns_llcc
+	 * SH0 -> ebi MC0 + ACV) before starting the GMU. 3i showed the GMU's
+	 * HFI start wedging the CPU's path to memory. Vote MC0/SH0/ACV with
+	 * level 6 of Linux's a619 bw table (as the GMU itself would).
+	 */
+	uint32_t addr[3] = { cmddb_find(0x0030434d) /* MC0 */, cmddb_find(0x00304853) /* SH0 */,
+			     cmddb_find(0x00564341) /* ACV */ };
+	uint32_t data[3] = { 0x600014c3, 0x600005d4, 0x60000008 };
+	con_hex2("bw vote", "mc0", addr[0], "acv", addr[2]);
+	rpmh_write_bcm(addr, data);
+	clocks_after("after bw vote");
 }
 
 void probe_gpu(void)

@@ -112,15 +112,22 @@ static inline void wr(uintptr_t a, uint32_t v)
 #define BCM_CMD(x, y)	((1U << 30) | (1U << 29) | ((uint32_t)(x) << 14) | (y))
 void rpmh_vote_bcm(uint32_t a0, uint32_t a1, uint32_t a2)
 {
-	uintptr_t tb = RSC;		/* active TCS 0 */
 	uint32_t addr[3] = { a0, a1, a2 };
+	uint32_t data[3] = { BCM_CMD(1, 1), BCM_CMD(1, 1), BCM_CMD(1, 1) };
+	rpmh_write_bcm(addr, data);
+}
+
+/* Active-only BCM votes with caller-built data (commit/valid/x/y). */
+void rpmh_write_bcm(const uint32_t addr[3], const uint32_t data[3])
+{
+	uintptr_t tb = RSC;		/* active TCS 0 */
 	uint32_t n = 0, en = 0;
 	for (uint32_t i = 0; i < 3; i++) {
 		if (!addr[i])
 			continue;
 		wr(tb + 0x30 + 0x14 * n, (1U << 16) | (1U << 8) | 8);	/* write, response, len 8 */
 		wr(tb + 0x34 + 0x14 * n, addr[i]);
-		wr(tb + 0x38 + 0x14 * n, BCM_CMD(1, 1));
+		wr(tb + 0x38 + 0x14 * n, data[i]);
 		en |= 1U << n;
 		n++;
 	}
