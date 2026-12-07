@@ -620,6 +620,24 @@ static void gmu_hfi(void)
 	 */
 	step("hfi ctrl init + watch");
 	wr(GMU_REG(GMU_HFI_CTRL_INIT), 1);
+	/*
+	 * 3e: nothing printed after this write, so the CPU stalled on the
+	 * write or the first GMU read. Print before each kind of access.
+	 */
+	__asm__ volatile("dsb sy" ::: "memory");
+	con_str("3f", "write done");
+	spin_ms(300);
+	con_str("3f", "read smmu");
+	con_hex2(" smmu", "cbfsr", rd(c + CB_FSR), "gfsr", rd(SMMU + 0x48));
+	con_hex2(" smmu", "far", rd(c + CB_FAR), "fsynr0", rd(c + CB_FSYNR0));
+	con_str("3f", "read queue memory");
+	con_hex2(" mem", "q0 rd", rd(QHDR(0) + 40), "q1 wr", rd(QHDR(1) + 44));
+	con_str("3f", "read gpucc");
+	con_hex2(" gpucc", "gxgdsc", rd(GPUCC + GPUCC_GX_GDSCR), "cxgdsc", rd(GPUCC + GPUCC_CX_GDSCR));
+	con_str("3f", "read gmu rscc");
+	con_hex2(" rscc", "st0", rd(RSCC_REG(0x0004)), "pdc", rd(PDC_REG(0x1140)));
+	con_str("3f", "read gmu hfi ctrl");
+	con_hex2(" gmu", "hfic", rd(GMU_REG(GMU_HFI_CTRL)), "g2h", rd(GMU_REG(GMU_G2H_INFO)));
 	uint32_t last[6] = { ~0u, ~0u, ~0u, ~0u, ~0u, ~0u };
 	int lines = 0;
 	rc = 1;
