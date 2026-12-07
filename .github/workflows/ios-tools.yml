@@ -94,7 +94,8 @@ jobs:
           set -ex
           cd src-bash
           ./configure --host=aarch64-apple-darwin --build=$(./support/config.guess) \
-            CC="$CLANG $XFLAGS" CPP="$CLANG $XFLAGS -E" CFLAGS="-O2 -include sys/random.h" CC_FOR_BUILD=clang \
+            CC="$CLANG $XFLAGS" CPP="$CLANG $XFLAGS -E" CFLAGS="-O2" CC_FOR_BUILD=clang \
+            ac_cv_func_getentropy=no \
             --without-bash-malloc --disable-nls --without-installed-readline \
             > ../out/logs/bash-configure.log 2>&1 || { cp config.log ../out/logs/bash-config.log; tail -60 ../out/logs/bash-configure.log; exit 1; }
           make -j4 > ../out/logs/bash-make.log 2>&1 || { tail -80 ../out/logs/bash-make.log; exit 1; }
@@ -112,7 +113,10 @@ jobs:
           make -j4 toybox HOSTCC=clang CC="$CLANG" CFLAGS="$XFLAGS -O2 -I$PWD/../inc-ios" LDFLAGS="$XFLAGS" \
             > ../out/logs/toybox-make.log 2>&1 || { tail -80 ../out/logs/toybox-make.log; exit 1; }
           cp toybox ../out/bin/
-          ./toybox 2>/dev/null | head -1 || true
+          # Command names for the install links (instlist is a host tool).
+          make generated/instlist HOSTCC=clang >/dev/null 2>&1 \
+            && ./generated/instlist | tr ' ' '\n' | grep . > ../out/toybox-commands.txt \
+            && wc -l ../out/toybox-commands.txt
 
       - name: Sign and list
         run: |
