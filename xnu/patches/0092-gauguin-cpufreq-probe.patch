@@ -151,7 +151,7 @@
 +	    want == 1 ? after : "sweetcpufreq=1 not set");
 +	OSString *str = OSString::withCString(all);
 +	if (str != NULL) {
-+		boot->setProperty("sweet-cpufreq", str);
++		boot->IORegistryEntry::setProperty("sweet-cpufreq", str);
 +		str->release();
 +	}
 +}
