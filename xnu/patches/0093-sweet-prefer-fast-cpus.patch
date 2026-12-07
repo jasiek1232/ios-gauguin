@@ -1,0 +1,73 @@
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -149,6 +149,11 @@
+ };
+ 
+ _Atomic unsigned int cluster_type_num_active_cpus[MAX_CPU_TYPES];
++#if defined(SWEET)
++#include <kern/processor.h>
++/* Logical CPUs to prefer when idle (sweetfast= boot-arg); 0 = plain SMP. */
++uint64_t sweet_fast_cpu_map = 0;
++#endif
+ 
+ /**
+  * Represents the offset of each cluster within a hypothetical array of MAX_CPUS
+@@ -962,6 +967,8 @@
+ 	if (cpu_boot_arg > SWEET_SMP_MAX_CPUS) {
+ 		cpu_boot_arg = SWEET_SMP_MAX_CPUS;
+ 	}
++	/* sweetfast=MASK: logical CPUs the scheduler should fill first (big cores). */
++	PE_parse_boot_argn("sweetfast", &sweet_fast_cpu_map, sizeof(sweet_fast_cpu_map));
+ #endif
+ 
+ 	// The cpus=N and cpumask=N boot args cannot be used simultaneously. Flag this
+@@ -1974,6 +1981,20 @@
+ processor_t
+ machine_choose_processor(__unused processor_set_t pset, processor_t processor)
+ {
++#if defined(SWEET)
++	/*
++	 * Big cores (sweetfast=) first: called with no hint or an idle hint;
++	 * an idle, recommended fast CPU in this pset beats the hint.
++	 */
++	if (sweet_fast_cpu_map != 0 && pset != PROCESSOR_SET_NULL) {
++		uint64_t idle_fast = pset->cpu_state_map[PROCESSOR_IDLE] & pset->primary_map &
++		    pset->recommended_bitmask & sweet_fast_cpu_map;
++		int cpuid = lsb_first(idle_fast);
++		if (cpuid >= 0) {
++			return processor_array[cpuid];
++		}
++	}
++#endif
+ 	return processor;
+ }
+ 
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -128,6 +128,10 @@
+ #include <stdatomic.h>
+ #include <os/atomic_private.h>
+ 
++#if defined(SWEET)
++extern uint64_t sweet_fast_cpu_map;
++#endif
++
+ #ifdef KDBG_MACOS_RELEASE
+ #define KTRC KDBG_MACOS_RELEASE
+ #else
+@@ -5246,7 +5250,15 @@
+ 		/* there shouldn't be a pending AST if the processor is idle */
+ 		assert((idle_primary_map & pset->pending_AST_URGENT_cpu_mask) == 0);
+ 
++#if defined(SWEET)
++		/* Big cores (sweetfast=) first, then the lowest-numbered idle CPU. */
++		int cpuid = lsb_first(idle_primary_map & sweet_fast_cpu_map);
++		if (cpuid < 0) {
++			cpuid = lsb_first(idle_primary_map);
++		}
++#else
+ 		int cpuid = lsb_first(idle_primary_map);
++#endif
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			return processor;
