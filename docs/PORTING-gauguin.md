@@ -149,4 +149,20 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
    is set while the USB cable is in, ignored). Volume-up is **PM6350 GPIO2** (DT gpio-keys
    `<&pm6350_gpios 2>`, pull-up, active low): PPID 0x0c1, status 0xc110 bit 0, not sweet's PM6150L 0x4c1.
    Read-only, polled every 20 ms. Verified press/release of all three over the USB live log.
-10. **Next:** display power, battery.
+10. **SSH over USB (2026-12-07).** `ssh -i ~/.ssh/id_ed25519_iphone root@192.168.7.2` (boot with `sweetusb=2`,
+    then `tools/sweet-usbnet.sh` on the PC right after booting: the PC side loses 192.168.7.1 whenever the
+    phone re-enumerates). Key-only root login.
+    - Binaries: `.github/workflows/ios-tools.yml` builds dropbear 2024.86, bash 5.2.37 (GNU tarball, GPG
+      checked) and toybox 0.8.11 from upstream sources with the iPhoneOS SDK, ad-hoc signed (SWEET AMFI makes
+      them platform binaries). iOS fixes: flags in `CC` for configure, `ac_cv_func_getentropy=no` (no
+      `sys/random.h` in the iPhoneOS SDK), macOS `sys/disk.h` for toybox, GNU sed. Their libraries
+      (libncurses, libiconv, libresolv, libutil, libz) are in the iOS dyld shared cache.
+    - Installed with `tools/sweet-ssh-install.py` into a copy of the root: /bin/bash, /bin/sh -> bash (iOS
+      had none; root's shell is /bin/sh), /usr/local/sbin/dropbear(multi), /usr/local/bin/toybox (+130 links,
+      made on the phone with `for c in $(toybox)`), /etc/shells, /var/root/.ssh/authorized_keys, launchd job
+      org.sweet.dropbear (`dropbear -F -E -R -p 22`, KeepAlive) in /System/Library/xpc/launchd.plist.
+    - Recovery cannot mount HFS+, so: dd the 16 GiB HFS+ part to the PC (`backup/userdata-hfs-pre-ssh.img`),
+      edit a copy (fsck.hfsplus -fy before/after), write back only the changed 4 KiB blocks from recovery
+      (8334 blocks in 3422 runs; checked that the phone matched the backup before, read back after).
+    - toybox `id` shows a wrong uid number on Darwin (bash `$UID` and `whoami` say 0/root). Clock is 1969.
+11. **Next:** display power, battery.
