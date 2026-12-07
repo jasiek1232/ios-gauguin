@@ -82,7 +82,7 @@ static uint32_t rd16(uintptr_t a)
 	return *(volatile uint16_t *)a;
 }
 
-static uint32_t cmddb_find(uint32_t name)	/* name: up to 4 chars, little-endian */
+uint32_t cmddb_find(uint32_t name)	/* name: up to 4 chars, little-endian */
 {
 	uintptr_t data = CMDDB + 144;
 	for (int slv = 0; slv < 8; slv++) {
@@ -110,7 +110,7 @@ static inline void wr(uintptr_t a, uint32_t v)
  * the smallest non-zero bandwidth, enough to keep the BCM's clock on.
  */
 #define BCM_CMD(x, y)	((1U << 30) | (1U << 29) | ((uint32_t)(x) << 14) | (y))
-static void rpmh_vote_bcm(uint32_t a0, uint32_t a1, uint32_t a2)
+void rpmh_vote_bcm(uint32_t a0, uint32_t a1, uint32_t a2)
 {
 	uintptr_t tb = RSC;		/* active TCS 0 */
 	uint32_t addr[3] = { a0, a1, a2 };

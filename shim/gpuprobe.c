@@ -17,12 +17,15 @@
  * offsets (gpucc-sm6350.c) are the same as SM8150's. GMU register offsets
  * are dword offsets from the GPU base (a6xx.xml), as in ios-flame.
  *
+ * Stage 1b (bus_votes) then votes the GPU path's RPMh BCMs one at a time.
+ *
  * Each step prints its label first: a hung bus access leaves that label as
  * the last line on screen.
  */
 #include <stdint.h>
 #include "console.h"
 #include "gpuprobe.h"
+#include "usbprobe.h"
 
 #define GCC		0x00100000UL
 #define GPUCC		0x03d90000UL
@@ -96,16 +99,46 @@ static void branch_on(const char *name, uintptr_t reg)
 	con_hex2(name, "cbcr", rd(reg), "halted", rc ? 1 : 0);
 }
 
+/*
+ * Stage 1b: gpu_memnoc_gfx and gpu_snoc_dvm_gfx stay halted with only the
+ * CX side on. Their parents are bus clocks run by RPMh: vote the BCMs on
+ * the GPU's path (stock DT bus topology: mas-qxm-gpu -> qns-llcc (SH0) ->
+ * llcc-mc -> ebi (MC0, ACV); qns-gem-noc-snoc -> SN6/SN10) one step at a
+ * time, re-enable both branches after each and show their state.
+ */
+static void clocks_after(const char *what)
+{
+	wr(GCC + GCC_GPU_MEMNOC_GFX, rd(GCC + GCC_GPU_MEMNOC_GFX) | 1);
+	wr(GCC + GCC_GPU_SNOC_DVM_GFX, rd(GCC + GCC_GPU_SNOC_DVM_GFX) | 1);
+	spin_ms(5);
+	con_hex2(what, "memnoc", rd(GCC + GCC_GPU_MEMNOC_GFX), "snoc", rd(GCC + GCC_GPU_SNOC_DVM_GFX));
+}
+
+static void bus_votes(void)
+{
+	uint32_t sh0 = cmddb_find(0x00304853);	/* "SH0" */
+	uint32_t mc0 = cmddb_find(0x0030434d);	/* "MC0" */
+	uint32_t sn6 = cmddb_find(0x00364e53);	/* "SN6" */
+	uint32_t sn10 = cmddb_find(0x30314e53);	/* "SN10" */
+	uint32_t sh2 = cmddb_find(0x00324853);	/* "SH2" */
+	con_hex2("bcm SH0/MC0", "sh0", sh0, "mc0", mc0);
+	con_hex2("bcm SN6/SN10", "sn6", sn6, "sn10", sn10);
+	con_str("STEP", "vote SH0 (gem noc)");
+	rpmh_vote_bcm(sh0, 0, 0);
+	clocks_after("after SH0");
+	con_str("STEP", "vote MC0 (ddr)");
+	rpmh_vote_bcm(mc0, 0, 0);
+	clocks_after("after MC0");
+	con_str("STEP", "vote SN6 SN10 (snoc)");
+	rpmh_vote_bcm(sn6, sn10, 0);
+	clocks_after("after SN6/10");
+	con_str("STEP", "vote SH2");
+	rpmh_vote_bcm(sh2, 0, 0);
+	clocks_after("after SH2");
+}
+
 void probe_gpu(void)
 {
-	con_str("STEP", "read gpucc/gcc before");
-	con_hex2("cx_gdsc/gx", "cx", rd(GPUCC + GPUCC_CX_GDSCR), "gx", rd(GPUCC + GPUCC_GX_GDSCR));
-	con_hex2("gmu_rcg", "cmd", rd(GPUCC + GPUCC_GMU_RCG), "cfg", rd(GPUCC + GPUCC_GMU_RCG + 4));
-	con_hex2("ahb/cxo", "ahb", rd(GPUCC + GPUCC_AHB), "cxo", rd(GPUCC + GPUCC_CXO));
-	con_hex2("cx_gmu", "cbcr", rd(GPUCC + GPUCC_CX_GMU), "-", 0);
-	con_hex2("gcc ahb/axi", "ahb", rd(GCC + GCC_GPU_CFG_AHB), "axi", rd(GCC + GCC_DDRSS_GPU_AXI));
-	con_hex2("gcc memnoc/snoc", "mem", rd(GCC + GCC_GPU_MEMNOC_GFX), "snoc", rd(GCC + GCC_GPU_SNOC_DVM_GFX));
-
 	branch_on("gcc gpu_cfg_ahb", GCC + GCC_GPU_CFG_AHB);
 	branch_on("gcc ddrss_gpu_axi", GCC + GCC_DDRSS_GPU_AXI);
 	branch_on("gcc gpu_memnoc_gfx", GCC + GCC_GPU_MEMNOC_GFX);
@@ -151,5 +184,6 @@ void probe_gpu(void)
 	con_hex2("smmu cr0/idr0", "cr0", rd(SMMU + 0x0), "idr0", rd(SMMU + 0x20));
 	con_hex2("smmu idr1/idr2", "idr1", rd(SMMU + 0x24), "idr2", rd(SMMU + 0x28));
 	con_hex2("smmu idr7", "idr7", rd(SMMU + 0x3c), "-", 0);
-	con_str("DONE", "gpu stage 1 finished");
+	bus_votes();
+	con_str("DONE", "gpu stage 1b finished");
 }
