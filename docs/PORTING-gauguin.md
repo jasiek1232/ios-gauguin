@@ -144,4 +144,9 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      SMMU: 71 SMRs, 63 banks, 4 KiB pages, banks at +0x80000.
    - With the bypass, DMA buffers are back in kernel RAM; `sweetusbdma=` still selects ABL's low pages.
    - Probe tools: shim `PROBE=usb` (cmd-db lookup, RSC TCS dump, BCM vote, SMMU regions/walk, bypass).
-9. **Next:** power/volume keys (PM7250B PON + GPIO), display power, battery.
+9. **Keys work (patch 0091, 2026-12-07).** Boot with `sweetkeys=1`. Same SPMI arbiter (0x0c440000) and
+   PM6350 PON as sweet (SID 0, PPID 0x008, RT status 0x810: bit 0 power, bit 1 volume-down/RESIN; bit 2
+   is set while the USB cable is in, ignored). Volume-up is **PM6350 GPIO2** (DT gpio-keys
+   `<&pm6350_gpios 2>`, pull-up, active low): PPID 0x0c1, status 0xc110 bit 0, not sweet's PM6150L 0x4c1.
+   Read-only, polled every 20 ms. Verified press/release of all three over the USB live log.
+10. **Next:** display power, battery.
