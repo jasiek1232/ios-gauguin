@@ -1,6 +1,12 @@
 --- a/iokit/Kernel/arm/SweetCPU.cpp
 +++ b/iokit/Kernel/arm/SweetCPU.cpp
-@@ -15,10 +15,13 @@
+@@ -10,15 +10,20 @@
+ #include <IOKit/IOLib.h>
+ #include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSString.h>
+ #include <arm64/proc_reg.h>
+ #include <machine/atomic.h>
  #include <kern/clock.h>
  #include <kern/processor.h>
  #include <kern/thread.h>
@@ -11,10 +17,11 @@
  
  extern "C" void sweet_secondary_entry(void);
 +extern "C" processor_t thread_bind(processor_t processor);
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
  
  class SweetCPU;
-@@ -121,6 +124,133 @@
+@@ -121,6 +126,137 @@
  	return true;
  }
  
@@ -142,13 +149,17 @@
 +	}
 +	snprintf(all, sizeof(all), "%s | %s | %s | %s", d0, d1, before,
 +	    want == 1 ? after : "sweetcpufreq=1 not set");
-+	boot->setProperty("sweet-cpufreq", all);
++	OSString *str = OSString::withCString(all);
++	if (str != NULL) {
++		boot->setProperty("sweet-cpufreq", str);
++		str->release();
++	}
 +}
 +
  /* Do not wait in a nub's start(): matching can be asynchronous or serialized. */
  void
  SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
-@@ -175,6 +305,9 @@
+@@ -175,6 +311,9 @@
  	ml_set_max_cpus(topology->max_cpu_id + 1);
  	IOLog("SWEET CPU: %u/%u CPUs initialized, SGI1 verified\n",
  	    topology->num_cpus, topology->num_cpus);
