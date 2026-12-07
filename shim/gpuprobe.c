@@ -851,9 +851,15 @@ void probe_gpu(void)
 	int rc = wait_bit(gdsc, 1u << 31, 1, 100);
 	con_hex2("cx gdsc", "reg", rd(gdsc), "timeout", rc ? 1 : 0);
 
-	/* gmu_clk_src: source 0 (XO), divider 1 (HID 1), then update. */
+	/*
+	 * 3k: gmu_clk_src at 200 MHz like Linux and kgsl (it was XO): GPLL0
+	 * main div (300 MHz, GCC vote 0x52008 bit 8; bit 7 = GPLL0 main) / 1.5:
+	 * source 6, HID divider 2 (2 * 1.5 - 1), then update.
+	 */
+	wr(GCC + 0x52008, rd(GCC + 0x52008) | (1u << 7) | (1u << 8));
+	spin_ms(1);
 	uintptr_t rcg = GPUCC + GPUCC_GMU_RCG;
-	wr(rcg + 4, (rd(rcg + 4) & ~0x71fu) | 1u);
+	wr(rcg + 4, (rd(rcg + 4) & ~0x71fu) | (6u << 8) | 2u);
 	wr(rcg, rd(rcg) | 1u);
 	rc = wait_bit(rcg, 1, 0, 10);
 	con_hex2("gmu rcg", "cmd", rd(rcg), "cfg", rd(rcg + 4));
