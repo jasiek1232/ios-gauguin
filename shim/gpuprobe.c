@@ -153,6 +153,9 @@ static void clocks_after(const char *what)
 #define GMEM_L3_6	(GMEM + 0x4000)		/* VA 0x60000000-0x601fffff */
 #define GMEM_DUMMY	(GMEM + 0x90000)
 #define GMEM_LOG	(GMEM + 0x91000)
+#define QHDR(q)		(GMEM_HFI + 24 + 48 * (q))
+#define QDATA(q)	(GMEM_HFI + 0x1000 * ((q) + 1))
+#define QSIZE		(0x1000 / 4)
 #define GMEM_HFI	(GMEM + 0x95000)
 #define GMEM_DEBUG	(GMEM + 0xa0000)
 #define GMEM_SIZE	0x100000UL
@@ -399,7 +402,40 @@ static int gmu_boot(void)
 	__asm__ volatile("dsb sy" ::: "memory");
 	con_hex2("3h written", "hfic", rd(GMU_REG(GMU_HFI_CTRL)), "init", rd(GMU_REG(GMU_HFI_CTRL_INIT)));
 	wr(GMU_REG(GMU_CP_RESP), 0);
+	uintptr_t c3 = SMMU_CB(cb);
+	con_hex2("3i pre", "cbfsr", rd(c3 + CB_FSR), "q0 rd", rd(QHDR(0) + 40));
 	wr(GMU_REG(GMU_SYSRESET), 0);
+	__asm__ volatile("dsb sy" ::: "memory");
+	/*
+	 * 3h: written with the CM3 in reset the register works; the hang
+	 * comes when the firmware starts HFI. 3i: from here on touch no GMU
+	 * register (that stalls the CPU); watch only the SMMU, the queue
+	 * memory the GMU should read, and GPUCC, for 2 s.
+	 */
+	con_str("3i", "cm3 released, watching smmu/mem only");
+	uint32_t lastv[5] = { ~0u, ~0u, ~0u, ~0u, ~0u };
+	int nl = 0;
+	for (uint32_t ms = 0; ms <= 2000 && nl < 12; ms += 50) {
+		uint32_t v[5] = { rd(c3 + CB_FSR), rd(SMMU + 0x48), rd(c3 + CB_FAR),
+				  rd(QHDR(0) + 40), rd(GMEM_HFI) };
+		int ch = 0;
+		for (int i = 0; i < 5; i++)
+			if (v[i] != lastv[i])
+				ch = 1;
+		if (ch) {
+			con_hex2("3i ms/cbfsr", "ms", ms, "fsr", v[0]);
+			con_hex2(" gfsr/far", "gfsr", v[1], "far", v[2]);
+			con_hex2(" fsynr0/gfsynr", "fsynr0", rd(c3 + CB_FSYNR0), "gfsynr0", rd(SMMU + 0x50));
+			con_hex2(" mem", "q0 rd", v[3], "tbl0", v[4]);
+			nl += 4;
+			for (int i = 0; i < 5; i++)
+				lastv[i] = v[i];
+		}
+		spin_ms(50);
+	}
+	con_hex2("3i end", "farhi", rd(c3 + CB_FAR + 4), "gxgdsc", rd(GPUCC + GPUCC_GX_GDSCR));
+	con_hex2("3i end", "q1 wr", rd(QHDR(1) + 44), "log0", rd(GMEM_LOG));
+	con_str("3i", "now reading gmu init result (may stall)");
 	uint32_t r = 0;
 	int ok = 0;
 	for (int i = 0; i < 2000; i++) {
@@ -435,9 +471,6 @@ static int gmu_boot(void)
 #define GMU_SPTPRAC_CTL	0x1a881		/* GX_SPTPRAC_POWER_CONTROL */
 #define GMU_SPTPRAC_ST	0x1f8d0		/* SPTPRAC_PWR_CLK_STATUS */
 
-#define QHDR(q)		(GMEM_HFI + 24 + 48 * (q))
-#define QDATA(q)	(GMEM_HFI + 0x1000 * ((q) + 1))
-#define QSIZE		(0x1000 / 4)
 
 /*
  * Lagoon GPU levels (stock DT speed-bin 0 / Linux sm6350.dtsi): RPMh level
