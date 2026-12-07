@@ -411,6 +411,12 @@ static int gmu_boot(void)
 #define GMU_DCVS_BW	0x1cbfe
 #define GMU_DCVS_RET	0x1cbff
 #define CMDDB		0x80860000UL
+#define GMU_BOOT_SLUMBER	0x1cbf8
+#define GMU_GX_VOTE_IDX	0x1cbf9
+#define GMU_MX_VOTE_IDX	0x1cbfa
+#define GMU_SPTPRAC_CTL	0x1a881		/* GX_SPTPRAC_POWER_CONTROL */
+#define GMU_SPTPRAC_ST	0x1f8d0		/* SPTPRAC_PWR_CLK_STATUS */
+#define GMU_HFI_CTRL_INIT	0x1f986
 
 #define QHDR(q)		(GMEM_HFI + 24 + 48 * (q))
 #define QDATA(q)	(GMEM_HFI + 0x1000 * ((q) + 1))
@@ -565,6 +571,36 @@ static void gmu_hfi(void)
 	}
 	con_hex2("votes", "gx253", gx[1], "gx850", gx[7]);
 	con_hex2("votes", "cx200", cx[1], "gx565", gx[4]);
+
+	/* State right after boot: bit 23 of g2h is CM3_FAULT. */
+	con_hex2("after boot", "g2h", rd(GMU_REG(GMU_G2H_INFO)), "cbfsr", rd(SMMU_CB(gmu_cb) + CB_FSR));
+	wr(GMU_REG(GMU_G2H_CLR), 0xffffffff);
+
+	/* a6xx_gmu_fw_start, legacy: a6xx_gmu_gfx_rail_on (highest level) */
+	con_str("STEP", "gfx rail on (boot_slumber)");
+	wr(GMU_REG(GMU_BOOT_SLUMBER), 0);
+	wr(GMU_REG(GMU_GX_VOTE_IDX), gx[NGPU - 1] & 0xff);
+	wr(GMU_REG(GMU_MX_VOTE_IDX), (gx[NGPU - 1] >> 8) & 0xff);
+	if (oob("oob boot_slumber", 22, 30, 30, 0))
+		return;
+
+	/* a6xx_sptprac_enable */
+	wr(GMU_REG(GMU_SPTPRAC_CTL), 0x778000);
+	int to = 1;
+	for (int i = 0; i < 100 && to; i++) {
+		if ((rd(GMU_REG(GMU_SPTPRAC_ST)) & 0x38) == 0x28)
+			to = 0;
+		else
+			spin_ms(1);
+	}
+	con_hex2("sptprac", "status", rd(GMU_REG(GMU_SPTPRAC_ST)), "timeout", (uint32_t)to);
+
+	/* a6xx_gmu_hfi_start */
+	wr(GMU_REG(GMU_HFI_CTRL_INIT), 1);
+	rc = wait_bit(GMU_REG(GMU_HFI_CTRL), 1, 1, 100);
+	con_hex2("hfi ctrl", "status", rd(GMU_REG(GMU_HFI_CTRL)), "timeout", rc ? 1 : 0);
+	if (rc)
+		return;
 
 	con_str("STEP", "hfi init");
 	for (int i = 0; i < 192; i++)
