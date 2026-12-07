@@ -645,15 +645,31 @@ static void gmu_hfi(void)
 		 * the bus, so the GMU is still readable: show which stream and
 		 * address the SMMU saw, and the firmware's breadcrumb in DTCM.
 		 */
+		/*
+		 * 3p: 3o hung on the first read, the SMMU global GFSR, right
+		 * after GMU registers had answered. Read from the least to the
+		 * most likely to hang, one block per labelled line, SMMU last.
+		 */
 		uintptr_t cf = SMMU_CB(gmu_cb);
-		con_hex2("o gfsr", "gfsr", rd(SMMU + 0x48), "gfsynr0", rd(SMMU + 0x50));
-		con_hex2("o gfsynr", "1(sid)", rd(SMMU + 0x54), "2", rd(SMMU + 0x58));
-		con_hex2("o cb", "fsr", rd(cf + CB_FSR), "far", rd(cf + CB_FAR));
-		con_hex2("o cb", "farhi", rd(cf + CB_FAR + 4), "fsynr0", rd(cf + CB_FSYNR0));
-		con_hex2("o dtcm", "3fdc", rd(GMU_REG(GMU_DTCM) + 0x3fdc), "3fd8", rd(GMU_REG(GMU_DTCM) + 0x3fd8));
-		con_hex2("o dtcm", "3fe0", rd(GMU_REG(GMU_DTCM) + 0x3fe0), "3fe4", rd(GMU_REG(GMU_DTCM) + 0x3fe4));
-		con_hex2("o log", "w0", rd(GMEM_LOG), "w4", rd(GMEM_LOG + 16));
-		con_hex2("o gmu", "hfic", rd(GMU_REG(GMU_HFI_CTRL)), "rpmh", rd(GMU_REG(GMU_RPMH_STATE)));
+		con_str("p", "1 ddr log");
+		con_hex2("p log", "w0", rd(GMEM_LOG), "w4", rd(GMEM_LOG + 16));
+		con_str("p", "2 gmu regs");
+		con_hex2("p gmu", "hfic", rd(GMU_REG(GMU_HFI_CTRL)), "rpmh", rd(GMU_REG(GMU_RPMH_STATE)));
+		con_str("p", "3 dtcm");
+		con_hex2("p dtcm", "3fdc", rd(GMU_REG(GMU_DTCM) + 0x3fdc), "3fd8", rd(GMU_REG(GMU_DTCM) + 0x3fd8));
+		con_hex2("p dtcm", "3fe0", rd(GMU_REG(GMU_DTCM) + 0x3fe0), "3fe4", rd(GMU_REG(GMU_DTCM) + 0x3fe4));
+		con_str("p", "4 gpucc");
+		con_hex2("p gpucc", "cxgdsc", rd(GPUCC + GPUCC_CX_GDSCR), "gxgdsc", rd(GPUCC + GPUCC_GX_GDSCR));
+		con_hex2("p gpucc", "cxgmu", rd(GPUCC + GPUCC_CX_GMU), "snocdvm", rd(GPUCC + 0x108c));
+		con_hex2("p gpucc", "ahb", rd(GPUCC + GPUCC_AHB), "gcc gpu", rd(GCC + 0x52008));
+		con_str("p", "5 gbif (cx)");
+		con_hex2("p gbif", "halt", rd(GPU + 4 * 0x3c45), "ack", rd(GPU + 4 * 0x3c46));
+		con_str("p", "6 smmu cb");
+		con_hex2("p cb", "fsr", rd(cf + CB_FSR), "far", rd(cf + CB_FAR));
+		con_hex2("p cb", "farhi", rd(cf + CB_FAR + 4), "fsynr0", rd(cf + CB_FSYNR0));
+		con_str("p", "7 smmu global");
+		con_hex2("p gfsr", "gfsr", rd(SMMU + 0x48), "gfsynr0", rd(SMMU + 0x50));
+		con_hex2("p gfsynr", "1(sid)", rd(SMMU + 0x54), "2", rd(SMMU + 0x58));
 		return;
 	}
 	con_hex2("gx", "gdsc", rd(GPUCC + GPUCC_GX_GDSCR), "gbif ack", rd(GPU + 4 * 0x3c46));
