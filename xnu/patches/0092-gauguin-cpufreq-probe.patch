@@ -1,0 +1,160 @@
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -15,10 +15,13 @@
+ #include <kern/clock.h>
+ #include <kern/processor.h>
+ #include <kern/thread.h>
++#include <kern/sched_prim.h>
+ #include <mach/mach_time.h>
+ #include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
+ 
+ extern "C" void sweet_secondary_entry(void);
++extern "C" processor_t thread_bind(processor_t processor);
+ extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
+ 
+ class SweetCPU;
+@@ -121,6 +124,133 @@
+ 	return true;
+ }
+ 
++/*
++ * gauguin (SM7225): the CPU clocks are owned by the cpufreq-hw (OSM) block.
++ * Without Linux's qcom-cpufreq-hw driver each domain stays at whatever LUT
++ * index ABL left. Domains from the stock DT: freq-domain0 0x18323000 (A55
++ * x6), freq-domain1 0x18325800 (A77 x2); ENABLE +0x0, LUT +0x110 (32-byte
++ * rows, bits 7:0 = multiplier of 19.2 MHz, bits 31:30 = source, 0 = 300 MHz
++ * XO-derived), PERF_STATE +0x920. Results go to the "sweet-cpufreq" property
++ * of cpu0's SweetCPU (ioreg -r -c SweetCPU) and the log. sweetcpufreq=1
++ * writes each domain's top LUT index, as the Linux performance governor would.
++ */
++#define CPUFREQ_MAP_PA          0x18320000ULL
++#define CPUFREQ_MAP_SIZE        0x8000
++#define CPUFREQ_DOMAIN0         0x3000
++#define CPUFREQ_DOMAIN1         0x5800
++#define CPUFREQ_ENABLE          0x000
++#define CPUFREQ_LUT             0x110
++#define CPUFREQ_LUT_STRIDE      32
++#define CPUFREQ_LUT_ROWS        40
++#define CPUFREQ_PERF_STATE      0x920
++#define CPUFREQ_SPIN            20000000ULL
++
++static bool
++sweet_cpu_is_gauguin(void)
++{
++	DTEntry root;
++	void const *prop;
++	unsigned int size;
++	if (SecureDTLookupEntry(NULL, "/", &root) != kSuccess ||
++	    SecureDTGetProperty(root, "compatible", &prop, &size) != kSuccess) {
++		return false;
++	}
++	const char *c = (const char *)prop;
++	for (unsigned int i = 0; i < size; i += (unsigned int)strnlen(c + i, size - i) + 1) {
++		if (strncmp(c + i, "xiaomi,gauguin", size - i) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* Effective MHz of one CPU: a 1-iteration-per-cycle loop, timed on that CPU. */
++static uint32_t
++sweet_cpu_spin_mhz(unsigned int cpu, int *ran_on)
++{
++	processor_t prev = thread_bind(cpu_to_processor((int)cpu));
++	thread_block(THREAD_CONTINUE_NULL);
++	uint64_t n = CPUFREQ_SPIN;
++	boolean_t s = ml_set_interrupts_enabled(FALSE);
++	*ran_on = cpu_number();
++	uint64_t t0 = mach_absolute_time();
++	__asm__ volatile ("1: subs %0, %0, #1\n\tb.ne 1b" : "+r"(n) : : "cc");
++	uint64_t t1 = mach_absolute_time();
++	ml_set_interrupts_enabled(s);
++	thread_bind(prev);
++	thread_block(THREAD_CONTINUE_NULL);
++	uint64_t ns;
++	absolutetime_to_nanoseconds(t1 - t0, &ns);
++	return ns ? (uint32_t)(CPUFREQ_SPIN * 1000ULL / ns) : 0;
++}
++
++static size_t
++sweet_cpufreq_domain(vm_offset_t base, const char *name, char *out, size_t len, uint32_t *top)
++{
++	volatile uint32_t *r = (volatile uint32_t *)base;
++	size_t o = snprintf(out, len, "%s en=0x%x perf=%u lut(MHz):", name,
++	    r[CPUFREQ_ENABLE / 4], r[CPUFREQ_PERF_STATE / 4]);
++	uint32_t prev = 0;
++	*top = 0;
++	for (uint32_t i = 0; i < CPUFREQ_LUT_ROWS && o < len; i++) {
++		uint32_t v = r[(CPUFREQ_LUT + i * CPUFREQ_LUT_STRIDE) / 4];
++		uint32_t mhz = ((v >> 30) & 3) ? (v & 0xff) * 192 / 10 : 300;
++		if (i > 0 && mhz == prev) {
++			break;
++		}
++		o += snprintf(out + o, len - o, " %u", mhz);
++		*top = i;
++		prev = mhz;
++	}
++	return o < len ? o : len;
++}
++
++static void
++sweet_cpufreq_report(const char *what, char *out, size_t len)
++{
++	const ml_topology_info_t *topology = ml_get_topology_info();
++	size_t o = snprintf(out, len, "%s:", what);
++	for (unsigned int i = 0; i < topology->num_cpus && o < len; i++) {
++		int ran_on = -1;
++		uint32_t mhz = sweet_cpu_spin_mhz(i, &ran_on);
++		o += snprintf(out + o, len - o, " cpu%u%s=%u", i,
++		    ran_on == (int)i ? "" : "(MISBOUND)", mhz);
++	}
++	IOLog("SWEET CPUFREQ: %s\n", out);
++}
++
++static void
++sweet_cpufreq_gauguin(SweetCPU *boot)
++{
++	static char d0[400], d1[400], before[200], after[200], all[1300];
++	uint32_t top0, top1, want = 0;
++	vm_offset_t m = ml_io_map(CPUFREQ_MAP_PA, CPUFREQ_MAP_SIZE);
++	if (m == 0) {
++		IOLog("SWEET CPUFREQ: cannot map 0x%llx\n", CPUFREQ_MAP_PA);
++		return;
++	}
++	sweet_cpufreq_domain(m + CPUFREQ_DOMAIN0, "d0(A55)", d0, sizeof(d0), &top0);
++	sweet_cpufreq_domain(m + CPUFREQ_DOMAIN1, "d1(A77)", d1, sizeof(d1), &top1);
++	IOLog("SWEET CPUFREQ: %s\nSWEET CPUFREQ: %s\n", d0, d1);
++	sweet_cpufreq_report("spin MHz", before, sizeof(before));
++	after[0] = 0;
++	PE_parse_boot_argn("sweetcpufreq", &want, sizeof(want));
++	if (want == 1) {
++		volatile uint32_t *p0 = (volatile uint32_t *)(m + CPUFREQ_DOMAIN0 + CPUFREQ_PERF_STATE);
++		volatile uint32_t *p1 = (volatile uint32_t *)(m + CPUFREQ_DOMAIN1 + CPUFREQ_PERF_STATE);
++		*p0 = top0;
++		*p1 = top1;
++		__builtin_arm_dsb(DSB_SY);
++		IOSleep(20);
++		IOLog("SWEET CPUFREQ: wrote perf d0=%u d1=%u, read back d0=%u d1=%u\n",
++		    top0, top1, *p0, *p1);
++		sweet_cpufreq_report("spin MHz after max", after, sizeof(after));
++	}
++	snprintf(all, sizeof(all), "%s | %s | %s | %s", d0, d1, before,
++	    want == 1 ? after : "sweetcpufreq=1 not set");
++	boot->setProperty("sweet-cpufreq", all);
++}
++
+ /* Do not wait in a nub's start(): matching can be asynchronous or serialized. */
+ void
+ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
+@@ -175,6 +305,9 @@
+ 	ml_set_max_cpus(topology->max_cpu_id + 1);
+ 	IOLog("SWEET CPU: %u/%u CPUs initialized, SGI1 verified\n",
+ 	    topology->num_cpus, topology->num_cpus);
++	if (sweet_cpu_is_gauguin()) {
++		sweet_cpufreq_gauguin(__atomic_load_n(&sweet_cpus[topology->boot_cpu->cpu_id], __ATOMIC_ACQUIRE));
++	}
+ 	thread_terminate(current_thread());
+ }
+ 
