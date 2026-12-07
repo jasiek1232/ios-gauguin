@@ -634,6 +634,26 @@ static void gmu_hfi(void)
 	con_hex2("sptprac", "status", rd(GMU_REG(GMU_SPTPRAC_ST)), "timeout", (uint32_t)to);
 
 	/*
+	 * 3n: 3m showed GBIF_HALT 0 but GBIF_HALT_ACK 3 (client + arbiter
+	 * halted) even after clearing. Linux's hw_init also clears the GX-side
+	 * RBBM_GBIF_HALT (0x16), after OOB GPU_SET. Do that before HFI start.
+	 */
+	step("oob gpu_set, clear rbbm gbif halt");
+	if (oob("oob gpu_set", 16, 24, 24, 0))
+		return;
+	con_hex2("gx", "gdsc", rd(GPUCC + GPUCC_GX_GDSCR), "gbif ack", rd(GPU + 4 * 0x3c46));
+	if (!(rd(GPUCC + GPUCC_GX_GDSCR) & (1u << 31))) {
+		con_str("gx", "GX OFF, not touching rbbm");
+		return;
+	}
+	con_str("3n", "read rbbm gbif halt (gx reg)");
+	con_hex2(" rbbm", "halt", rd(GPU + 4 * 0x16), "ack", rd(GPU + 4 * 0x17));
+	wr(GPU + 4 * 0x16, 0);
+	wr(GPU + 4 * 0x3c45, 0);
+	spin_ms(1);
+	con_hex2(" cleared", "rbbm ack", rd(GPU + 4 * 0x17), "gbif ack", rd(GPU + 4 * 0x3c46));
+
+	/*
 	 * Probe 3c reset the phone a few seconds after the BOOT_SLUMBER vote,
 	 * during "hfi ctrl init". Wait 10 s here first: a reset in this loop
 	 * means the GX/MX vote itself, not the HFI start.
