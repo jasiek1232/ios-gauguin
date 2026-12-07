@@ -19,6 +19,15 @@ on:
       toybox_tag:
         description: tag in https://github.com/landley/toybox
         default: "0.8.11"
+  push:
+    branches: [gauguin]
+    paths:
+      - ".github/workflows/ios-tools.yml"
+
+env:
+  DROPBEAR_TAG: ${{ inputs.dropbear_tag || 'DROPBEAR_2024.86' }}
+  BASH_TAG: ${{ inputs.bash_tag || 'bash-5.2' }}
+  TOYBOX_TAG: ${{ inputs.toybox_tag || '0.8.11' }}
 
 jobs:
   build:
@@ -40,9 +49,9 @@ jobs:
       - name: Sources
         run: |
           set -e
-          git clone -q --depth 1 --branch "${{ inputs.dropbear_tag }}" https://github.com/mkj/dropbear src-dropbear
-          git clone -q --depth 1 --branch "${{ inputs.bash_tag }}" https://git.savannah.gnu.org/git/bash.git src-bash
-          git clone -q --depth 1 --branch "${{ inputs.toybox_tag }}" https://github.com/landley/toybox src-toybox
+          git clone -q --depth 1 --branch "$DROPBEAR_TAG" https://github.com/mkj/dropbear src-dropbear
+          git clone -q --depth 1 --branch "$BASH_TAG" https://git.savannah.gnu.org/git/bash.git src-bash
+          git clone -q --depth 1 --branch "$TOYBOX_TAG" https://github.com/landley/toybox src-toybox
           for d in dropbear bash toybox; do
             echo "$d $(git -C src-$d describe --tags --always) $(git -C src-$d rev-parse HEAD)"
           done | tee out/SOURCES.txt
