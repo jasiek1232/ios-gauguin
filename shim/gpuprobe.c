@@ -639,8 +639,23 @@ static void gmu_hfi(void)
 	 * RBBM_GBIF_HALT (0x16), after OOB GPU_SET. Do that before HFI start.
 	 */
 	step("oob gpu_set, clear rbbm gbif halt");
-	if (oob("oob gpu_set", 16, 24, 24, 0))
+	if (oob("oob gpu_set", 16, 24, 24, 0)) {
+		/*
+		 * 3o: 3n's GPU_SET crashed the CM3 (g2h bit 23) without wedging
+		 * the bus, so the GMU is still readable: show which stream and
+		 * address the SMMU saw, and the firmware's breadcrumb in DTCM.
+		 */
+		uintptr_t cf = SMMU_CB(gmu_cb);
+		con_hex2("o gfsr", "gfsr", rd(SMMU + 0x48), "gfsynr0", rd(SMMU + 0x50));
+		con_hex2("o gfsynr", "1(sid)", rd(SMMU + 0x54), "2", rd(SMMU + 0x58));
+		con_hex2("o cb", "fsr", rd(cf + CB_FSR), "far", rd(cf + CB_FAR));
+		con_hex2("o cb", "farhi", rd(cf + CB_FAR + 4), "fsynr0", rd(cf + CB_FSYNR0));
+		con_hex2("o dtcm", "3fdc", rd(GMU_REG(GMU_DTCM) + 0x3fdc), "3fd8", rd(GMU_REG(GMU_DTCM) + 0x3fd8));
+		con_hex2("o dtcm", "3fe0", rd(GMU_REG(GMU_DTCM) + 0x3fe0), "3fe4", rd(GMU_REG(GMU_DTCM) + 0x3fe4));
+		con_hex2("o log", "w0", rd(GMEM_LOG), "w4", rd(GMEM_LOG + 16));
+		con_hex2("o gmu", "hfic", rd(GMU_REG(GMU_HFI_CTRL)), "rpmh", rd(GMU_REG(GMU_RPMH_STATE)));
 		return;
+	}
 	con_hex2("gx", "gdsc", rd(GPUCC + GPUCC_GX_GDSCR), "gbif ack", rd(GPU + 4 * 0x3c46));
 	if (!(rd(GPUCC + GPUCC_GX_GDSCR) & (1u << 31))) {
 		con_str("gx", "GX OFF, not touching rbbm");
