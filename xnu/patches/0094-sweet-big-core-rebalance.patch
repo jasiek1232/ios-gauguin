@@ -1,0 +1,82 @@
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -130,6 +130,21 @@
+ 
+ #if defined(SWEET)
+ extern uint64_t sweet_fast_cpu_map;
++
++/*
++ * Big/little without __AMP__ (sweetfast=MASK): true when this little CPU's
++ * thread should move to an idle big CPU. Realtime and bound threads stay.
++ */
++static inline bool
++sweet_should_shed(processor_t processor, processor_set_t pset, thread_t thread)
++{
++	return sweet_fast_cpu_map != 0 &&
++	       thread->sched_pri < BASEPRI_RTQUEUES &&
++	       thread->bound_processor == PROCESSOR_NULL &&
++	       !bit_test(sweet_fast_cpu_map, processor->cpu_id) &&
++	       (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask &
++	       sweet_fast_cpu_map) != 0;
++}
+ #endif
+ 
+ #ifdef KDBG_MACOS_RELEASE
+@@ -2109,6 +2124,32 @@
+ #endif
+ 
+ 	assert(cprocessor == current_processor());
++#if defined(SWEET)
++	/*
++	 * A big CPU going idle pokes one little CPU running an ordinary thread;
++	 * its csw_check/thread_select then hand that thread to an idle big CPU.
++	 */
++	if (sweet_fast_cpu_map != 0 && bit_test(sweet_fast_cpu_map, cprocessor->cpu_id) &&
++	    cprocessor->is_recommended) {
++		sched_ipi_type_t sipi = SCHED_IPI_NONE;
++		uint64_t slow_running = cpset->cpu_state_map[PROCESSOR_RUNNING] & ~sweet_fast_cpu_map;
++		for (int cpuid = lsb_first(slow_running); cpuid >= 0; cpuid = lsb_next(slow_running, cpuid)) {
++			processor_t sp = processor_array[cpuid];
++			if (sp->current_pri < BASEPRI_RTQUEUES && sp != cprocessor) {
++				sipi = sched_ipi_action(sp, NULL, SCHED_IPI_EVENT_SMT_REBAL);
++				if (sipi != SCHED_IPI_NONE) {
++					ast_processor = sp;
++					break;
++				}
++			}
++		}
++		pset_unlock(cpset);
++		if (ast_processor) {
++			sched_ipi_perform(ast_processor, sipi);
++		}
++		return;
++	}
++#endif
+ 	if (cprocessor->is_SMT == FALSE) {
+ 		goto smt_balance_exit;
+ 	}
+@@ -2594,6 +2635,11 @@
+ 
+ 		bool ok_to_run_realtime_thread = sched_ok_to_run_realtime_thread(pset, processor, true);
+ 
++#if defined(SWEET)
++		if (!is_yielding && sweet_should_shed(processor, pset, thread)) {
++			needs_smt_rebalance = true;
++		}
++#endif
+ 		bool current_thread_can_keep_running = (still_running && !needs_smt_rebalance && !affinity_mismatch && !bound_elsewhere && !avoid_processor);
+ 		if (current_thread_can_keep_running) {
+ 			/*
+@@ -5843,6 +5889,12 @@
+ 		return check_reason | AST_PREEMPT;
+ 	}
+ 
++#if defined(SWEET)
++	if (sweet_should_shed(processor, pset, thread)) {
++		return check_reason | AST_PREEMPT;
++	}
++#endif
++
+ 	if (thread->state & TH_SUSP) {
+ 		return check_reason | AST_PREEMPT;
+ 	}
