@@ -386,6 +386,11 @@ static int gmu_boot(void)
 	wr(GMU_REG(GMU_ICACHE_CFG), 1);
 	wr(GMU_REG(GMU_DCACHE_CFG), 1);
 	wr(GMU_REG(GMU_PWRCOL_CTRL), 0x9c40400);
+	/*
+	 * 3l: leave RPMH_CTRL alone (no GMU RPMh client): if the HFI start no
+	 * longer wedges memory, the GMU's RPMh votes were the cause.
+	 */
+	if (0)
 	wr(GMU_REG(GMU_RPMH_CTRL), rd(GMU_REG(GMU_RPMH_CTRL)) |
 	   1 | (1u << 4) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11));
 
@@ -646,26 +651,9 @@ static void gmu_hfi(void)
 	wr(GMU_REG(GMU_G2H_CLR), 0xffffffff);
 
 	/* a6xx_gmu_fw_start, legacy: a6xx_gmu_gfx_rail_on (highest level) */
-	step("gfx rail on (boot_slumber)");
-	wr(GMU_REG(GMU_BOOT_SLUMBER), 0);
-	wr(GMU_REG(GMU_GX_VOTE_IDX), gx[NGPU - 1] & 0xff);
-	wr(GMU_REG(GMU_MX_VOTE_IDX), (gx[NGPU - 1] >> 8) & 0xff);
-	if (oob("oob boot_slumber", 22, 30, 30, 0))
-		return;
-
-	/* a6xx_sptprac_enable */
-	step("sptprac enable");
-	wr(GMU_REG(GMU_SPTPRAC_CTL), 0x778000);
-	int to = 1;
-	for (int i = 0; i < 100 && to; i++) {
-		if ((rd(GMU_REG(GMU_SPTPRAC_ST)) & 0x38) == 0x28)
-			to = 0;
-		else
-			spin_ms(1);
-	}
-	con_hex2("sptprac", "status", rd(GMU_REG(GMU_SPTPRAC_ST)), "timeout", (uint32_t)to);
-
-	/*
+	/* 3l: no GX rail (needs RPMh) and no SPTPRAC; HFI start alone. */
+	con_str("3l", "skip gfx rail + sptprac");
+		/*
 	 * Probe 3c reset the phone a few seconds after the BOOT_SLUMBER vote,
 	 * during "hfi ctrl init". Wait 10 s here first: a reset in this loop
 	 * means the GX/MX vote itself, not the HFI start.
@@ -688,18 +676,6 @@ static void gmu_hfi(void)
 	 */
 	/* 3h: HFI_CTRL_INIT was written before the CM3 started; only watch. */
 	con_str("3h", "no write here, watching");
-	spin_ms(300);
-	con_str("3g", "read smmu");
-	con_hex2(" smmu", "cbfsr", rdn(c + CB_FSR), "gfsr", rdn(SMMU + 0x48));
-	con_hex2(" smmu", "far", rdn(c + CB_FAR), "fsynr0", rdn(c + CB_FSYNR0));
-	con_str("3g", "read queue memory");
-	con_hex2(" mem", "q0 rd", rdn(QHDR(0) + 40), "q1 wr", rdn(QHDR(1) + 44));
-	con_str("3g", "read gpucc");
-	con_hex2(" gpucc", "gxgdsc", rdn(GPUCC + GPUCC_GX_GDSCR), "cxgdsc", rdn(GPUCC + GPUCC_CX_GDSCR));
-	con_str("3g", "read gmu rscc");
-	con_hex2(" rscc", "st0", rdn(RSCC_REG(0x0004)), "pdc", rdn(PDC_REG(0x1140)));
-	con_str("3g", "read gmu hfi ctrl");
-	con_hex2(" gmu", "hfic", rdn(GMU_REG(GMU_HFI_CTRL)), "g2h", rdn(GMU_REG(GMU_G2H_INFO)));
 	uint32_t last[6] = { ~0u, ~0u, ~0u, ~0u, ~0u, ~0u };
 	int lines = 0;
 	rc = 1;
