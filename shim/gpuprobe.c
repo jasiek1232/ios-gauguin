@@ -63,6 +63,11 @@ static inline uint32_t rd(uintptr_t a)
 	return v;
 }
 
+static inline uint32_t rdn(uintptr_t a)	/* read without a barrier */
+{
+	return *(volatile uint32_t *)a;
+}
+
 static inline void wr(uintptr_t a, uint32_t v)
 {
 	__asm__ volatile("dsb st" ::: "memory");
@@ -619,25 +624,25 @@ static void gmu_hfi(void)
 	 * or the shared queue headers change, to see what happens first.
 	 */
 	step("hfi ctrl init + watch");
-	wr(GMU_REG(GMU_HFI_CTRL_INIT), 1);
 	/*
-	 * 3e: nothing printed after this write, so the CPU stalled on the
-	 * write or the first GMU read. Print before each kind of access.
+	 * 3f: the CPU stalled on this write (MMU off = Device-nGnRnE, the GMU
+	 * never acked it). 3g: MMU on, device memory is Device-nGnRE, so the
+	 * write can be acked early; read the rest without barriers.
 	 */
-	__asm__ volatile("dsb sy" ::: "memory");
-	con_str("3f", "write done");
+	*(volatile uint32_t *)GMU_REG(GMU_HFI_CTRL_INIT) = 1;
+	con_str("3g", "write issued (no barrier)");
 	spin_ms(300);
-	con_str("3f", "read smmu");
-	con_hex2(" smmu", "cbfsr", rd(c + CB_FSR), "gfsr", rd(SMMU + 0x48));
-	con_hex2(" smmu", "far", rd(c + CB_FAR), "fsynr0", rd(c + CB_FSYNR0));
-	con_str("3f", "read queue memory");
-	con_hex2(" mem", "q0 rd", rd(QHDR(0) + 40), "q1 wr", rd(QHDR(1) + 44));
-	con_str("3f", "read gpucc");
-	con_hex2(" gpucc", "gxgdsc", rd(GPUCC + GPUCC_GX_GDSCR), "cxgdsc", rd(GPUCC + GPUCC_CX_GDSCR));
-	con_str("3f", "read gmu rscc");
-	con_hex2(" rscc", "st0", rd(RSCC_REG(0x0004)), "pdc", rd(PDC_REG(0x1140)));
-	con_str("3f", "read gmu hfi ctrl");
-	con_hex2(" gmu", "hfic", rd(GMU_REG(GMU_HFI_CTRL)), "g2h", rd(GMU_REG(GMU_G2H_INFO)));
+	con_str("3g", "read smmu");
+	con_hex2(" smmu", "cbfsr", rdn(c + CB_FSR), "gfsr", rdn(SMMU + 0x48));
+	con_hex2(" smmu", "far", rdn(c + CB_FAR), "fsynr0", rdn(c + CB_FSYNR0));
+	con_str("3g", "read queue memory");
+	con_hex2(" mem", "q0 rd", rdn(QHDR(0) + 40), "q1 wr", rdn(QHDR(1) + 44));
+	con_str("3g", "read gpucc");
+	con_hex2(" gpucc", "gxgdsc", rdn(GPUCC + GPUCC_GX_GDSCR), "cxgdsc", rdn(GPUCC + GPUCC_CX_GDSCR));
+	con_str("3g", "read gmu rscc");
+	con_hex2(" rscc", "st0", rdn(RSCC_REG(0x0004)), "pdc", rdn(PDC_REG(0x1140)));
+	con_str("3g", "read gmu hfi ctrl");
+	con_hex2(" gmu", "hfic", rdn(GMU_REG(GMU_HFI_CTRL)), "g2h", rdn(GMU_REG(GMU_G2H_INFO)));
 	uint32_t last[6] = { ~0u, ~0u, ~0u, ~0u, ~0u, ~0u };
 	int lines = 0;
 	rc = 1;

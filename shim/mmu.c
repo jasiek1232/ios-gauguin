@@ -23,7 +23,12 @@
 #define ATTR_DEV	0	/* MAIR attr0 = 0x00 Device-nGnRnE */
 #define ATTR_WB		1	/* MAIR attr1 = 0xff Normal WB RW-alloc */
 #define ATTR_NC		2	/* MAIR attr2 = 0x44 Normal non-cacheable */
+#ifdef SHIM_PROBE_GPU
+/* gpu probe: attr0 = Device-nGnRE, so a write the GMU never acks does not stall the CPU */
+#define MAIR_VAL	0x44ff04UL
+#else
 #define MAIR_VAL	0x44ff00UL
+#endif
 
 #define D_BLOCK		1UL
 #define D_TABLE		3UL

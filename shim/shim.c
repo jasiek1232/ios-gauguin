@@ -427,8 +427,13 @@ void shim_main(uint64_t dtb)
 	stage = "gpu";
 	con_scale(2);
 	con_clear(RED);
-	con_str("SHIM", DEVICE_NAME " gpu probe stage 3 (Adreno 619 HFI + GX)");
-	probe_gpu();
+	con_str("SHIM", DEVICE_NAME " gpu probe stage 3g (Adreno 619 HFI, MMU on)");
+	{
+		int mrc = mmu_enable(&mi);
+		con_hex2("MMU", "rc", (uint32_t)mrc, "sctlr", (uint32_t)mi.sctlr_after);
+		if (mrc == 0)
+			probe_gpu();
+	}
 	delay_ms(600000);
 	reset(20);
 #endif
