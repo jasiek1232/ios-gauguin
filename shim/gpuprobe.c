@@ -608,16 +608,45 @@ static void gmu_hfi(void)
 	 * during "hfi ctrl init". Wait 10 s here first: a reset in this loop
 	 * means the GX/MX vote itself, not the HFI start.
 	 */
-	for (uint32_t t = 2; t <= 10; t += 2) {
-		spin_ms(2000);
-		con_hex2("alive", "sec", t, "gxgdsc", rd(GPUCC + GPUCC_GX_GDSCR));
-	}
-	con_hex2("rpmh", "state", rd(GMU_REG(GMU_RPMH_STATE)), "rsc st0", rd(RSCC_REG(0x0004)));
+	/* 3d: the vote is fine (10 s alive, GX GDSC on, RPMh state 0xf). */
+	con_hex2("rpmh", "state", rd(GMU_REG(GMU_RPMH_STATE)), "gxgdsc", rd(GPUCC + GPUCC_GX_GDSCR));
+	uintptr_t c = SMMU_CB(gmu_cb);
+	con_hex2("pre", "q0 st", rd(QHDR(0)), "q1 st", rd(QHDR(1)));
 
-	/* a6xx_gmu_hfi_start */
-	step("hfi ctrl init");
+	/*
+	 * 3d: the phone resets 2-4 s after HFI_CTRL_INIT. Poll every 100 ms
+	 * and print a line whenever the GMU's state, the SMMU fault registers
+	 * or the shared queue headers change, to see what happens first.
+	 */
+	step("hfi ctrl init + watch");
 	wr(GMU_REG(GMU_HFI_CTRL_INIT), 1);
-	rc = wait_bit(GMU_REG(GMU_HFI_CTRL), 1, 1, 100);
+	uint32_t last[6] = { ~0u, ~0u, ~0u, ~0u, ~0u, ~0u };
+	int lines = 0;
+	rc = 1;
+	for (uint32_t ms = 0; ms <= 6000 && lines < 12; ms += 100) {
+		uint32_t v[6] = {
+			rd(GMU_REG(GMU_HFI_CTRL)), rd(GMU_REG(GMU_G2H_INFO)),
+			rd(c + CB_FSR), rd(SMMU + 0x48),	/* cb fsr, gfsr */
+			rd(QHDR(0) + 40), rd(QHDR(1) + 44),	/* cmd rd idx, resp wr idx */
+		};
+		if (v[0] & 1)
+			rc = 0;
+		int ch = 0;
+		for (int i = 0; i < 6; i++)
+			if (v[i] != last[i])
+				ch = 1;
+		if (ch) {
+			con_hex2("w ms/hfic", "ms", ms, "hfic", v[0]);
+			con_hex2(" g2h/cbfsr", "g2h", v[1], "fsr", v[2]);
+			con_hex2(" gfsr/far", "gfsr", v[3], "far", rd(c + CB_FAR));
+			lines += 3;
+			for (int i = 0; i < 6; i++)
+				last[i] = v[i];
+		}
+		if (!rc && ms >= 1000)
+			break;
+		spin_ms(100);
+	}
 	con_hex2("hfi ctrl", "status", rd(GMU_REG(GMU_HFI_CTRL)), "timeout", rc ? 1 : 0);
 	if (rc)
 		return;
