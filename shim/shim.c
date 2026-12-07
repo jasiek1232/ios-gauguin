@@ -15,6 +15,7 @@
 #include "logscan.h"
 #include "touchprobe.h"
 #include "usbprobe.h"
+#include "gpuprobe.h"
 
 #define RESTART_BOOTLOADER	0x77665500U
 
@@ -422,7 +423,16 @@ void shim_main(uint64_t dtb)
 	delay_ms(600000);
 	reset(20);
 #endif
-#if !defined(SHIM_PROBE_CPU) && !defined(SHIM_PROBE_LOG) && !defined(SHIM_PROBE_TOUCH) && !defined(SHIM_PROBE_USB)
+#ifdef SHIM_PROBE_GPU
+	stage = "gpu";
+	con_scale(2);
+	con_clear(RED);
+	con_str("SHIM", DEVICE_NAME " gpu probe stage 1 (Adreno 619 CX)");
+	probe_gpu();
+	delay_ms(600000);
+	reset(20);
+#endif
+#if !defined(SHIM_PROBE_CPU) && !defined(SHIM_PROBE_LOG) && !defined(SHIM_PROBE_TOUCH) && !defined(SHIM_PROBE_USB) && !defined(SHIM_PROBE_GPU)
 	/* An xnu payload in the ramdisk means: boot it (MMU stays off). */
 	stage = "loader";
 	con_clear(RED);
