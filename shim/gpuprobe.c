@@ -557,12 +557,19 @@ static int oob(const char *name, int set, int ack, int clear, int do_clear)
 	return rc;
 }
 
+/* Stage 3 step label, then a 2 s pause: the last label on a video before a reset. */
+static void step(const char *s)
+{
+	con_str("STEP", s);
+	spin_ms(2000);
+}
+
 static void gmu_hfi(void)
 {
 	static uint32_t msg[192];
 	uint32_t gx[NGPU], cx[2];
 
-	con_str("STEP", "arc votes from cmd-db");
+	step("arc votes from cmd-db");
 	int rc = arc_votes(gx, gpu_lvl, NGPU, ID_GFX, ID_MX);
 	int rc2 = arc_votes(cx, gmu_lvl, 2, ID_CX, ID_MX);
 	if (rc || rc2) {
@@ -577,7 +584,7 @@ static void gmu_hfi(void)
 	wr(GMU_REG(GMU_G2H_CLR), 0xffffffff);
 
 	/* a6xx_gmu_fw_start, legacy: a6xx_gmu_gfx_rail_on (highest level) */
-	con_str("STEP", "gfx rail on (boot_slumber)");
+	step("gfx rail on (boot_slumber)");
 	wr(GMU_REG(GMU_BOOT_SLUMBER), 0);
 	wr(GMU_REG(GMU_GX_VOTE_IDX), gx[NGPU - 1] & 0xff);
 	wr(GMU_REG(GMU_MX_VOTE_IDX), (gx[NGPU - 1] >> 8) & 0xff);
@@ -585,6 +592,7 @@ static void gmu_hfi(void)
 		return;
 
 	/* a6xx_sptprac_enable */
+	step("sptprac enable");
 	wr(GMU_REG(GMU_SPTPRAC_CTL), 0x778000);
 	int to = 1;
 	for (int i = 0; i < 100 && to; i++) {
@@ -595,14 +603,26 @@ static void gmu_hfi(void)
 	}
 	con_hex2("sptprac", "status", rd(GMU_REG(GMU_SPTPRAC_ST)), "timeout", (uint32_t)to);
 
+	/*
+	 * Probe 3c reset the phone a few seconds after the BOOT_SLUMBER vote,
+	 * during "hfi ctrl init". Wait 10 s here first: a reset in this loop
+	 * means the GX/MX vote itself, not the HFI start.
+	 */
+	for (uint32_t t = 2; t <= 10; t += 2) {
+		spin_ms(2000);
+		con_hex2("alive", "sec", t, "gxgdsc", rd(GPUCC + GPUCC_GX_GDSCR));
+	}
+	con_hex2("rpmh", "state", rd(GMU_REG(GMU_RPMH_STATE)), "rsc st0", rd(RSCC_REG(0x0004)));
+
 	/* a6xx_gmu_hfi_start */
+	step("hfi ctrl init");
 	wr(GMU_REG(GMU_HFI_CTRL_INIT), 1);
 	rc = wait_bit(GMU_REG(GMU_HFI_CTRL), 1, 1, 100);
 	con_hex2("hfi ctrl", "status", rd(GMU_REG(GMU_HFI_CTRL)), "timeout", rc ? 1 : 0);
 	if (rc)
 		return;
 
-	con_str("STEP", "hfi init");
+	step("hfi init");
 	for (int i = 0; i < 192; i++)
 		msg[i] = 0;
 	msg[1] = 0;			/* seg_id */
@@ -669,7 +689,7 @@ static void gmu_hfi(void)
 	con_hex2("hfi test", "rc", (uint32_t)rc, "fw ver", rd(GMU_REG(GMU_FW_VERSION)));
 
 	/* a6xx_gmu_set_freq, legacy path: 253 MHz (index 1), bw from table */
-	con_str("STEP", "dcvs 253 MHz");
+	step("dcvs 253 MHz");
 	wr(GMU_REG(GMU_DCVS_ACK), 0);
 	wr(GMU_REG(GMU_DCVS_PERF), (3u << 28) | 1);
 	wr(GMU_REG(GMU_DCVS_BW), 0xff);
@@ -677,7 +697,7 @@ static void gmu_hfi(void)
 	con_hex2("dcvs", "return", rd(GMU_REG(GMU_DCVS_RET)), "rpmh", rd(GMU_REG(GMU_RPMH_STATE)));
 
 	/* OOB GPU_SET (legacy bits 16/24): the GMU powers the GX side. Kept set. */
-	con_str("STEP", "oob gpu_set");
+	step("oob gpu_set");
 	oob("oob gpu_set", 16, 24, 24, 0);
 	uint32_t gx_gdsc = rd(GPUCC + GPUCC_GX_GDSCR);
 	con_hex2("gx gdsc", "reg", gx_gdsc, "rsc st0", rd(RSCC_REG(0x0004)));
@@ -687,7 +707,7 @@ static void gmu_hfi(void)
 		con_str("gpu", "GX NOT POWERED, not touching gpu regs");
 		return;
 	}
-	con_str("STEP", "gpu register test");
+	step("gpu register test");
 	con_hex2("gpu", "rbbm_stat", rd(GPU + 4 * 0x210), "cb fsr", rd(SMMU_CB(gmu_cb) + CB_FSR));
 	wr(GPU + 4 * 0x883, 0x41445245);
 	con_hex2("gpu", "scratch0", rd(GPU + 4 * 0x883), "want", 0x41445245);
