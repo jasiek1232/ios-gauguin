@@ -186,6 +186,9 @@ static void clocks_after(const char *what)
 #define GMU_RSCC_REQ	0x23b07
 #define GMU_RSCC_ACK	0x23b08
 #define GMU_FENCE0	0x23b11
+#define GMU_FENCE_CTRL	0x23b10
+#define GMU_FENCE_ST	0x23b13
+#define GMU_HFI_CTRL_INIT	0x1f986
 
 #define A619_GMU_CHIPID	0x06019000	/* chip_id 0x06010900, GMU packing */
 
@@ -385,6 +388,16 @@ static int gmu_boot(void)
 
 	con_str("STEP", "start cm3, wait init");
 	wr(GMU_REG(GMU_SYSRESET), 1);
+	/*
+	 * 3h: the CPU stalls on HFI_CTRL_INIT once the GMU runs. Write it now,
+	 * with the CM3 held in reset: a stall here means the register path
+	 * itself, not the firmware's reaction.
+	 */
+	con_hex2("fence", "ctrl", rd(GMU_REG(GMU_FENCE_CTRL)), "status", rd(GMU_REG(GMU_FENCE_ST)));
+	con_str("3h", "write hfi_ctrl_init, cm3 in reset");
+	wr(GMU_REG(GMU_HFI_CTRL_INIT), 1);
+	__asm__ volatile("dsb sy" ::: "memory");
+	con_hex2("3h written", "hfic", rd(GMU_REG(GMU_HFI_CTRL)), "init", rd(GMU_REG(GMU_HFI_CTRL_INIT)));
 	wr(GMU_REG(GMU_CP_RESP), 0);
 	wr(GMU_REG(GMU_SYSRESET), 0);
 	uint32_t r = 0;
@@ -421,7 +434,6 @@ static int gmu_boot(void)
 #define GMU_MX_VOTE_IDX	0x1cbfa
 #define GMU_SPTPRAC_CTL	0x1a881		/* GX_SPTPRAC_POWER_CONTROL */
 #define GMU_SPTPRAC_ST	0x1f8d0		/* SPTPRAC_PWR_CLK_STATUS */
-#define GMU_HFI_CTRL_INIT	0x1f986
 
 #define QHDR(q)		(GMEM_HFI + 24 + 48 * (q))
 #define QDATA(q)	(GMEM_HFI + 0x1000 * ((q) + 1))
@@ -629,8 +641,8 @@ static void gmu_hfi(void)
 	 * never acked it). 3g: MMU on, device memory is Device-nGnRE, so the
 	 * write can be acked early; read the rest without barriers.
 	 */
-	*(volatile uint32_t *)GMU_REG(GMU_HFI_CTRL_INIT) = 1;
-	con_str("3g", "write issued (no barrier)");
+	/* 3h: HFI_CTRL_INIT was written before the CM3 started; only watch. */
+	con_str("3h", "no write here, watching");
 	spin_ms(300);
 	con_str("3g", "read smmu");
 	con_hex2(" smmu", "cbfsr", rdn(c + CB_FSR), "gfsr", rdn(SMMU + 0x48));
