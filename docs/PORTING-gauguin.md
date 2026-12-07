@@ -165,4 +165,16 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
       edit a copy (fsck.hfsplus -fy before/after), write back only the changed 4 KiB blocks from recovery
       (8334 blocks in 3422 runs; checked that the phone matched the backup before, read back after).
     - toybox `id` shows a wrong uid number on Darwin (bash `$UID` and `whoami` say 0/root). Clock is 1969.
-11. **Next:** display power, battery.
+11. **All 8 cores, A77s at full clock (2026-12-07, patch 0092).** With `cpus=8` the kernel already started all 8 cores
+   (patch 0078; ADT has 8 CPU nodes, all `IOCPUState = Running`), but the two A77s added ~4% throughput: nothing
+   drives cpufreq-hw (OSM), and ABL leaves the gold domain at LUT index 0 = 300 MHz (silver at index 6 = 1516 MHz).
+   Domains from the stock DT: freq-domain0 `0x18323000` (A55 x6), freq-domain1 `0x18325800` (A77 x2); LUT `+0x110`
+   (32-byte rows, bits 7:0 x 19.2 MHz), PERF_STATE `+0x920`. Patch 0092 reads both, times a spin loop on every CPU
+   (thread_bind) and puts the result in `ioreg -r -c SweetCPU` property `sweet-cpufreq`; `sweetcpufreq=1` writes each
+   domain's top index (what the Linux performance governor does). Measured:
+   - A55 LUT 300-1804 MHz, A77 LUT 300-2208 MHz. After the write: A55 1804 MHz, A77 2207 MHz (spin loop).
+   - bash busy-loop jobs: 8 parallel jobs 9.6 s -> 4.45 s; a job on an A77 finishes ~4.7x sooner than on an A55.
+   - Limits: no DVFS/thermal policy (LMh in firmware still caps), and the ADT presents one homogeneous cluster, so
+     XNU does not prefer the A77s for single-threaded work (a single job usually lands on an A55).
+   Boot-args now: `cpus=8 ... sweetcpufreq=1` (image `shim/out/shim-boot-cpu92max.img`).
+12. **Next:** P/E clusters in the ADT so the scheduler prefers the A77s; display power, battery.
