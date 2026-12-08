@@ -278,7 +278,8 @@ static int smmu_setup(void)
 	wr(c + CB_SCTLR, 1 | 2 | 4 | 0x20 | 0x40);		/* M TRE AFE CFRE CFIE */
 	wr(SMMU + 0x68, 0);					/* TLBIALLNSNH */
 	wr(SMMU + 0x70, 0);					/* TLBGSYNC */
-	wait_bit(SMMU + 0x74, 1, 0, 10);
+	int sto = wait_bit(SMMU + 0x74, 1, 0, 10);
+	con_hex2("i tlbgsync", "status", rd(SMMU + 0x74), "timeout", sto ? 1 : 0);
 	wr(S2CR(smr), cb);
 	wr(SMR(smr), (1u << 31) | (GMU_SID_MASK << 16) | GMU_SID);
 	con_hex2("smmu now", "smr", rd(SMR(smr)), "sctlr", rd(c + CB_SCTLR));
@@ -288,9 +289,16 @@ static int smmu_setup(void)
 	 * stream ID indexes the S2CRs directly, routing all five to our context
 	 * bank routes the GMU's stream 4.
 	 */
-	for (int i = 0; i < 5; i++)
+	/*
+	 * 4h hung in here. 4i: TrustZone may own the SMRs (Secure, so they read
+	 * 0 from here) with S2CRs left to the normal world: the stock driver's
+	 * S2CR writes land on TZ's matchers. Route each S2CR, labelled.
+	 */
+	for (int i = 0; i < 5; i++) {
+		con_hex2("i write s2cr", "idx", (uint32_t)i, "cb", (uint32_t)cb);
 		wr(S2CR(i), cb);
-	con_hex2("h s2cr", "0", rd(S2CR(0)), "4", rd(S2CR(4)));
+		con_hex2("i read s2cr", "idx", (uint32_t)i, "val", rd(S2CR(i)));
+	}
 	return cb;
 }
 
