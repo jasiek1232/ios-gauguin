@@ -377,6 +377,36 @@ static int gmu_boot(void)
 		con_str("gmu fw", "BAD SIZE, stop");
 		return -1;
 	}
+#ifdef GPU_SMRDUMP
+	/*
+	 * 4c: every run printed "smmu now smr 00000000": the SMR that routes
+	 * the GMU's stream (SID 4/5) to our tables never takes, so the GMU's
+	 * first memory access (the HFI start) is unmatched. Dump the SMMU's
+	 * global state and retry the write; stop before touching the GMU.
+	 */
+	con_hex2("c scr0/scr1", "scr0", rd(SMMU + 0x0), "scr1", rd(SMMU + 0x4));
+	con_hex2("c idr0/idr2", "idr0", rd(SMMU + 0x20), "idr2", rd(SMMU + 0x28));
+	con_hex2("c sacr/idr7", "sacr", rd(SMMU + 0x10), "idr7", rd(SMMU + 0x3c));
+	for (int i = 0; i < 5; i++)
+		con_hex2("c before", "smr", rd(SMR(i)), "s2cr", rd(S2CR(i)));
+	for (int i = 0; i < 5; i++)
+		con_hex2("c cbar/sctlr", "cbar", rd(CBAR(i)), "sctlr", rd(SMMU_CB(i) + CB_SCTLR));
+	wr(SMR(0), (1u << 31) | (0x401u << 16) | 4);
+	con_hex2("c smr0 mask401", "wrote", (1u << 31) | (0x401u << 16) | 4, "read", rd(SMR(0)));
+	wr(SMR(0), (1u << 31) | (1u << 16) | 4);
+	con_hex2("c smr0 mask1", "wrote", (1u << 31) | (1u << 16) | 4, "read", rd(SMR(0)));
+	wr(SMR(0), 0x7fff);
+	con_hex2("c smr0 id7fff", "wrote", 0x7fff, "read", rd(SMR(0)));
+	wr(SMR(1), (1u << 31) | (1u << 16) | 4);
+	con_hex2("c smr1 mask1", "wrote", (1u << 31) | (1u << 16) | 4, "read", rd(SMR(1)));
+	wr(S2CR(0), 0);
+	wr(S2CR(1), 0);
+	con_hex2("c s2cr0/1", "s2cr0", rd(S2CR(0)), "s2cr1", rd(S2CR(1)));
+	wr(SMR(0), 0);
+	wr(SMR(1), 0);
+	con_hex2("c cleared", "smr0", rd(SMR(0)), "smr1", rd(SMR(1)));
+	return -1;
+#endif
 	con_str("STEP", "adreno smmu setup");
 	int cb = smmu_setup();
 	if (cb < 0)
