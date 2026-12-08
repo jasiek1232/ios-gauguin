@@ -873,6 +873,13 @@ static void bus_votes(void)
 
 void probe_gpu(void)
 {
+#ifdef GPU_CONTROL
+	/* Control for the reboot signal: no GPU access, just ask for fastboot. */
+	con_str("CONTROL", "no gpu access; reboot to fastboot in 5 s");
+	con_str("CONTROL", "do not press any button");
+	spin_ms(5000);
+	report(1);
+#endif
 	for (int k = 0; k < 3; k++) {
 		uintptr_t r = crumb_at[k];
 		if (rd(r) != CRUMB_MAGIC)
