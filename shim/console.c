@@ -102,8 +102,16 @@ int con_rows_left(void)
 }
 
 /* One full-width line of plain text (no label column). */
+static int muted;
+void con_mute(int m)
+{
+	muted = m;
+}
+
 void con_line(const char *s, uint32_t fg)
 {
+	if (muted)
+		return;
 	begin_line();
 	put_str(0, s, fg);
 	row++;
@@ -116,6 +124,8 @@ void con_skip(void)
 
 void con_str(const char *label, const char *s)
 {
+	if (muted)
+		return;
 	begin_line();
 	put_str(0, label, YELLOW);
 	put_str(LABEL_COLS, s, WHITE);
@@ -131,6 +141,8 @@ void con_hex(const char *label, uint64_t v)
 
 void con_hex2(const char *label, const char *a, uint32_t va, const char *b, uint32_t vb)
 {
+	if (muted)
+		return;
 	begin_line();
 	char buf[9];
 	int col = put_str(0, label, YELLOW);

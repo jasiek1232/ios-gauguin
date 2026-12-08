@@ -623,6 +623,20 @@ static void step(const char *s)
 	spin_ms(2000);
 }
 
+/*
+ * 3u-3w: after the HFI start the display stops scanning out, but the CPU
+ * and GMU keep working. One bit per boot through the reboot target:
+ * ok = MIUI (this ABL boots normally for the recovery code), fail =
+ * fastboot. IMEM restart reason, then PS_HOLD low (msm restart).
+ */
+static void __attribute__((noreturn)) report(int ok)
+{
+	wr(IMEM_RESTART_REASON, ok ? 0x77665502u : 0x77665500u);
+	wr(PSHOLD, 0);
+	for (;;)
+		;
+}
+
 static void gmu_hfi(void)
 {
 	static uint32_t msg[192];
@@ -692,7 +706,6 @@ static void gmu_hfi(void)
 	 */
 	/* 3d: the vote is fine (10 s alive, GX GDSC on, RPMh state 0xf). */
 	con_hex2("rpmh", "state", rd(GMU_REG(GMU_RPMH_STATE)), "gxgdsc", rd(GPUCC + GPUCC_GX_GDSCR));
-	uintptr_t c = SMMU_CB(gmu_cb);
 	con_hex2("pre", "q0 st", rd(QHDR(0)), "q1 st", rd(QHDR(1)));
 
 	/*
@@ -735,49 +748,14 @@ static void gmu_hfi(void)
 		hfic = rd(GMU_REG(GMU_HFI_CTRL));
 		spin_ms(10);
 	}
-	wr(IMEM_RESTART_REASON, (hfic & 1) ? 0x77665502u : 0x77665500u);
-	wr(PSHOLD, 0);
-	for (;;)
-		;
-	crumb(CR_AT, 0x102);
-	con_str("3s", "heartbeat done, cpu alive");
-	uint32_t last[6] = { ~0u, ~0u, ~0u, ~0u, ~0u, ~0u };
-	int lines = 0;
-	rc = 1;
-	for (uint32_t ms = 0; ms <= 6000 && lines < 12; ms += 100) {
-		uint32_t v[6];
-		crumb(CR_AT, 0x200); v[0] = rd(GMU_REG(GMU_HFI_CTRL));
-		crumb(CR_AT, 0x201); v[1] = rd(GMU_REG(GMU_G2H_INFO));
-		crumb(CR_AT, 0x202); v[2] = rd(c + CB_FSR);
-		crumb(CR_AT, 0x203); v[3] = rd(SMMU + 0x48);	/* gfsr */
-		crumb(CR_AT, 0x204); v[4] = rd(QHDR(0) + 40);	/* cmd rd idx */
-		crumb(CR_AT, 0x205); v[5] = rd(QHDR(1) + 44);	/* resp wr idx */
-		crumb(CR_AT, 0x206);
-		for (int i = 0; i < 6; i++)
-			crumb(CR_V + i, v[i]);
-		crumb(CR_V + 6, rd(c + CB_FAR));
-		crumb(CR_WITER, ms / 100 + 1);
-		if (v[0] & 1)
-			rc = 0;
-		int ch = 0;
-		for (int i = 0; i < 6; i++)
-			if (v[i] != last[i])
-				ch = 1;
-		if (ch) {
-			con_hex2("w ms/hfic", "ms", ms, "hfic", v[0]);
-			con_hex2(" g2h/cbfsr", "g2h", v[1], "fsr", v[2]);
-			con_hex2(" gfsr/far", "gfsr", v[3], "far", rd(c + CB_FAR));
-			lines += 3;
-			for (int i = 0; i < 6; i++)
-				last[i] = v[i];
-		}
-		if (!rc && ms >= 1000)
-			break;
-		spin_ms(100);
-	}
-	con_hex2("hfi ctrl", "status", rd(GMU_REG(GMU_HFI_CTRL)), "timeout", rc ? 1 : 0);
-	if (rc)
-		return;
+	/*
+	 * 3w: MIUI, so HFI comes up. 3x: run the rest blind (the screen no
+	 * longer updates after the HFI start) and report one bit through the
+	 * reboot target: MIUI only if the GPU's CP_SCRATCH0 reads back.
+	 */
+	if (!(hfic & 1))
+		report(0);
+	con_mute(1);
 
 	step("hfi init");
 	for (int i = 0; i < 192; i++)
@@ -789,7 +767,7 @@ static void gmu_hfi(void)
 	rc = hfi_send(0, msg, 5);
 	con_hex2("hfi init", "rc", (uint32_t)rc, "seq", hfi_seq);
 	if (rc)
-		return;
+		report(0);
 
 	msg[1] = (1u << 28) | (1u << 19) | (1u << 17);
 	rc = hfi_send(1, msg, 2);
@@ -862,12 +840,13 @@ static void gmu_hfi(void)
 	con_hex2("cb fault", "fsr", rd(SMMU_CB(gmu_cb) + CB_FSR), "far", rd(SMMU_CB(gmu_cb) + CB_FAR));
 	if (!(gx_gdsc & (1u << 31))) {
 		con_str("gpu", "GX NOT POWERED, not touching gpu regs");
-		return;
+		report(0);
 	}
 	step("gpu register test");
 	con_hex2("gpu", "rbbm_stat", rd(GPU + 4 * 0x210), "cb fsr", rd(SMMU_CB(gmu_cb) + CB_FSR));
 	wr(GPU + 4 * 0x883, 0x41445245);
 	con_hex2("gpu", "scratch0", rd(GPU + 4 * 0x883), "want", 0x41445245);
+	report(rd(GPU + 4 * 0x883) == 0x41445245);
 }
 
 static void bus_votes(void)
