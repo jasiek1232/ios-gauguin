@@ -454,13 +454,13 @@ static void fr_line(int n, const char *label, uint32_t v, uint32_t it)
 	con_hex2(label, "v", v, "it", it);
 }
 
-static void flight_recorder(uint64_t t0)
+static void flight_recorder(uint64_t t0, uint32_t limit_ms)
 {
 	uintptr_t c = SMMU_CB(gmu_cb);
 	int fault = 0, ready = 0;
 	for (uint32_t it = 1;; it++) {
 		uint32_t ms = (uint32_t)((ticks() - t0) / 19200);
-		if (ms >= 4000)
+		if (ms >= limit_ms)
 			break;
 		fr_line(1, "t ms", ms, it);			/* CPU + screen only */
 		fr_line(2, "log sum", log_sum(), it);		/* DDR: GMU log */
@@ -485,9 +485,6 @@ static void flight_recorder(uint64_t t0)
 			con_hex2("HFI READY", "ms", ms, "it", it);
 		}
 	}
-	con_at(fr_base);
-	con_str("fr", "survived 4 s                   ");
-	con_at(fr_base + FR_ROWS + 1);
 }
 
 static int gmu_boot(void)
@@ -948,24 +945,37 @@ static void gmu_hfi(void)
 	 * write can be acked early; read the rest without barriers.
 	 */
 	crumb(CR_AT, 0x100);			/* about to write HFI_CTRL_INIT */
+	/*
+	 * 4p: the frozen frame ended at "writing HFI_CTRL_INIT...": the CPU
+	 * never got past that write. 4q splits it into three phases, each
+	 * with the recorder running, so the frozen frame says which one died:
+	 * A: only reads, 2 s (is the GMU already dead before any write?)
+	 * B: rewrite GENERAL_7 with its own value, 2 s (any GMU write?)
+	 * C: HFI_CTRL_INIT, 4 s (the HFI start itself?)
+	 */
 	fr_base = con_row();
 	if (con_rows_left() < FR_ROWS + 1)
 		fr_base = 0;
 	con_at(fr_base);
-	con_str("fr", "writing HFI_CTRL_INIT...       ");
+	con_str("fr A", "reads only                     ");
+	flight_recorder(ticks(), 2000);
+	uint32_t g7 = rd(GMU_REG(GMU_GENERAL_7));
+	con_at(fr_base);
+	con_hex2("fr B", "g7 write", g7, "rd", 0);
+	wr(GMU_REG(GMU_GENERAL_7), g7);
+	con_at(fr_base);
+	con_hex2("fr B", "g7 wrote", g7, "rd", rd(GMU_REG(GMU_GENERAL_7)));
+	flight_recorder(ticks(), 2000);
+	con_at(fr_base);
+	con_str("fr C", "writing HFI_CTRL_INIT...       ");
 	uint64_t t0 = ticks();
 	wr(GMU_REG(GMU_HFI_CTRL_INIT), 1);
 	con_at(fr_base);
-	con_str("fr", "write returned                 ");
-	crumb(CR_AT, 0x101);			/* write done */
-	/*
-	 * 3s/3t: RAM is not kept through the reset that follows. 3u-3y read
-	 * the result from the reboot target (IMEM restart reason + PS_HOLD),
-	 * but a control run showed this phone ignores that reason: their
-	 * "MIUI" results meant nothing. Results now come from report():
-	 * power off = ok, reboot = fail or crash (control verified).
-	 */
-	flight_recorder(t0);
+	con_str("fr C", "write returned                 ");
+	flight_recorder(t0, 4000);
+	con_at(fr_base);
+	con_str("fr", "survived all phases            ");
+	con_at(fr_base + FR_ROWS + 1);
 	/*
 	 * 3z rebooted (fail). 4a, first bisect step: is the CPU alive 1 s after
 	 * the HFI start (no GMU or screen access)? Power off = alive.
