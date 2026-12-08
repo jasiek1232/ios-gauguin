@@ -384,13 +384,18 @@ static int gmu_boot(void)
 	 * first memory access (the HFI start) is unmatched. Dump the SMMU's
 	 * global state and retry the write; stop before touching the GMU.
 	 */
-	con_hex2("c scr0/scr1", "scr0", rd(SMMU + 0x0), "scr1", rd(SMMU + 0x4));
-	con_hex2("c idr0/idr2", "idr0", rd(SMMU + 0x20), "idr2", rd(SMMU + 0x28));
-	con_hex2("c sacr/idr7", "sacr", rd(SMMU + 0x10), "idr7", rd(SMMU + 0x3c));
+	/* 4c hung on this first line: sCR1 (0x4) is Secure-only. 4d: only what mainline reads. */
+	con_str("d", "read scr0");
+	con_hex2("d scr0", "scr0", rd(SMMU + 0x0), "", 0);
+	con_hex2("d idr0/idr2", "idr0", rd(SMMU + 0x20), "idr2", rd(SMMU + 0x28));
+	con_hex2("d idr1/idr7", "idr1", rd(SMMU + 0x24), "idr7", rd(SMMU + 0x3c));
+	con_str("d", "read smr/s2cr");
 	for (int i = 0; i < 5; i++)
 		con_hex2("c before", "smr", rd(SMR(i)), "s2cr", rd(S2CR(i)));
+	con_str("d", "read cbar/sctlr");
 	for (int i = 0; i < 5; i++)
 		con_hex2("c cbar/sctlr", "cbar", rd(CBAR(i)), "sctlr", rd(SMMU_CB(i) + CB_SCTLR));
+	con_str("d", "write smr0");
 	wr(SMR(0), (1u << 31) | (0x401u << 16) | 4);
 	con_hex2("c smr0 mask401", "wrote", (1u << 31) | (0x401u << 16) | 4, "read", rd(SMR(0)));
 	wr(SMR(0), (1u << 31) | (1u << 16) | 4);
