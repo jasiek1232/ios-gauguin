@@ -243,6 +243,28 @@ static void map_pages(uintptr_t l3, uint32_t va, uintptr_t pa, uint32_t size)
 	}
 }
 
+/*
+ * 4o: 4n matched the GMU's stream to our tables and the chip still died;
+ * before 4n every GMU access faulted (unmatched) and it died too. Map the
+ * whole 4 GB GMU address space so nothing can fault: every address not
+ * mapped for real lands in a 2 MB scratch area (VA bits 20:0 = offset).
+ */
+#define GMEM_L2_2	(GMEM + 0xe000)		/* VA 0x80000000-0xbfffffff */
+#define SCRATCH		0xf0400000UL		/* 2 MB aligned, free */
+#define DESC_ATTR	((1u << 10) | (3u << 8) | (1u << 6))
+
+static void fill_l2_blocks(uintptr_t l2)
+{
+	for (int i = 0; i < 512; i++)
+		wr64(l2 + 8 * i, SCRATCH | DESC_ATTR | 1u);
+}
+
+static void fill_l3_scratch(uintptr_t l3)
+{
+	for (int i = 0; i < 512; i++)
+		wr64(l3 + 8 * i, (SCRATCH + 0x1000UL * i) | DESC_ATTR | 3u);
+}
+
 static int smmu_setup(void)
 {
 	int smr = -1, cb = -1;
@@ -263,6 +285,16 @@ static int smmu_setup(void)
 		return -1;
 
 	zero32(GMEM, GMEM_SIZE);
+	fill_l2_blocks(GMEM_L2_0);
+	fill_l2_blocks(GMEM_L2_1);
+	fill_l2_blocks(GMEM_L2_2);
+	fill_l2_blocks(GMEM_L2_3);
+	fill_l3_scratch(GMEM_L3_0);
+	fill_l3_scratch(GMEM_L3_6);
+	fill_l3_scratch(GMEM_L3_F0);
+	wr64(GMEM_L1 + 0, GMEM_L2_0 | 3);
+	wr64(GMEM_L1 + 16, GMEM_L2_2 | 3);
+	wr64(GMEM_L1 + 24, GMEM_L2_3 | 3);
 	wr64(GMEM_L1 + 8, GMEM_L2_1 | 3);
 	wr64(GMEM_L2_1 + 8 * ((VA_DUMMY >> 21) & 0x1ff), GMEM_L3_6 | 3);
 	map_pages(GMEM_L3_6, VA_DUMMY, GMEM_DUMMY, 0x1000);
