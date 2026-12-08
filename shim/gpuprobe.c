@@ -432,33 +432,28 @@ static int gmu_boot(void)
 		 * still reads back 0. 4f: which writes stick, and does the SMMU
 		 * flag a configuration access fault (GFSR bit 5 CAF)?
 		 */
-		/* 4f hung on its first GFSR access. 4g: one labelled access per line, GFSR last. */
-		uint32_t v;
-		con_str("g", "1 write smr1");
-		wr(SMR(1), (1u << 31) | (7u << 16) | 4);
-		con_str("g", "1 read smr1");
-		v = rd(SMR(1));
-		con_hex2("g smr1", "wrote", (1u << 31) | (7u << 16) | 4, "read", v);
-		con_str("g", "2 write s2cr1");
-		wr(S2CR(1), 0);
-		con_str("g", "2 read s2cr1");
-		v = rd(S2CR(1));
-		con_hex2("g s2cr1", "wrote", 0, "read", v);
-		con_str("g", "3 read cbar1");
-		v = rd(CBAR(1));
-		con_hex2("g cbar1", "before", v, "", 0);
-		con_str("g", "3 write cbar1");
-		wr(CBAR(1), (1u << 16) | (0xfu << 12) | (3u << 8) | 2);
-		v = rd(CBAR(1));
-		con_hex2("g cbar1", "wrote", (1u << 16) | (0xfu << 12) | (3u << 8) | 2, "read", v);
-		con_str("g", "4 read gfsr");
-		v = rd(SMMU + 0x48);
-		con_hex2("g gfsr", "gfsr", v, "", 0);
-		con_str("g", "5 read gfsynr0/1");
-		con_hex2("g gfsynr", "0", rd(SMMU + 0x50), "1", rd(SMMU + 0x54));
-		wr(SMR(1), 0);
-		wr(S2CR(1), 0x200ff);
-		con_str("DONE", "4g stop before gmu");
+		/*
+		 * 4m: the stock driver's arm_smmu_test_smr_masks writes 0x7fff
+		 * (ID only: no VALID, no mask) into the first free SMR and reads
+		 * it back; a 0 there would make it reject the GMU's stream, so
+		 * on stock that write sticks. All our writes had VALID (and most
+		 * a mask) set. Repeat its test, then add one field at a time.
+		 */
+		static const uint32_t w[] = {
+			0x00007fff,			/* ID only (stock test) */
+			0x7fff0000,			/* mask only (stock test) */
+			0x00000004,			/* ID 4 */
+			0x80000004,			/* ID 4 + VALID */
+			0x84010004,			/* ID 4, mask 0x401, VALID */
+		};
+		for (unsigned i = 0; i < sizeof(w) / sizeof(w[0]); i++) {
+			con_hex2("m write smr0", "val", w[i], "", 0);
+			wr(SMR(0), w[i]);
+			con_hex2("m read smr0", "wrote", w[i], "read", rd(SMR(0)));
+		}
+		wr(SMR(0), 0);
+		con_hex2("m smr0 cleared", "read", rd(SMR(0)), "", 0);
+		con_str("DONE", "4m stop before gmu");
 	}
 	return -1;
 #endif
