@@ -489,6 +489,72 @@ static void flight_recorder(uint64_t t0, uint32_t limit_ms)
 	}
 }
 
+#ifdef GPU_ATOS
+static void __attribute__((noreturn)) report(int ok);
+
+/*
+ * 4s: 4r showed the HFI_CTRL_INIT write itself is fine (CM3 held in reset:
+ * the chip lives); the firmware's reaction kills it, and its first job is
+ * to read the queue table through the SMMU. 3j's translation test of that
+ * address returned PAR 0x203 (bit 0 = fault), but it ran without the stock
+ * driver's halt. Check translation with no GMU running at all:
+ *   - walk our tables on the CPU and print each level's descriptor;
+ *   - translate the same VAs with the SMMU the way the stock driver does
+ *     (qsmmuv2_iova_to_phys_hard: halt, clear FSR, ATS1PR, poll ATSR,
+ *     read PAR and FSR, resume).
+ * Nothing is started, so the phone powers off after 20 s either way.
+ */
+static uint64_t rd64(uintptr_t a)
+{
+	return rd(a) | ((uint64_t)rd(a + 4) << 32);
+}
+
+static void sw_walk(const char *name, uint32_t va)
+{
+	uint64_t d1 = rd64(GMEM_L1 + 8 * ((va >> 30) & 3));
+	uint64_t d2 = (d1 & 3) == 3 ? rd64((d1 & 0xfffffff000UL) + 8 * ((va >> 21) & 0x1ff)) : 0;
+	uint64_t d3 = (d2 & 3) == 3 ? rd64((d2 & 0xfffffff000UL) + 8 * ((va >> 12) & 0x1ff)) : 0;
+	con_hex2(name, "va", va, "l1", (uint32_t)d1);
+	con_hex2(" sw", "l2", (uint32_t)d2, "l3", (uint32_t)d3);
+}
+
+static void hw_atos(uint32_t va)
+{
+	uintptr_t c = SMMU_CB(gmu_cb), mmc = SMMU + 0x6000;
+	wr(mmc, rd(mmc) | (1u << 2));			/* LOCAL_HALT_REQ */
+	int hto = wait_bit(mmc, 1u << 3, 1, 10);	/* IDLE */
+	wr(c + 0x8, 1);				/* CB_RESUME: terminate */
+	wr(c + CB_FSR, rd(c + CB_FSR));
+	__asm__ volatile("dsb st; str %0, [%1]" :: "r"((uint64_t)va), "r"(c + 0x800) : "memory");
+	int ato = wait_bit(c + 0x8f0, 1, 0, 50);
+	uint32_t parlo = rd(c + 0x50), parhi = rd(c + 0x54), fsr = rd(c + CB_FSR);
+	wr(mmc, rd(mmc) & ~(1u << 2));
+	con_hex2(" hw", "par", parlo, "parhi", parhi);
+	con_hex2(" hw", "fsr", fsr, "to", (uint32_t)((hto ? 0x10 : 0) | (ato ? 1 : 0)));
+}
+
+static void atos_test(int cb)
+{
+	uintptr_t c = SMMU_CB(cb);
+	con_hex2("4s cb", "sctlr", rd(c + CB_SCTLR), "tcr", rd(c + CB_TCR));
+	con_hex2("4s cb", "ttbr0", rd(c + CB_TTBR0), "cbar", rd(CBAR(cb)));
+	con_hex2("4s", "gbif ack", rd(GPU + 4 * 0x3c46), "mmc", rd(SMMU + 0x6000));
+	/* no pointer tables here: the payload must have no absolute relocations */
+	sw_walk("hfi", VA_HFI);
+	hw_atos(VA_HFI);
+	sw_walk("log", VA_LOG);
+	hw_atos(VA_LOG);
+	sw_walk("icache", VA_ICACHE);
+	hw_atos(VA_ICACHE);
+	sw_walk("dummy", VA_DUMMY);
+	hw_atos(VA_DUMMY);
+	sw_walk("blk 2M", 0x80000000u);
+	hw_atos(0x80000000u);
+	con_str("4s", "done: photo now, power off in 20 s");
+	spin_ms(20000);
+}
+#endif
+
 static int gmu_boot(void)
 {
 	uint32_t fwsize = (uint32_t)(gmu_fw_end - gmu_fw);
@@ -580,6 +646,10 @@ static int gmu_boot(void)
 	if (cb < 0)
 		return -1;
 	gmu_cb = cb;
+#ifdef GPU_ATOS
+	atos_test(cb);
+	report(1);
+#endif
 	con_str("STEP", "rscc");
 	rpmh_init();
 	hfi_table();
