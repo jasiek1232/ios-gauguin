@@ -189,6 +189,7 @@ static void clocks_after(const char *what)
 #define VA_LOG		0x60001000u
 #define VA_HFI		0x60005000u
 #define VA_DEBUG	0x60010000u
+#define VA_HOLE		0x70000000u	/* 4x: deliberately unmapped */
 #define GMEM_L2_3	(GMEM + 0xa000)		/* VA 0xc0000000-0xffffffff */
 #define GMEM_L3_F0	(GMEM + 0xc000)		/* VA 0xf0000000-0xf01fffff */
 
@@ -305,6 +306,8 @@ static int smmu_setup(void)
 	map_pages(GMEM_L3_6, VA_LOG, GMEM_LOG, 0x4000);
 	map_pages(GMEM_L3_6, VA_HFI, GMEM_HFI, 0x4000);
 	map_pages(GMEM_L3_6, VA_DEBUG, GMEM_DEBUG, 0x4000);
+	/* 4x: leave one 2 MB hole (VA_HOLE) unmapped: GMU reads there fault in the SMMU. */
+	wr64(GMEM_L2_1 + 8 * ((VA_HOLE >> 21) & 0x1ff), 0);
 	wr64(GMEM_L1 + 0, GMEM_L2_0 | 3);
 	wr64(GMEM_L2_0 + 0, GMEM_L3_0 | 3);
 	map_pages(GMEM_L3_0, VA_ICACHE, GMEM_ICACHE, CACHE_SIZE);
@@ -1072,7 +1075,16 @@ static void gmu_hfi(void)
 	con_str("fr C", "write returned, fw at qtbl wait");
 	flight_recorder(t0, 2000);
 	con_at(fr_base);
-	con_str("fr D", "QTBL_INFO = 1...               ");
+	/*
+	 * 4w: phase C lived 2 s, the QTBL_INFO = 1 write never returned: the
+	 * firmware's first memory read (queue table) kills the chip, though
+	 * the SMMU translates that VA. 4x: point QTBL_ADDR at an unmapped VA
+	 * first, so the read faults in the SMMU and never reaches memory.
+	 * Survives: only real memory reads kill (memory path / that memory).
+	 * Dies: any GMU transaction through the SMMU kills.
+	 */
+	wr(GMU_REG(GMU_QTBL_ADDR), VA_HOLE);
+	con_str("fr D", "QTBL_ADDR=hole, QTBL_INFO=1... ");
 	t0 = ticks();
 	wr(GMU_REG(GMU_QTBL_INFO), 1);
 	con_at(fr_base);
