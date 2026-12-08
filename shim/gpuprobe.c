@@ -189,7 +189,6 @@ static void clocks_after(const char *what)
 #define VA_LOG		0x60001000u
 #define VA_HFI		0x60005000u
 #define VA_DEBUG	0x60010000u
-#define VA_HOLE		0x70000000u	/* 4x: deliberately unmapped */
 #define GMEM_L2_3	(GMEM + 0xa000)		/* VA 0xc0000000-0xffffffff */
 #define GMEM_L3_F0	(GMEM + 0xc000)		/* VA 0xf0000000-0xf01fffff */
 
@@ -306,8 +305,6 @@ static int smmu_setup(void)
 	map_pages(GMEM_L3_6, VA_LOG, GMEM_LOG, 0x4000);
 	map_pages(GMEM_L3_6, VA_HFI, GMEM_HFI, 0x4000);
 	map_pages(GMEM_L3_6, VA_DEBUG, GMEM_DEBUG, 0x4000);
-	/* 4x: leave one 2 MB hole (VA_HOLE) unmapped: GMU reads there fault in the SMMU. */
-	wr64(GMEM_L2_1 + 8 * ((VA_HOLE >> 21) & 0x1ff), 0);
 	wr64(GMEM_L1 + 0, GMEM_L2_0 | 3);
 	wr64(GMEM_L2_0 + 0, GMEM_L3_0 | 3);
 	map_pages(GMEM_L3_0, VA_ICACHE, GMEM_ICACHE, CACHE_SIZE);
@@ -339,12 +336,39 @@ static int smmu_setup(void)
 	 * VALID); every earlier probe wrote VALID straight into a zero SMR and
 	 * read back 0. Mask bit 10 does not exist here: 0x001 covers SIDs 4/5.
 	 */
+	/*
+	 * 4y: 4n-4x read this SMR back as 00000004: the VALID write was lost,
+	 * so the GMU's stream stayed unmatched and every GMU access faulted
+	 * (4x: even one aimed at an unmapped VA killed the chip the same way).
+	 * In 4m the same values stuck, with a screen print (milliseconds)
+	 * after every write. Read back and pause after each write here, and
+	 * retry the VALID write until it reads back.
+	 */
+	const uint32_t want = (1u << 31) | (GMU_SID_MASK << 16) | GMU_SID;
 	wr(SMR(smr), 0x7fff);
+	(void)rd(SMR(smr));
+	spin_ms(2);
 	wr(SMR(smr), 0x7fffu << 16);
+	(void)rd(SMR(smr));
+	spin_ms(2);
 	wr(SMR(smr), GMU_SID);
+	(void)rd(SMR(smr));
+	spin_ms(2);
 	wr(S2CR(smr), cb);
-	wr(SMR(smr), (1u << 31) | (GMU_SID_MASK << 16) | GMU_SID);
-	con_hex2("smmu now", "smr", rd(SMR(smr)), "sctlr", rd(c + CB_SCTLR));
+	(void)rd(S2CR(smr));
+	spin_ms(2);
+	int tries = 0;
+	uint32_t got = 0;
+	while (tries < 10) {
+		tries++;
+		wr(SMR(smr), want);
+		spin_ms(2);
+		got = rd(SMR(smr));
+		if (got == want)
+			break;
+	}
+	con_hex2("y smr", "read", got, "tries", (uint32_t)tries);
+	con_hex2("smmu now", "s2cr", rd(S2CR(smr)), "sctlr", rd(c + CB_SCTLR));
 	/*
 	 * 4g: SMRs read 0 and ignore writes; S2CRs and CBARs take writes, and
 	 * the bootloader left every S2CR as FAULT with USFCFG set. 4h: if the
@@ -1077,14 +1101,10 @@ static void gmu_hfi(void)
 	con_at(fr_base);
 	/*
 	 * 4w: phase C lived 2 s, the QTBL_INFO = 1 write never returned: the
-	 * firmware's first memory read (queue table) kills the chip, though
-	 * the SMMU translates that VA. 4x: point QTBL_ADDR at an unmapped VA
-	 * first, so the read faults in the SMMU and never reaches memory.
-	 * Survives: only real memory reads kill (memory path / that memory).
-	 * Dies: any GMU transaction through the SMMU kills.
+	 * firmware's first memory read (queue table) kills the chip. 4x: the
+	 * same with QTBL_ADDR at an unmapped VA, so it is any GMU access.
 	 */
-	wr(GMU_REG(GMU_QTBL_ADDR), VA_HOLE);
-	con_str("fr D", "QTBL_ADDR=hole, QTBL_INFO=1... ");
+	con_str("fr D", "QTBL_INFO = 1...               ");
 	t0 = ticks();
 	wr(GMU_REG(GMU_QTBL_INFO), 1);
 	con_at(fr_base);
