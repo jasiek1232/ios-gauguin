@@ -178,9 +178,17 @@ static void clocks_after(const char *what)
 #define VA_DCACHE	0x00044000u
 #define CACHE_SIZE	0x3c000u		/* SZ_256K - SZ_16K */
 #define VA_DUMMY	0x60000000u
-#define VA_LOG		0x60001000u
-#define VA_HFI		0x60005000u
-#define VA_DEBUG	0x60010000u
+/*
+ * 4l: the SMRs cannot be programmed from here (4k: still 0 with GX on), so
+ * the GMU's stream may end up unmatched; with sCR0.USFCFG cleared it then
+ * bypasses translation. Give every buffer a GMU address equal to its
+ * physical address (and map it identically), so it works either way.
+ */
+#define VA_LOG		((uint32_t)GMEM_LOG)
+#define VA_HFI		((uint32_t)GMEM_HFI)
+#define VA_DEBUG	((uint32_t)GMEM_DEBUG)
+#define GMEM_L2_3	(GMEM + 0xa000)		/* VA 0xc0000000-0xffffffff */
+#define GMEM_L3_F0	(GMEM + 0xc000)		/* VA 0xf0000000-0xf01fffff */
 
 #define RSCC		(0x03d6a000UL + 0x23000)	/* gmu->mmio + 0x23000 before A650 */
 #define RSCC_REG(o)	(RSCC + 4UL * (o))
@@ -258,9 +266,11 @@ static int smmu_setup(void)
 	wr64(GMEM_L1 + 8, GMEM_L2_1 | 3);
 	wr64(GMEM_L2_1 + 8 * ((VA_DUMMY >> 21) & 0x1ff), GMEM_L3_6 | 3);
 	map_pages(GMEM_L3_6, VA_DUMMY, GMEM_DUMMY, 0x1000);
-	map_pages(GMEM_L3_6, VA_LOG, GMEM_LOG, 0x4000);
-	map_pages(GMEM_L3_6, VA_HFI, GMEM_HFI, 0x4000);
-	map_pages(GMEM_L3_6, VA_DEBUG, GMEM_DEBUG, 0x4000);
+	wr64(GMEM_L1 + 8 * 3, GMEM_L2_3 | 3);
+	wr64(GMEM_L2_3 + 8 * ((GMEM >> 21) & 0x1ff), GMEM_L3_F0 | 3);
+	map_pages(GMEM_L3_F0, VA_LOG, GMEM_LOG, 0x4000);
+	map_pages(GMEM_L3_F0, VA_HFI, GMEM_HFI, 0x4000);
+	map_pages(GMEM_L3_F0, VA_DEBUG, GMEM_DEBUG, 0x4000);
 	wr64(GMEM_L1 + 0, GMEM_L2_0 | 3);
 	wr64(GMEM_L2_0 + 0, GMEM_L3_0 | 3);
 	map_pages(GMEM_L3_0, VA_ICACHE, GMEM_ICACHE, CACHE_SIZE);
@@ -848,6 +858,9 @@ static void gmu_hfi(void)
 	 * died at the HFI start. 4k: every SMR read-back so far was with GX off;
 	 * retry the SMR now (SMR0 = SID 4 mask 0x401 -> S2CR0 -> our CB).
 	 */
+	/* 4l: unmatched streams bypass instead of fault (sCR0.USFCFG, bit 10). */
+	wr(SMMU + 0x0, rd(SMMU + 0x0) & ~(1u << 10));
+	con_hex2("l scr0", "now", rd(SMMU + 0x0), "", 0);
 	con_str("k", "write smr0 with gx on");
 	wr(SMR(0), (1u << 31) | (GMU_SID_MASK << 16) | GMU_SID);
 	con_hex2("k smr0", "read", rd(SMR(0)), "s2cr0", rd(S2CR(0)));
