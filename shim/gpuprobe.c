@@ -179,14 +179,16 @@ static void clocks_after(const char *what)
 #define CACHE_SIZE	0x3c000u		/* SZ_256K - SZ_16K */
 #define VA_DUMMY	0x60000000u
 /*
- * 4l: the SMRs cannot be programmed from here (4k: still 0 with GX on), so
- * the GMU's stream may end up unmatched; with sCR0.USFCFG cleared it then
- * bypasses translation. Give every buffer a GMU address equal to its
- * physical address (and map it identically), so it works either way.
+ * 4l had moved these to VA = PA (for an unmatched, bypassed stream); 4m/4n
+ * made the SMR stick, so that is not needed. 4v: back in kgsl's NONCACHED
+ * region. The GMU firmware dereferences
+ * QTBL_ADDR from the Cortex-M3 itself (ldr r4, [r3, #8] at 0x19a8), and in
+ * the M3 memory map 0xe0000000-0xffffffff is the private system region,
+ * not external memory: 4l's VA = PA (0xf00xxxxx) could never be reached.
  */
-#define VA_LOG		((uint32_t)GMEM_LOG)
-#define VA_HFI		((uint32_t)GMEM_HFI)
-#define VA_DEBUG	((uint32_t)GMEM_DEBUG)
+#define VA_LOG		0x60001000u
+#define VA_HFI		0x60005000u
+#define VA_DEBUG	0x60010000u
 #define GMEM_L2_3	(GMEM + 0xa000)		/* VA 0xc0000000-0xffffffff */
 #define GMEM_L3_F0	(GMEM + 0xc000)		/* VA 0xf0000000-0xf01fffff */
 
@@ -300,9 +302,9 @@ static int smmu_setup(void)
 	map_pages(GMEM_L3_6, VA_DUMMY, GMEM_DUMMY, 0x1000);
 	wr64(GMEM_L1 + 8 * 3, GMEM_L2_3 | 3);
 	wr64(GMEM_L2_3 + 8 * ((GMEM >> 21) & 0x1ff), GMEM_L3_F0 | 3);
-	map_pages(GMEM_L3_F0, VA_LOG, GMEM_LOG, 0x4000);
-	map_pages(GMEM_L3_F0, VA_HFI, GMEM_HFI, 0x4000);
-	map_pages(GMEM_L3_F0, VA_DEBUG, GMEM_DEBUG, 0x4000);
+	map_pages(GMEM_L3_6, VA_LOG, GMEM_LOG, 0x4000);
+	map_pages(GMEM_L3_6, VA_HFI, GMEM_HFI, 0x4000);
+	map_pages(GMEM_L3_6, VA_DEBUG, GMEM_DEBUG, 0x4000);
 	wr64(GMEM_L1 + 0, GMEM_L2_0 | 3);
 	wr64(GMEM_L2_0 + 0, GMEM_L3_0 | 3);
 	map_pages(GMEM_L3_0, VA_ICACHE, GMEM_ICACHE, CACHE_SIZE);
