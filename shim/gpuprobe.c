@@ -739,36 +739,26 @@ static void gmu_hfi(void)
 	wr(GMU_REG(GMU_HFI_CTRL_INIT), 1);
 	crumb(CR_AT, 0x101);			/* write done */
 	/*
-	 * 3u: RAM is not kept through the reset that follows (3s/3t), so ask
-	 * the bootloader instead: 1 s after the HFI start, touching neither
-	 * the GMU nor the screen, set the IMEM restart reason to recovery and
-	 * drop PS_HOLD (msm restart). Lineage recovery = the CPU was alive;
-	 * fastboot a few seconds later, as before = the CPU had stopped.
+	 * 3s/3t: RAM is not kept through the reset that follows. 3u-3y read
+	 * the result from the reboot target (IMEM restart reason + PS_HOLD),
+	 * but a control run showed this phone ignores that reason: their
+	 * "MIUI" results meant nothing. Results now come from report():
+	 * power off = ok, reboot = fail or crash (control verified).
 	 */
 	spin_ms(1000);
 	/*
-	 * 3u: this reset ran (the phone booted MIUI: Xiaomi's ABL ignores the
-	 * recovery code and boots normally), unlike the fastboot after the
-	 * natural reset: the CPU is alive, only the display stopped.
-	 * 3v: read a GMU register first. MIUI = the read returned; fastboot =
-	 * it hung and the natural reset came.
+	 * 3z rebooted (fail). 4a, first bisect step: is the CPU alive 1 s after
+	 * the HFI start (no GMU or screen access)? Power off = alive.
 	 */
-	/*
-	 * 3v: MIUI again, so the GMU read returns after the HFI start.
-	 * 3w: one bit per boot. HFI ready (HFI_CTRL bit 0 within another 1 s)
-	 * = MIUI (normal boot); not ready = fastboot (bootloader code, which
-	 * this ABL honours).
-	 */
+#ifdef GPU_BISECT_ALIVE
+	report(1);
+#endif
 	uint32_t hfic = 0;
 	for (int i = 0; i < 100 && !(hfic & 1); i++) {
 		hfic = rd(GMU_REG(GMU_HFI_CTRL));
 		spin_ms(10);
 	}
-	/*
-	 * 3w: MIUI, so HFI comes up. 3x: run the rest blind (the screen no
-	 * longer updates after the HFI start) and report one bit through the
-	 * reboot target: MIUI only if the GPU's CP_SCRATCH0 reads back.
-	 */
+	/* 3x-3z: run the rest blind; ok only if CP_SCRATCH0 reads back (3z: failed). */
 	if (!(hfic & 1))
 		report(0);
 	con_mute(1);

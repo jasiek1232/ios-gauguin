@@ -25,6 +25,8 @@ PROBE_FLAGS=""
 [ "${PROBE:-}" = gpu ] && PROBE_FLAGS="-DSHIM_PROBE_GPU"
 # GPU_CONTROL=1 (with PROBE=gpu): only test the probe's reboot-to-fastboot signal.
 [ "${PROBE:-}" = gpu ] && [ -n "${GPU_CONTROL:-}" ] && PROBE_FLAGS="$PROBE_FLAGS -DGPU_CONTROL"
+# GPU_BISECT=alive: power off 1 s after the HFI start (CPU alive check).
+[ "${PROBE:-}" = gpu ] && [ "${GPU_BISECT:-}" = alive ] && PROBE_FLAGS="$PROBE_FLAGS -DGPU_BISECT_ALIVE"
 # Its GMU firmware is the phone's own a619_gmu.bin (vendor partition dump, gitignored).
 GMU_FW_FLAGS=""
 if [ "${PROBE:-}" = gpu ]; then
