@@ -408,13 +408,35 @@ static int gmu_boot(void)
 		con_str("e", "4 read scr0");
 		uint32_t cr0 = rd(SMMU + 0x0);
 		con_hex2("e scr0", "before", cr0, "", 0);
-		con_str("e", "5 smr test");
-		for (int i = 0; i < 5; i++)
-			con_hex2("e smr/s2cr", "smr", rd(SMR(i)), "s2cr", rd(S2CR(i)));
+		/*
+		 * 4e: sCR0 00200626 (CLIENTPD 0, USFCFG 1: unmatched streams
+		 * fault), all SMRs 0, S2CRs 000200ff (FAULT), and an SMR write
+		 * still reads back 0. 4f: which writes stick, and does the SMMU
+		 * flag a configuration access fault (GFSR bit 5 CAF)?
+		 */
+		wr(SMMU + 0x48, rd(SMMU + 0x48));		/* clear GFSR */
+		con_hex2("f gfsr", "start", rd(SMMU + 0x48), "gfsynr0", rd(SMMU + 0x50));
+		con_str("f", "1 s2cr1 = translate cb0");
+		wr(S2CR(1), 0);
+		con_hex2("f s2cr1", "read", rd(S2CR(1)), "gfsr", rd(SMMU + 0x48));
+		con_str("f", "2 smr1 id4 mask7");
+		wr(SMR(1), (1u << 31) | (7u << 16) | 4);
+		con_hex2("f smr1", "read", rd(SMR(1)), "gfsr", rd(SMMU + 0x48));
+		con_hex2("f gfsynr", "0", rd(SMMU + 0x50), "1", rd(SMMU + 0x54));
+		con_str("f", "3 smr1 while halted");
+		wr(mmc, rd(mmc) | (1u << 2));
+		to = wait_bit(mmc, 1u << 3, 1, 10);
 		wr(SMR(1), (1u << 31) | (1u << 16) | 4);
-		con_hex2("e smr1", "wrote", (1u << 31) | (1u << 16) | 4, "read", rd(SMR(1)));
+		con_hex2("f halted", "smr1", rd(SMR(1)), "timeout", to ? 1 : 0);
+		wr(mmc, rd(mmc) & ~(1u << 2));
+		con_hex2("f resumed", "smr1", rd(SMR(1)), "gfsr", rd(SMMU + 0x48));
+		con_str("f", "4 cbar1 write test");
+		con_hex2("f cbar1", "before", rd(CBAR(1)), "", 0);
+		wr(CBAR(1), (1u << 16) | (0xfu << 12) | (3u << 8) | 2);
+		con_hex2("f cbar1", "after", rd(CBAR(1)), "gfsr", rd(SMMU + 0x48));
 		wr(SMR(1), 0);
-		con_str("DONE", "4e stop before gmu");
+		wr(S2CR(1), 0x200ff);
+		con_str("DONE", "4f stop before gmu");
 	}
 	return -1;
 #endif
