@@ -144,7 +144,7 @@ static void clocks_after(const char *what)
 #define CB_FSYNR0	0x68
 
 #define GMU_SID		4		/* stock DT: gmu_user 4, gmu_kernel 5 */
-#define GMU_SID_MASK	0x401
+#define GMU_SID_MASK	0x001	/* 4m: mask bit 10 is not implemented */
 
 /*
  * Scratch for page tables and GMU buffers. 3r: below 4 GB (was 0x1_f0000000,
@@ -290,6 +290,15 @@ static int smmu_setup(void)
 	wr(SMMU + 0x70, 0);					/* TLBGSYNC */
 	int sto = wait_bit(SMMU + 0x74, 1, 0, 10);
 	con_hex2("i tlbgsync", "status", rd(SMMU + 0x74), "timeout", sto ? 1 : 0);
+	/*
+	 * 4m: an SMR takes a VALID value only after the stock driver's probe
+	 * writes (arm_smmu_test_smr_masks: ID 0x7fff, then mask 0x7fff, no
+	 * VALID); every earlier probe wrote VALID straight into a zero SMR and
+	 * read back 0. Mask bit 10 does not exist here: 0x001 covers SIDs 4/5.
+	 */
+	wr(SMR(smr), 0x7fff);
+	wr(SMR(smr), 0x7fffu << 16);
+	wr(SMR(smr), GMU_SID);
 	wr(S2CR(smr), cb);
 	wr(SMR(smr), (1u << 31) | (GMU_SID_MASK << 16) | GMU_SID);
 	con_hex2("smmu now", "smr", rd(SMR(smr)), "sctlr", rd(c + CB_SCTLR));
@@ -836,30 +845,8 @@ static void gmu_hfi(void)
 	 * and print a line whenever the GMU's state, the SMMU fault registers
 	 * or the shared queue headers change, to see what happens first.
 	 */
-	/*
-	 * 4j: TrustZone seems to own the SMRs (they read 0 and ignore writes);
-	 * the stock driver's S2CR writes land on TZ's matchers, so route all
-	 * five S2CRs to our context bank. 4h/4i froze on these writes before
-	 * the GMU had powered GX; kgsl programs the GPU SMMU with the GPU up.
-	 */
-	con_hex2("j gx", "gdsc", rd(GPUCC + GPUCC_GX_GDSCR), "rpmh", rd(GMU_REG(GMU_RPMH_STATE)));
-	for (int i = 0; i < 5; i++) {
-		con_hex2("j write s2cr", "idx", (uint32_t)i, "cb", (uint32_t)gmu_cb);
-		wr(S2CR(i), gmu_cb);
-		con_hex2("j read s2cr", "idx", (uint32_t)i, "val", rd(S2CR(i)));
-	}
-	/*
-	 * 4j: all five S2CR writes went through with GX on, but the chip still
-	 * died at the HFI start. 4k: every SMR read-back so far was with GX off;
-	 * retry the SMR now (SMR0 = SID 4 mask 0x401 -> S2CR0 -> our CB).
-	 */
-	/* 4l: unmatched streams bypass instead of fault (sCR0.USFCFG, bit 10). */
-	wr(SMMU + 0x0, rd(SMMU + 0x0) & ~(1u << 10));
-	con_hex2("l scr0", "now", rd(SMMU + 0x0), "", 0);
-	con_str("k", "write smr0 with gx on");
-	wr(SMR(0), (1u << 31) | (GMU_SID_MASK << 16) | GMU_SID);
-	con_hex2("k smr0", "read", rd(SMR(0)), "s2cr0", rd(S2CR(0)));
-	con_hex2("k smr1", "read", rd(SMR(1)), "gfsr", rd(SMMU + 0x48));
+	/* 4j-4l routed all S2CRs, retried the SMR and cleared USFCFG here; 4n: stock setup only. */
+	con_hex2("n smr0", "read", rd(SMR(0)), "s2cr0", rd(S2CR(0)));
 	step("hfi ctrl init + watch");
 	/*
 	 * 3f: the CPU stalled on this write (MMU off = Device-nGnRnE, the GMU
