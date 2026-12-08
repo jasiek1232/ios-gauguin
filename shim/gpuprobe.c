@@ -282,6 +282,15 @@ static int smmu_setup(void)
 	wr(S2CR(smr), cb);
 	wr(SMR(smr), (1u << 31) | (GMU_SID_MASK << 16) | GMU_SID);
 	con_hex2("smmu now", "smr", rd(SMR(smr)), "sctlr", rd(c + CB_SCTLR));
+	/*
+	 * 4g: SMRs read 0 and ignore writes; S2CRs and CBARs take writes, and
+	 * the bootloader left every S2CR as FAULT with USFCFG set. 4h: if the
+	 * stream ID indexes the S2CRs directly, routing all five to our context
+	 * bank routes the GMU's stream 4.
+	 */
+	for (int i = 0; i < 5; i++)
+		wr(S2CR(i), cb);
+	con_hex2("h s2cr", "0", rd(S2CR(0)), "4", rd(S2CR(4)));
 	return cb;
 }
 
@@ -444,6 +453,22 @@ static int gmu_boot(void)
 	}
 	return -1;
 #endif
+	/* 4e: this phone's driver resets the micro-MMU and writes impl-defs first. */
+	{
+		static const uint32_t impl[][2] = {
+			{ 0x6000, 0x2378 }, { 0x6060, 0x1055 }, { 0x678c, 0x08 },
+			{ 0x6794, 0x28 }, { 0x6800, 0x06 }, { 0x6900, 0x3ff },
+			{ 0x6924, 0x204 }, { 0x6928, 0x11000 }, { 0x6930, 0x800 },
+			{ 0x6960, 0xffffffff }, { 0x6b64, 0x1a5551 }, { 0x6b68, 0x9a82a382 },
+		};
+		uintptr_t mmc = SMMU + 0x6000;
+		wr(mmc, rd(mmc) | (1u << 2));
+		wait_bit(mmc, 1u << 3, 1, 10);
+		for (unsigned i = 0; i < sizeof(impl) / sizeof(impl[0]); i++)
+			wr(SMMU + impl[i][0], impl[i][1]);
+		wr(mmc, rd(mmc) & ~(1u << 2));
+		con_hex2("h impl", "ctrl", rd(mmc), "scr0", rd(SMMU + 0x0));
+	}
 	con_str("STEP", "adreno smmu setup");
 	int cb = smmu_setup();
 	if (cb < 0)
