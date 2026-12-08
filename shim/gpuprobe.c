@@ -414,29 +414,33 @@ static int gmu_boot(void)
 		 * still reads back 0. 4f: which writes stick, and does the SMMU
 		 * flag a configuration access fault (GFSR bit 5 CAF)?
 		 */
-		wr(SMMU + 0x48, rd(SMMU + 0x48));		/* clear GFSR */
-		con_hex2("f gfsr", "start", rd(SMMU + 0x48), "gfsynr0", rd(SMMU + 0x50));
-		con_str("f", "1 s2cr1 = translate cb0");
-		wr(S2CR(1), 0);
-		con_hex2("f s2cr1", "read", rd(S2CR(1)), "gfsr", rd(SMMU + 0x48));
-		con_str("f", "2 smr1 id4 mask7");
+		/* 4f hung on its first GFSR access. 4g: one labelled access per line, GFSR last. */
+		uint32_t v;
+		con_str("g", "1 write smr1");
 		wr(SMR(1), (1u << 31) | (7u << 16) | 4);
-		con_hex2("f smr1", "read", rd(SMR(1)), "gfsr", rd(SMMU + 0x48));
-		con_hex2("f gfsynr", "0", rd(SMMU + 0x50), "1", rd(SMMU + 0x54));
-		con_str("f", "3 smr1 while halted");
-		wr(mmc, rd(mmc) | (1u << 2));
-		to = wait_bit(mmc, 1u << 3, 1, 10);
-		wr(SMR(1), (1u << 31) | (1u << 16) | 4);
-		con_hex2("f halted", "smr1", rd(SMR(1)), "timeout", to ? 1 : 0);
-		wr(mmc, rd(mmc) & ~(1u << 2));
-		con_hex2("f resumed", "smr1", rd(SMR(1)), "gfsr", rd(SMMU + 0x48));
-		con_str("f", "4 cbar1 write test");
-		con_hex2("f cbar1", "before", rd(CBAR(1)), "", 0);
+		con_str("g", "1 read smr1");
+		v = rd(SMR(1));
+		con_hex2("g smr1", "wrote", (1u << 31) | (7u << 16) | 4, "read", v);
+		con_str("g", "2 write s2cr1");
+		wr(S2CR(1), 0);
+		con_str("g", "2 read s2cr1");
+		v = rd(S2CR(1));
+		con_hex2("g s2cr1", "wrote", 0, "read", v);
+		con_str("g", "3 read cbar1");
+		v = rd(CBAR(1));
+		con_hex2("g cbar1", "before", v, "", 0);
+		con_str("g", "3 write cbar1");
 		wr(CBAR(1), (1u << 16) | (0xfu << 12) | (3u << 8) | 2);
-		con_hex2("f cbar1", "after", rd(CBAR(1)), "gfsr", rd(SMMU + 0x48));
+		v = rd(CBAR(1));
+		con_hex2("g cbar1", "wrote", (1u << 16) | (0xfu << 12) | (3u << 8) | 2, "read", v);
+		con_str("g", "4 read gfsr");
+		v = rd(SMMU + 0x48);
+		con_hex2("g gfsr", "gfsr", v, "", 0);
+		con_str("g", "5 read gfsynr0/1");
+		con_hex2("g gfsynr", "0", rd(SMMU + 0x50), "1", rd(SMMU + 0x54));
 		wr(SMR(1), 0);
 		wr(S2CR(1), 0x200ff);
-		con_str("DONE", "4f stop before gmu");
+		con_str("DONE", "4g stop before gmu");
 	}
 	return -1;
 #endif
