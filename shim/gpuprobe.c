@@ -289,16 +289,7 @@ static int smmu_setup(void)
 	 * stream ID indexes the S2CRs directly, routing all five to our context
 	 * bank routes the GMU's stream 4.
 	 */
-	/*
-	 * 4h hung in here. 4i: TrustZone may own the SMRs (Secure, so they read
-	 * 0 from here) with S2CRs left to the normal world: the stock driver's
-	 * S2CR writes land on TZ's matchers. Route each S2CR, labelled.
-	 */
-	for (int i = 0; i < 5; i++) {
-		con_hex2("i write s2cr", "idx", (uint32_t)i, "cb", (uint32_t)cb);
-		wr(S2CR(i), cb);
-		con_hex2("i read s2cr", "idx", (uint32_t)i, "val", rd(S2CR(i)));
-	}
+	/* 4i froze on an S2CR write here, with GX off. 4j routes them after GX is on. */
 	return cb;
 }
 
@@ -840,6 +831,18 @@ static void gmu_hfi(void)
 	 * and print a line whenever the GMU's state, the SMMU fault registers
 	 * or the shared queue headers change, to see what happens first.
 	 */
+	/*
+	 * 4j: TrustZone seems to own the SMRs (they read 0 and ignore writes);
+	 * the stock driver's S2CR writes land on TZ's matchers, so route all
+	 * five S2CRs to our context bank. 4h/4i froze on these writes before
+	 * the GMU had powered GX; kgsl programs the GPU SMMU with the GPU up.
+	 */
+	con_hex2("j gx", "gdsc", rd(GPUCC + GPUCC_GX_GDSCR), "rpmh", rd(GMU_REG(GMU_RPMH_STATE)));
+	for (int i = 0; i < 5; i++) {
+		con_hex2("j write s2cr", "idx", (uint32_t)i, "cb", (uint32_t)gmu_cb);
+		wr(S2CR(i), gmu_cb);
+		con_hex2("j read s2cr", "idx", (uint32_t)i, "val", rd(S2CR(i)));
+	}
 	step("hfi ctrl init + watch");
 	/*
 	 * 3f: the CPU stalled on this write (MMU off = Device-nGnRnE, the GMU
