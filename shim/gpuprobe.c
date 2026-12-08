@@ -717,7 +717,15 @@ static void gmu_hfi(void)
 	 * fastboot a few seconds later, as before = the CPU had stopped.
 	 */
 	spin_ms(1000);
-	wr(IMEM_RESTART_REASON, 0x77665502u);	/* recovery */
+	/*
+	 * 3u: this reset ran (the phone booted MIUI: Xiaomi's ABL ignores the
+	 * recovery code and boots normally), unlike the fastboot after the
+	 * natural reset: the CPU is alive, only the display stopped.
+	 * 3v: read a GMU register first. MIUI = the read returned; fastboot =
+	 * it hung and the natural reset came.
+	 */
+	crumb(CR_V, rd(GMU_REG(GMU_HFI_CTRL)));
+	wr(IMEM_RESTART_REASON, 0x77665502u);	/* not honoured: normal boot */
 	wr(PSHOLD, 0);
 	for (;;)
 		;
