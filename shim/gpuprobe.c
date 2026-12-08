@@ -629,9 +629,15 @@ static void step(const char *s)
  * ok = MIUI (this ABL boots normally for the recovery code), fail =
  * fastboot. IMEM restart reason, then PS_HOLD low (msm restart).
  */
+/*
+ * 3y: the user held Volume Down for every fastboot, so a reset with no
+ * button boots MIUI by itself, and 3u-3x's MIUI proves nothing. Flip it:
+ * ok = fastboot code (0x77665500), which a crash cannot produce without
+ * the button; fail = normal boot. Run with no buttons pressed.
+ */
 static void __attribute__((noreturn)) report(int ok)
 {
-	wr(IMEM_RESTART_REASON, ok ? 0x77665502u : 0x77665500u);
+	wr(IMEM_RESTART_REASON, ok ? 0x77665500u : 0u);
 	wr(PSHOLD, 0);
 	for (;;)
 		;

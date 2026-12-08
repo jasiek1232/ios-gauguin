@@ -427,7 +427,7 @@ void shim_main(uint64_t dtb)
 	stage = "gpu";
 	con_scale(2);
 	con_clear(RED);
-	con_str("SHIM", DEVICE_NAME " gpu probe stage 3x (Adreno 619, blind HFI+GPU_SET: MIUI=gpu regs ok)");
+	con_str("SHIM", DEVICE_NAME " gpu probe stage 3y (Adreno 619, blind: FASTBOOT=gpu regs ok, no buttons)");
 	{
 		int mrc = mmu_enable(&mi);
 		con_hex2("MMU", "rc", (uint32_t)mrc, "sctlr", (uint32_t)mi.sctlr_after);
