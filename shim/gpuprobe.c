@@ -379,37 +379,43 @@ static int gmu_boot(void)
 	}
 #ifdef GPU_SMRDUMP
 	/*
-	 * 4c: every run printed "smmu now smr 00000000": the SMR that routes
-	 * the GMU's stream (SID 4/5) to our tables never takes, so the GMU's
-	 * first memory access (the HFI start) is unmatched. Dump the SMMU's
-	 * global state and retry the write; stop before touching the GMU.
+	 * 4c/4d hung reading sCR0 (SMMU+0x0), though IDRs, GFSR and SMRs read
+	 * fine, and SMR writes read back 0. 4e: do what this phone's own driver
+	 * (gauguin-r-oss arm-smmu.c, qsmmuv2_device_reset) does first: halt the
+	 * micro-MMU (MICRO_MMU_CTRL at +0x6000: bit 2 LOCAL_HALT_REQ, bit 3
+	 * IDLE), write the stock DT attach-impl-defs, resume; then sCR0 like
+	 * arm_smmu_device_reset. Stops before the GMU.
 	 */
-	/* 4c hung on this first line: sCR1 (0x4) is Secure-only. 4d: only what mainline reads. */
-	con_str("d", "read scr0");
-	con_hex2("d scr0", "scr0", rd(SMMU + 0x0), "", 0);
-	con_hex2("d idr0/idr2", "idr0", rd(SMMU + 0x20), "idr2", rd(SMMU + 0x28));
-	con_hex2("d idr1/idr7", "idr1", rd(SMMU + 0x24), "idr7", rd(SMMU + 0x3c));
-	con_str("d", "read smr/s2cr");
-	for (int i = 0; i < 5; i++)
-		con_hex2("c before", "smr", rd(SMR(i)), "s2cr", rd(S2CR(i)));
-	con_str("d", "read cbar/sctlr");
-	for (int i = 0; i < 5; i++)
-		con_hex2("c cbar/sctlr", "cbar", rd(CBAR(i)), "sctlr", rd(SMMU_CB(i) + CB_SCTLR));
-	con_str("d", "write smr0");
-	wr(SMR(0), (1u << 31) | (0x401u << 16) | 4);
-	con_hex2("c smr0 mask401", "wrote", (1u << 31) | (0x401u << 16) | 4, "read", rd(SMR(0)));
-	wr(SMR(0), (1u << 31) | (1u << 16) | 4);
-	con_hex2("c smr0 mask1", "wrote", (1u << 31) | (1u << 16) | 4, "read", rd(SMR(0)));
-	wr(SMR(0), 0x7fff);
-	con_hex2("c smr0 id7fff", "wrote", 0x7fff, "read", rd(SMR(0)));
-	wr(SMR(1), (1u << 31) | (1u << 16) | 4);
-	con_hex2("c smr1 mask1", "wrote", (1u << 31) | (1u << 16) | 4, "read", rd(SMR(1)));
-	wr(S2CR(0), 0);
-	wr(S2CR(1), 0);
-	con_hex2("c s2cr0/1", "s2cr0", rd(S2CR(0)), "s2cr1", rd(S2CR(1)));
-	wr(SMR(0), 0);
-	wr(SMR(1), 0);
-	con_hex2("c cleared", "smr0", rd(SMR(0)), "smr1", rd(SMR(1)));
+	{
+		static const uint32_t impl[][2] = {
+			{ 0x6000, 0x2378 }, { 0x6060, 0x1055 }, { 0x678c, 0x08 },
+			{ 0x6794, 0x28 }, { 0x6800, 0x06 }, { 0x6900, 0x3ff },
+			{ 0x6924, 0x204 }, { 0x6928, 0x11000 }, { 0x6930, 0x800 },
+			{ 0x6960, 0xffffffff }, { 0x6b64, 0x1a5551 }, { 0x6b68, 0x9a82a382 },
+		};
+		uintptr_t mmc = SMMU + 0x6000;
+		con_str("e", "1 read micro_mmu_ctrl");
+		con_hex2("e mmu_ctrl", "before", rd(mmc), "", 0);
+		con_str("e", "2 halt");
+		wr(mmc, rd(mmc) | (1u << 2));
+		int to = wait_bit(mmc, 1u << 3, 1, 10);
+		con_hex2("e halt", "ctrl", rd(mmc), "timeout", to ? 1 : 0);
+		con_str("e", "3 impl defs");
+		for (unsigned i = 0; i < sizeof(impl) / sizeof(impl[0]); i++)
+			wr(SMMU + impl[i][0], impl[i][1]);
+		wr(mmc, rd(mmc) & ~(1u << 2));
+		con_hex2("e resumed", "ctrl", rd(mmc), "6060", rd(SMMU + 0x6060));
+		con_str("e", "4 read scr0");
+		uint32_t cr0 = rd(SMMU + 0x0);
+		con_hex2("e scr0", "before", cr0, "", 0);
+		con_str("e", "5 smr test");
+		for (int i = 0; i < 5; i++)
+			con_hex2("e smr/s2cr", "smr", rd(SMR(i)), "s2cr", rd(S2CR(i)));
+		wr(SMR(1), (1u << 31) | (1u << 16) | 4);
+		con_hex2("e smr1", "wrote", (1u << 31) | (1u << 16) | 4, "read", rd(SMR(1)));
+		wr(SMR(1), 0);
+		con_str("DONE", "4e stop before gmu");
+	}
 	return -1;
 #endif
 	con_str("STEP", "adreno smmu setup");
