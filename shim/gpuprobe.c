@@ -638,40 +638,12 @@ static void gmu_hfi(void)
 	 * halted) even after clearing. Linux's hw_init also clears the GX-side
 	 * RBBM_GBIF_HALT (0x16), after OOB GPU_SET. Do that before HFI start.
 	 */
-	step("oob gpu_set, clear rbbm gbif halt");
-	if (oob("oob gpu_set", 16, 24, 24, 0)) {
-		/*
-		 * 3o: 3n's GPU_SET crashed the CM3 (g2h bit 23) without wedging
-		 * the bus, so the GMU is still readable: show which stream and
-		 * address the SMMU saw, and the firmware's breadcrumb in DTCM.
-		 */
-		/*
-		 * 3p: 3o hung on the first read, the SMMU global GFSR, right
-		 * after GMU registers had answered. Read from the least to the
-		 * most likely to hang, one block per labelled line, SMMU last.
-		 */
-		uintptr_t cf = SMMU_CB(gmu_cb);
-		con_str("p", "1 ddr log");
-		con_hex2("p log", "w0", rd(GMEM_LOG), "w4", rd(GMEM_LOG + 16));
-		con_str("p", "2 gmu regs");
-		con_hex2("p gmu", "hfic", rd(GMU_REG(GMU_HFI_CTRL)), "rpmh", rd(GMU_REG(GMU_RPMH_STATE)));
-		con_str("p", "3 dtcm");
-		con_hex2("p dtcm", "3fdc", rd(GMU_REG(GMU_DTCM) + 0x3fdc), "3fd8", rd(GMU_REG(GMU_DTCM) + 0x3fd8));
-		con_hex2("p dtcm", "3fe0", rd(GMU_REG(GMU_DTCM) + 0x3fe0), "3fe4", rd(GMU_REG(GMU_DTCM) + 0x3fe4));
-		con_str("p", "4 gpucc");
-		con_hex2("p gpucc", "cxgdsc", rd(GPUCC + GPUCC_CX_GDSCR), "gxgdsc", rd(GPUCC + GPUCC_GX_GDSCR));
-		con_hex2("p gpucc", "cxgmu", rd(GPUCC + GPUCC_CX_GMU), "snocdvm", rd(GPUCC + 0x108c));
-		con_hex2("p gpucc", "ahb", rd(GPUCC + GPUCC_AHB), "gcc gpu", rd(GCC + 0x52008));
-		con_str("p", "5 gbif (cx)");
-		con_hex2("p gbif", "halt", rd(GPU + 4 * 0x3c45), "ack", rd(GPU + 4 * 0x3c46));
-		con_str("p", "6 smmu cb");
-		con_hex2("p cb", "fsr", rd(cf + CB_FSR), "far", rd(cf + CB_FAR));
-		con_hex2("p cb", "farhi", rd(cf + CB_FAR + 4), "fsynr0", rd(cf + CB_FSYNR0));
-		con_str("p", "7 smmu global");
-		con_hex2("p gfsr", "gfsr", rd(SMMU + 0x48), "gfsynr0", rd(SMMU + 0x50));
-		con_hex2("p gfsynr", "1(sid)", rd(SMMU + 0x54), "2", rd(SMMU + 0x58));
-		return;
-	}
+	/*
+	 * 3n-3p asked for OOB GPU_SET here, before HFI: the CM3 faulted, with no
+	 * SMMU fault. Linux sends GPU_SET only after HFI start and the perf
+	 * table, so that order was the probe's mistake; dropped in 3q.
+	 */
+	step("clear rbbm gbif halt");
 	con_hex2("gx", "gdsc", rd(GPUCC + GPUCC_GX_GDSCR), "gbif ack", rd(GPU + 4 * 0x3c46));
 	if (!(rd(GPUCC + GPUCC_GX_GDSCR) & (1u << 31))) {
 		con_str("gx", "GX OFF, not touching rbbm");
@@ -851,11 +823,26 @@ void probe_gpu(void)
 	branch_on("gcc gpu_memnoc_gfx", GCC + GCC_GPU_MEMNOC_GFX);
 	branch_on("gcc gpu_snoc_dvm", GCC + GCC_GPU_SNOC_DVM_GFX);
 
-	/* CX GDSC: clear SW_COLLAPSE (bit 0), wait for PWR_ON (bit 31). */
+	/*
+	 * 3q: GBIF_HALT_ACK reads 3 (client and arbiter halted) with HALT 0,
+	 * and clearing HALT never drops it: the bootloader likely left CX on
+	 * with the GBIF halted. Power-cycle the CX GDSC to reset the GBIF.
+	 */
 	uintptr_t gdsc = GPUCC + GPUCC_CX_GDSCR;
+	con_hex2("q cx before", "gdsc", rd(gdsc), "hwctrl", rd(GPUCC + 0x1540));
+	if (rd(gdsc) & (1u << 31))
+		con_hex2("q gbif before", "halt", rd(GPU + 4 * 0x3c45), "ack", rd(GPU + 4 * 0x3c46));
+	wr(gdsc, rd(gdsc) | 1u);
+	int off = wait_bit(gdsc, 1u << 31, 0, 100);
+	con_hex2("q cx collapse", "gdsc", rd(gdsc), "timeout", off ? 1 : 0);
+	spin_ms(5);
+
+	/* CX GDSC: clear SW_COLLAPSE (bit 0), wait for PWR_ON (bit 31). */
 	wr(gdsc, rd(gdsc) & ~1u);
 	int rc = wait_bit(gdsc, 1u << 31, 1, 100);
 	con_hex2("cx gdsc", "reg", rd(gdsc), "timeout", rc ? 1 : 0);
+	if (!rc)
+		con_hex2("q gbif after", "halt", rd(GPU + 4 * 0x3c45), "ack", rd(GPU + 4 * 0x3c46));
 
 	/*
 	 * 3k: gmu_clk_src at 200 MHz like Linux and kgsl (it was XO): GPLL0
