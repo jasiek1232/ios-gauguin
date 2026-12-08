@@ -437,7 +437,7 @@ static int gmu_cb;
  * that never returned; the values show what the GMU had done by then.
  * Two lines below the block latch the first SMMU fault and HFI ready.
  */
-#define FR_ROWS		12
+#define FR_ROWS		14
 static int fr_base;
 
 static uint32_t log_sum(void)
@@ -474,14 +474,16 @@ static void flight_recorder(uint64_t t0, uint32_t limit_ms)
 		fr_line(8, "g2h", rd(GMU_REG(0x1f992)), it);	/* GMU2HOST_INTR_INFO */
 		fr_line(9, "cx busy", rd(GMU_REG(GMU_CX_BUSY)), it);
 		fr_line(10, "init res", rd(GMU_REG(GMU_INIT_RESULT)), it);
-		if (fsr && !fault) {
+		fr_line(11, "gbif ack", rd(GPU + 4 * 0x3c46), it);	/* CX GBIF */
+		/* FSR bits 10:9 are the syndrome format (0x400 = AArch64), not a fault */
+		if ((fsr & ~0x600u) && !fault) {
 			fault = 1;
-			con_at(fr_base + 11);
+			con_at(fr_base + 12);
 			con_hex2("FAULT", "far", rd(c + CB_FAR), "ms", ms);
 		}
 		if ((hfic & 1) && !ready) {
 			ready = 1;
-			con_at(fr_base + 12);
+			con_at(fr_base + 13);
 			con_hex2("HFI READY", "ms", ms, "it", it);
 		}
 	}
@@ -946,33 +948,31 @@ static void gmu_hfi(void)
 	 */
 	crumb(CR_AT, 0x100);			/* about to write HFI_CTRL_INIT */
 	/*
-	 * 4p: the frozen frame ended at "writing HFI_CTRL_INIT...": the CPU
-	 * never got past that write. 4q splits it into three phases, each
-	 * with the recorder running, so the frozen frame says which one died:
-	 * A: only reads, 2 s (is the GMU already dead before any write?)
-	 * B: rewrite GENERAL_7 with its own value, 2 s (any GMU write?)
-	 * C: HFI_CTRL_INIT, 4 s (the HFI start itself?)
+	 * 4p/4q: the CPU never gets past the HFI_CTRL_INIT write; reads and a
+	 * same-value GENERAL_7 write in the same state are fine. 4r: hold the
+	 * CM3 in reset first, then write HFI_CTRL_INIT. Survives = the write
+	 * is fine and the firmware's reaction to it kills the chip; dies at
+	 * the write = the register access itself never completes.
 	 */
 	fr_base = con_row();
 	if (con_rows_left() < FR_ROWS + 1)
 		fr_base = 0;
 	con_at(fr_base);
 	con_str("fr A", "reads only                     ");
-	flight_recorder(ticks(), 2000);
-	uint32_t g7 = rd(GMU_REG(GMU_GENERAL_7));
+	flight_recorder(ticks(), 1000);
 	con_at(fr_base);
-	con_hex2("fr B", "g7 write", g7, "rd", 0);
-	wr(GMU_REG(GMU_GENERAL_7), g7);
+	con_str("fr B", "cm3 into reset...              ");
+	wr(GMU_REG(GMU_SYSRESET), 1);
 	con_at(fr_base);
-	con_hex2("fr B", "g7 wrote", g7, "rd", rd(GMU_REG(GMU_GENERAL_7)));
-	flight_recorder(ticks(), 2000);
+	con_str("fr B", "cm3 held in reset              ");
+	flight_recorder(ticks(), 1000);
 	con_at(fr_base);
-	con_str("fr C", "writing HFI_CTRL_INIT...       ");
+	con_str("fr C", "cm3 in reset, HFI_CTRL_INIT... ");
 	uint64_t t0 = ticks();
 	wr(GMU_REG(GMU_HFI_CTRL_INIT), 1);
 	con_at(fr_base);
-	con_str("fr C", "write returned                 ");
-	flight_recorder(t0, 4000);
+	con_str("fr C", "write returned (cm3 in reset)  ");
+	flight_recorder(t0, 2000);
 	con_at(fr_base);
 	con_str("fr", "survived all phases            ");
 	con_at(fr_base + FR_ROWS + 1);
