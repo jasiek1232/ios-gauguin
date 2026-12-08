@@ -598,7 +598,9 @@ static int oob(const char *name, int set, int ack, int clear, int do_clear)
  * updates this record (Device memory, no cache to lose); the next boot of
  * this image finds the magic, prints the record, and stops.
  */
-#define CRUMB		0xf0f00000UL		/* 15 MB past GMEM, same free bank */
+/* 3t: 0xf0f00000 did not survive; the high bank does (log probe), 3 copies */
+static const uintptr_t crumb_at[3] = { 0x140000000UL, 0x1c0000000UL, 0x1f8000000UL };
+#define CRUMB		crumb_at[0]
 #define CRUMB_MAGIC	0x43555047u		/* "GPUC" */
 #define CR_STEP		1	/* step counter */
 #define CR_HB		2	/* heartbeat loop count after HFI_CTRL_INIT */
@@ -608,7 +610,8 @@ static int oob(const char *name, int set, int ack, int clear, int do_clear)
 #define CR_N		12
 static void crumb(int i, uint32_t v)
 {
-	wr(CRUMB + 4 * i, v);
+	for (int k = 0; k < 3; k++)
+		wr(crumb_at[k] + 4 * i, v);
 }
 static uint32_t nstep;
 
@@ -860,22 +863,27 @@ static void bus_votes(void)
 
 void probe_gpu(void)
 {
-	if (rd(CRUMB) == CRUMB_MAGIC) {
-		con_str("3s", "RECORD FROM THE PREVIOUS RUN (gpu not touched)");
-		con_hex2("3s rec", "step", rd(CRUMB + 4 * CR_STEP), "heartbeat", rd(CRUMB + 4 * CR_HB));
-		con_hex2("3s rec", "at", rd(CRUMB + 4 * CR_AT), "witer", rd(CRUMB + 4 * CR_WITER));
-		con_hex2("3s rec", "hfic", rd(CRUMB + 4 * (CR_V + 0)), "g2h", rd(CRUMB + 4 * (CR_V + 1)));
-		con_hex2("3s rec", "cbfsr", rd(CRUMB + 4 * (CR_V + 2)), "gfsr", rd(CRUMB + 4 * (CR_V + 3)));
-		con_hex2("3s rec", "q0 rd", rd(CRUMB + 4 * (CR_V + 4)), "q1 wr", rd(CRUMB + 4 * (CR_V + 5)));
-		con_hex2("3s rec", "far", rd(CRUMB + 4 * (CR_V + 6)), "", 0);
-		wr(CRUMB, 0);
-		con_str("3s", "record cleared; boot again to run the probe");
+	for (int k = 0; k < 3; k++) {
+		uintptr_t r = crumb_at[k];
+		if (rd(r) != CRUMB_MAGIC)
+			continue;
+		con_hex2("3t", "RECORD FROM THE PREVIOUS RUN, copy", (uint32_t)k, "at", (uint32_t)(r >> 4));
+		con_hex2("3t rec", "step", rd(r + 4 * CR_STEP), "heartbeat", rd(r + 4 * CR_HB));
+		con_hex2("3t rec", "at", rd(r + 4 * CR_AT), "witer", rd(r + 4 * CR_WITER));
+		con_hex2("3t rec", "hfic", rd(r + 4 * (CR_V + 0)), "g2h", rd(r + 4 * (CR_V + 1)));
+		con_hex2("3t rec", "cbfsr", rd(r + 4 * (CR_V + 2)), "gfsr", rd(r + 4 * (CR_V + 3)));
+		con_hex2("3t rec", "q0 rd", rd(r + 4 * (CR_V + 4)), "q1 wr", rd(r + 4 * (CR_V + 5)));
+		con_hex2("3t rec", "far", rd(r + 4 * (CR_V + 6)), "", 0);
+		for (int j = 0; j < 3; j++)
+			wr(crumb_at[j], 0);
+		con_str("3t", "record cleared; boot again to run the probe");
 		return;
 	}
+	con_str("3t", "no record found: running the probe");
 	for (int i = 1; i < CR_N; i++)
 		crumb(i, 0);
 	crumb(0, CRUMB_MAGIC);
-	con_hex2("3s", "record at", (uint32_t)CRUMB, "magic", rd(CRUMB));
+	con_hex2("3t", "record at", (uint32_t)(CRUMB >> 4), "magic", rd(CRUMB));
 
 	branch_on("gcc gpu_cfg_ahb", GCC + GCC_GPU_CFG_AHB);
 	branch_on("gcc ddrss_gpu_axi", GCC + GCC_DDRSS_GPU_AXI);
