@@ -312,7 +312,13 @@ static int smmu_setup(void)
 	wr(c + CB_SCTLR, 0);
 	wr(CBA2R(cb), 1);					/* AArch64 descriptors */
 	wr(CBAR(cb), (1u << 16) | (0xfu << 12) | (3u << 8) | (cb + 1));	/* S1, S2 bypass, VMID */
-	wr(c + CB_TCR2, 2);					/* 40-bit PA */
+	/*
+	 * 4s: VAs at or above 0x80000000 (HFI queues, log: VA=PA at 0xf00xxxxx)
+	 * failed to translate (PAR 0x203) while 0x4000 and 0x60000000 worked:
+	 * without SEP the SMMU sign-extends from bit 31 into the disabled
+	 * TTBR1 half. Stock arm_smmu_init_context_bank: SEP_UPSTREAM | AS.
+	 */
+	wr(c + CB_TCR2, 2 | (7u << 15) | (1u << 4));		/* 40-bit PA, SEP upstream, 16-bit ASID */
 	wr64(c + CB_TTBR0, GMEM_L1);
 	wr(c + CB_TCR, 32 | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23));
 	wr(c + CB_MAIR0, 0x0000ff44);
@@ -518,7 +524,7 @@ static void sw_walk(const char *name, uint32_t va)
 	con_hex2(" sw", "l2", (uint32_t)d2, "l3", (uint32_t)d3);
 }
 
-static void hw_atos(uint32_t va)
+static int hw_atos(uint32_t va)
 {
 	uintptr_t c = SMMU_CB(gmu_cb), mmc = SMMU + 0x6000;
 	wr(mmc, rd(mmc) | (1u << 2));			/* LOCAL_HALT_REQ */
@@ -531,27 +537,26 @@ static void hw_atos(uint32_t va)
 	wr(mmc, rd(mmc) & ~(1u << 2));
 	con_hex2(" hw", "par", parlo, "parhi", parhi);
 	con_hex2(" hw", "fsr", fsr, "to", (uint32_t)((hto ? 0x10 : 0) | (ato ? 1 : 0)));
+	return !ato && !(parlo & 1) && (parlo & 0xfffff000u) != 0;
 }
 
-static void atos_test(int cb)
+static int atos_test(int cb)
 {
 	uintptr_t c = SMMU_CB(cb);
 	con_hex2("4s cb", "sctlr", rd(c + CB_SCTLR), "tcr", rd(c + CB_TCR));
 	con_hex2("4s cb", "ttbr0", rd(c + CB_TTBR0), "cbar", rd(CBAR(cb)));
 	con_hex2("4s", "gbif ack", rd(GPU + 4 * 0x3c46), "mmc", rd(SMMU + 0x6000));
 	/* no pointer tables here: the payload must have no absolute relocations */
+	int ok = 1;
 	sw_walk("hfi", VA_HFI);
-	hw_atos(VA_HFI);
+	ok &= hw_atos(VA_HFI);
 	sw_walk("log", VA_LOG);
-	hw_atos(VA_LOG);
+	ok &= hw_atos(VA_LOG);
 	sw_walk("icache", VA_ICACHE);
-	hw_atos(VA_ICACHE);
+	ok &= hw_atos(VA_ICACHE);
 	sw_walk("dummy", VA_DUMMY);
-	hw_atos(VA_DUMMY);
-	sw_walk("blk 2M", 0x80000000u);
-	hw_atos(0x80000000u);
-	con_str("4s", "done: photo now, power off in 20 s");
-	spin_ms(20000);
+	ok &= hw_atos(VA_DUMMY);
+	return ok;
 }
 #endif
 
@@ -647,8 +652,12 @@ static int gmu_boot(void)
 		return -1;
 	gmu_cb = cb;
 #ifdef GPU_ATOS
-	atos_test(cb);
-	report(1);
+	if (!atos_test(cb)) {
+		con_str("4t", "translation FAILED: photo now, off in 20 s");
+		spin_ms(20000);
+		report(1);
+	}
+	con_str("4t", "all translated: continuing to HFI start");
 #endif
 	con_str("STEP", "rscc");
 	rpmh_init();
@@ -1018,11 +1027,10 @@ static void gmu_hfi(void)
 	 */
 	crumb(CR_AT, 0x100);			/* about to write HFI_CTRL_INIT */
 	/*
-	 * 4p/4q: the CPU never gets past the HFI_CTRL_INIT write; reads and a
-	 * same-value GENERAL_7 write in the same state are fine. 4r: hold the
-	 * CM3 in reset first, then write HFI_CTRL_INIT. Survives = the write
-	 * is fine and the firmware's reaction to it kills the chip; dies at
-	 * the write = the register access itself never completes.
+	 * 4p-4r: the HFI_CTRL_INIT write is fine (4r: CM3 held in reset, the
+	 * chip lives); the firmware's reaction killed the chip, and 4s showed
+	 * why its first read could not work: VAs >= 0x80000000 faulted (no
+	 * SEP in TCR2). 4t: fixed; start HFI with the recorder running.
 	 */
 	fr_base = con_row();
 	if (con_rows_left() < FR_ROWS + 1)
@@ -1031,18 +1039,12 @@ static void gmu_hfi(void)
 	con_str("fr A", "reads only                     ");
 	flight_recorder(ticks(), 1000);
 	con_at(fr_base);
-	con_str("fr B", "cm3 into reset...              ");
-	wr(GMU_REG(GMU_SYSRESET), 1);
-	con_at(fr_base);
-	con_str("fr B", "cm3 held in reset              ");
-	flight_recorder(ticks(), 1000);
-	con_at(fr_base);
-	con_str("fr C", "cm3 in reset, HFI_CTRL_INIT... ");
+	con_str("fr C", "writing HFI_CTRL_INIT...       ");
 	uint64_t t0 = ticks();
 	wr(GMU_REG(GMU_HFI_CTRL_INIT), 1);
 	con_at(fr_base);
-	con_str("fr C", "write returned (cm3 in reset)  ");
-	flight_recorder(t0, 2000);
+	con_str("fr C", "write returned                 ");
+	flight_recorder(t0, 4000);
 	con_at(fr_base);
 	con_str("fr", "survived all phases            ");
 	con_at(fr_base + FR_ROWS + 1);
