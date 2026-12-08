@@ -155,6 +155,10 @@ static void clocks_after(const char *what)
 #define GMEM_L1		(GMEM + 0x0000)
 #define GMEM_L2_1	(GMEM + 0x2000)		/* VA 0x40000000-0x7fffffff */
 #define GMEM_L3_6	(GMEM + 0x4000)		/* VA 0x60000000-0x601fffff */
+#define GMEM_L2_0	(GMEM + 0x6000)		/* VA 0x00000000-0x3fffffff */
+#define GMEM_L3_0	(GMEM + 0x8000)		/* VA 0x00000000-0x001fffff */
+#define GMEM_ICACHE	(GMEM + 0x100000)
+#define GMEM_DCACHE	(GMEM + 0x140000)
 #define GMEM_DUMMY	(GMEM + 0x90000)
 #define GMEM_LOG	(GMEM + 0x91000)
 #define QHDR(q)		(GMEM_HFI + 24 + 48 * (q))
@@ -162,8 +166,17 @@ static void clocks_after(const char *what)
 #define QSIZE		(0x1000 / 4)
 #define GMEM_HFI	(GMEM + 0x95000)
 #define GMEM_DEBUG	(GMEM + 0xa0000)
-#define GMEM_SIZE	0x100000UL
+#define GMEM_SIZE	0x200000UL
 
+/*
+ * 4b: kgsl (this phone's own driver, gmu_vma_legacy) maps the GMU's
+ * ICACHE and DCACHE regions for every non-A650 GPU, A619 included; mainline
+ * Linux maps only a dummy page for the A630 family, which the probe copied.
+ * The firmware is Xiaomi's kgsl-era build: map both like kgsl.
+ */
+#define VA_ICACHE	0x00004000u
+#define VA_DCACHE	0x00044000u
+#define CACHE_SIZE	0x3c000u		/* SZ_256K - SZ_16K */
 #define VA_DUMMY	0x60000000u
 #define VA_LOG		0x60001000u
 #define VA_HFI		0x60005000u
@@ -248,6 +261,10 @@ static int smmu_setup(void)
 	map_pages(GMEM_L3_6, VA_LOG, GMEM_LOG, 0x4000);
 	map_pages(GMEM_L3_6, VA_HFI, GMEM_HFI, 0x4000);
 	map_pages(GMEM_L3_6, VA_DEBUG, GMEM_DEBUG, 0x4000);
+	wr64(GMEM_L1 + 0, GMEM_L2_0 | 3);
+	wr64(GMEM_L2_0 + 0, GMEM_L3_0 | 3);
+	map_pages(GMEM_L3_0, VA_ICACHE, GMEM_ICACHE, CACHE_SIZE);
+	map_pages(GMEM_L3_0, VA_DCACHE, GMEM_DCACHE, CACHE_SIZE);
 
 	uintptr_t c = SMMU_CB(cb);
 	wr(c + CB_SCTLR, 0);
