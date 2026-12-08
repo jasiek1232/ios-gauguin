@@ -146,8 +146,12 @@ static void clocks_after(const char *what)
 #define GMU_SID		4		/* stock DT: gmu_user 4, gmu_kernel 5 */
 #define GMU_SID_MASK	0x401
 
-/* Scratch for page tables and GMU buffers: high DRAM the shim never uses. */
-#define GMEM		0x1f0000000UL
+/*
+ * Scratch for page tables and GMU buffers. 3r: below 4 GB (was 0x1_f0000000,
+ * where every HFI start froze the bus): the second DRAM bank, 0xc0000000 +
+ * 1 GB, past removed_region (0xc0000000 + 0x7b00000), like kgsl's low pool.
+ */
+#define GMEM		0xf0000000UL
 #define GMEM_L1		(GMEM + 0x0000)
 #define GMEM_L2_1	(GMEM + 0x2000)		/* VA 0x40000000-0x7fffffff */
 #define GMEM_L3_6	(GMEM + 0x4000)		/* VA 0x60000000-0x601fffff */
