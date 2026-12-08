@@ -427,7 +427,7 @@ void shim_main(uint64_t dtb)
 	stage = "gpu";
 	con_scale(2);
 	con_clear(RED);
-	con_str("SHIM", DEVICE_NAME " gpu probe stage 4v (Adreno 619, HFI buffers at 0x6000xxxx; OFF=alive)");
+	con_str("SHIM", DEVICE_NAME " gpu probe stage 4w (Adreno 619, HFI start split at QTBL_INFO; OFF=alive)");
 	{
 		int mrc = mmu_enable(&mi);
 		con_hex2("MMU", "rc", (uint32_t)mrc, "sctlr", (uint32_t)mi.sctlr_after);

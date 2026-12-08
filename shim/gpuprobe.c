@@ -691,7 +691,11 @@ static int gmu_boot(void)
 	wr(GMU_REG(GMU_INIT_RESULT), 0);
 	wr(GMU_REG(GMU_BOOT_CFG), 2);
 	wr(GMU_REG(GMU_QTBL_ADDR), VA_HFI);
-	wr(GMU_REG(GMU_QTBL_INFO), 1);
+	/*
+	 * 4w: firmware 0x226c waits for QTBL_INFO != 0 after HFI_CTRL_INIT,
+	 * before it touches memory; keep it 0 so the HFI start can be split.
+	 */
+	wr(GMU_REG(GMU_QTBL_INFO), 0);
 	/* 4u: stock kgsl GMU_FENCE_RANGE_MASK (mainline uses 0xa << 18 | 0xa0) */
 	wr(GMU_REG(GMU_FENCE0), (1u << 31) | ((0xau << 2) << 18) | 0x8a0);
 	wr(GMU_REG(GMU_CM3_CFG), 0x4052);
@@ -1045,10 +1049,14 @@ static void gmu_hfi(void)
 	 */
 	crumb(CR_AT, 0x100);			/* about to write HFI_CTRL_INIT */
 	/*
-	 * 4p-4r: the HFI_CTRL_INIT write is fine (4r: CM3 held in reset, the
-	 * chip lives); the firmware's reaction killed the chip, and 4s showed
-	 * why its first read could not work: VAs >= 0x80000000 faulted (no
-	 * SEP in TCR2). 4t: fixed; start HFI with the recorder running.
+	 * 4w: the GMU firmware's HFI start (disassembly of a619_gmu.bin):
+	 * 0x22b4 waits for HFI_CTRL_INIT bit 0, 0x226c then waits for
+	 * QTBL_INFO != 0, 0x19a0 reads the queue table through the SMMU,
+	 * HFI_CTRL_STATUS = 1 (or 0xfe), then the firmware returns into its
+	 * interrupt-driven wfi loop (0x1afc). QTBL_INFO is held at 0, so:
+	 * C: HFI_CTRL_INIT only: the firmware stops at the QTBL_INFO wait
+	 *    (no memory access, no interrupt loop yet).
+	 * D: QTBL_INFO = 1: table read, status, interrupt loop.
 	 */
 	fr_base = con_row();
 	if (con_rows_left() < FR_ROWS + 1)
@@ -1057,12 +1065,19 @@ static void gmu_hfi(void)
 	con_str("fr A", "reads only                     ");
 	flight_recorder(ticks(), 1000);
 	con_at(fr_base);
-	con_str("fr C", "writing HFI_CTRL_INIT...       ");
+	con_str("fr C", "HFI_CTRL_INIT (qtbl_info 0)... ");
 	uint64_t t0 = ticks();
 	wr(GMU_REG(GMU_HFI_CTRL_INIT), 1);
 	con_at(fr_base);
-	con_str("fr C", "write returned                 ");
-	flight_recorder(t0, 4000);
+	con_str("fr C", "write returned, fw at qtbl wait");
+	flight_recorder(t0, 2000);
+	con_at(fr_base);
+	con_str("fr D", "QTBL_INFO = 1...               ");
+	t0 = ticks();
+	wr(GMU_REG(GMU_QTBL_INFO), 1);
+	con_at(fr_base);
+	con_str("fr D", "write returned                 ");
+	flight_recorder(t0, 3000);
 	con_at(fr_base);
 	con_str("fr", "survived all phases            ");
 	con_at(fr_base + FR_ROWS + 1);
