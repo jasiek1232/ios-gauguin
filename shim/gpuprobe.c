@@ -658,6 +658,21 @@ static int gmu_boot(void)
 		report(1);
 	}
 	con_str("4t", "all translated: continuing to HFI start");
+	/*
+	 * 4u: GBIF_HALT_ACK reads 3 (client + arbiter halted) from power-up
+	 * on, even after HALT is cleared. Does it follow HALT at all? (CM3 not
+	 * started yet, GX off: CX-side GBIF registers only.)
+	 */
+	{
+		uintptr_t h = GPU + 4 * 0x3c45, a = GPU + 4 * 0x3c46;
+		static const uint32_t seq[4] = { 0, 1, 3, 0 };
+		con_hex2("4u gbif", "halt", rd(h), "ack", rd(a));
+		for (int i = 0; i < 4; i++) {
+			wr(h, seq[i]);
+			spin_ms(2);
+			con_hex2("4u gbif", "wrote", seq[i], "ack", rd(a));
+		}
+	}
 #endif
 	con_str("STEP", "rscc");
 	rpmh_init();
@@ -675,7 +690,8 @@ static int gmu_boot(void)
 	wr(GMU_REG(GMU_BOOT_CFG), 2);
 	wr(GMU_REG(GMU_QTBL_ADDR), VA_HFI);
 	wr(GMU_REG(GMU_QTBL_INFO), 1);
-	wr(GMU_REG(GMU_FENCE0), (1u << 31) | (0xau << 18) | 0xa0);
+	/* 4u: stock kgsl GMU_FENCE_RANGE_MASK (mainline uses 0xa << 18 | 0xa0) */
+	wr(GMU_REG(GMU_FENCE0), (1u << 31) | ((0xau << 2) << 18) | 0x8a0);
 	wr(GMU_REG(GMU_CM3_CFG), 0x4052);
 	wr(GMU_REG(GMU_SFR_ADDR), A619_GMU_CHIPID);
 	wr(GMU_REG(GMU_CP_MSG), VA_LOG | (0x4000 / 0x1000 - 1));
