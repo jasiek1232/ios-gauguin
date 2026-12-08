@@ -591,9 +591,31 @@ static int oob(const char *name, int set, int ack, int clear, int do_clear)
 	return rc;
 }
 
+/*
+ * 3s: a record in RAM that survives the reset. The screen stops changing
+ * at the HFI start, but that may be the display losing its memory reads,
+ * not the CPU stopping. Each step and each access around the HFI start
+ * updates this record (Device memory, no cache to lose); the next boot of
+ * this image finds the magic, prints the record, and stops.
+ */
+#define CRUMB		0xf0f00000UL		/* 15 MB past GMEM, same free bank */
+#define CRUMB_MAGIC	0x43555047u		/* "GPUC" */
+#define CR_STEP		1	/* step counter */
+#define CR_HB		2	/* heartbeat loop count after HFI_CTRL_INIT */
+#define CR_AT		3	/* which access is about to happen */
+#define CR_WITER	4	/* watch loop iterations done */
+#define CR_V		5	/* 6 watch values, then far */
+#define CR_N		12
+static void crumb(int i, uint32_t v)
+{
+	wr(CRUMB + 4 * i, v);
+}
+static uint32_t nstep;
+
 /* Stage 3 step label, then a 2 s pause: the last label on a video before a reset. */
 static void step(const char *s)
 {
+	crumb(CR_STEP, ++nstep);
 	con_str("STEP", s);
 	spin_ms(2000);
 }
@@ -681,16 +703,32 @@ static void gmu_hfi(void)
 	 * never acked it). 3g: MMU on, device memory is Device-nGnRE, so the
 	 * write can be acked early; read the rest without barriers.
 	 */
+	crumb(CR_AT, 0x100);			/* about to write HFI_CTRL_INIT */
 	wr(GMU_REG(GMU_HFI_CTRL_INIT), 1);
+	crumb(CR_AT, 0x101);			/* write done */
+	/* 3s: 3 s of RAM-only heartbeat: does the CPU keep running at all? */
+	for (uint32_t k = 1; k <= 3000; k++) {
+		crumb(CR_HB, k);
+		spin_ms(1);
+	}
+	crumb(CR_AT, 0x102);
+	con_str("3s", "heartbeat done, cpu alive");
 	uint32_t last[6] = { ~0u, ~0u, ~0u, ~0u, ~0u, ~0u };
 	int lines = 0;
 	rc = 1;
 	for (uint32_t ms = 0; ms <= 6000 && lines < 12; ms += 100) {
-		uint32_t v[6] = {
-			rd(GMU_REG(GMU_HFI_CTRL)), rd(GMU_REG(GMU_G2H_INFO)),
-			rd(c + CB_FSR), rd(SMMU + 0x48),	/* cb fsr, gfsr */
-			rd(QHDR(0) + 40), rd(QHDR(1) + 44),	/* cmd rd idx, resp wr idx */
-		};
+		uint32_t v[6];
+		crumb(CR_AT, 0x200); v[0] = rd(GMU_REG(GMU_HFI_CTRL));
+		crumb(CR_AT, 0x201); v[1] = rd(GMU_REG(GMU_G2H_INFO));
+		crumb(CR_AT, 0x202); v[2] = rd(c + CB_FSR);
+		crumb(CR_AT, 0x203); v[3] = rd(SMMU + 0x48);	/* gfsr */
+		crumb(CR_AT, 0x204); v[4] = rd(QHDR(0) + 40);	/* cmd rd idx */
+		crumb(CR_AT, 0x205); v[5] = rd(QHDR(1) + 44);	/* resp wr idx */
+		crumb(CR_AT, 0x206);
+		for (int i = 0; i < 6; i++)
+			crumb(CR_V + i, v[i]);
+		crumb(CR_V + 6, rd(c + CB_FAR));
+		crumb(CR_WITER, ms / 100 + 1);
 		if (v[0] & 1)
 			rc = 0;
 		int ch = 0;
@@ -822,6 +860,23 @@ static void bus_votes(void)
 
 void probe_gpu(void)
 {
+	if (rd(CRUMB) == CRUMB_MAGIC) {
+		con_str("3s", "RECORD FROM THE PREVIOUS RUN (gpu not touched)");
+		con_hex2("3s rec", "step", rd(CRUMB + 4 * CR_STEP), "heartbeat", rd(CRUMB + 4 * CR_HB));
+		con_hex2("3s rec", "at", rd(CRUMB + 4 * CR_AT), "witer", rd(CRUMB + 4 * CR_WITER));
+		con_hex2("3s rec", "hfic", rd(CRUMB + 4 * (CR_V + 0)), "g2h", rd(CRUMB + 4 * (CR_V + 1)));
+		con_hex2("3s rec", "cbfsr", rd(CRUMB + 4 * (CR_V + 2)), "gfsr", rd(CRUMB + 4 * (CR_V + 3)));
+		con_hex2("3s rec", "q0 rd", rd(CRUMB + 4 * (CR_V + 4)), "q1 wr", rd(CRUMB + 4 * (CR_V + 5)));
+		con_hex2("3s rec", "far", rd(CRUMB + 4 * (CR_V + 6)), "", 0);
+		wr(CRUMB, 0);
+		con_str("3s", "record cleared; boot again to run the probe");
+		return;
+	}
+	for (int i = 1; i < CR_N; i++)
+		crumb(i, 0);
+	crumb(0, CRUMB_MAGIC);
+	con_hex2("3s", "record at", (uint32_t)CRUMB, "magic", rd(CRUMB));
+
 	branch_on("gcc gpu_cfg_ahb", GCC + GCC_GPU_CFG_AHB);
 	branch_on("gcc ddrss_gpu_axi", GCC + GCC_DDRSS_GPU_AXI);
 	branch_on("gcc gpu_memnoc_gfx", GCC + GCC_GPU_MEMNOC_GFX);
