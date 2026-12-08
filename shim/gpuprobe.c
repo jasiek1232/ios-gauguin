@@ -724,8 +724,18 @@ static void gmu_hfi(void)
 	 * 3v: read a GMU register first. MIUI = the read returned; fastboot =
 	 * it hung and the natural reset came.
 	 */
-	crumb(CR_V, rd(GMU_REG(GMU_HFI_CTRL)));
-	wr(IMEM_RESTART_REASON, 0x77665502u);	/* not honoured: normal boot */
+	/*
+	 * 3v: MIUI again, so the GMU read returns after the HFI start.
+	 * 3w: one bit per boot. HFI ready (HFI_CTRL bit 0 within another 1 s)
+	 * = MIUI (normal boot); not ready = fastboot (bootloader code, which
+	 * this ABL honours).
+	 */
+	uint32_t hfic = 0;
+	for (int i = 0; i < 100 && !(hfic & 1); i++) {
+		hfic = rd(GMU_REG(GMU_HFI_CTRL));
+		spin_ms(10);
+	}
+	wr(IMEM_RESTART_REASON, (hfic & 1) ? 0x77665502u : 0x77665500u);
 	wr(PSHOLD, 0);
 	for (;;)
 		;
