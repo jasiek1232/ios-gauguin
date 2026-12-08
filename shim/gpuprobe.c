@@ -624,12 +624,6 @@ static void step(const char *s)
 }
 
 /*
- * 3u-3w: after the HFI start the display stops scanning out, but the CPU
- * and GMU keep working. One bit per boot through the reboot target:
- * ok = MIUI (this ABL boots normally for the recovery code), fail =
- * fastboot. IMEM restart reason, then PS_HOLD low (msm restart).
- */
-/*
  * Result signal, one bit per boot. 3u-3y used the IMEM restart reason +
  * PS_HOLD, but a control run (no GPU access, "fastboot" code) booted MIUI:
  * this phone ignores that code, so those results meant nothing.
