@@ -630,14 +630,24 @@ static void step(const char *s)
  * fastboot. IMEM restart reason, then PS_HOLD low (msm restart).
  */
 /*
- * 3y: the user held Volume Down for every fastboot, so a reset with no
- * button boots MIUI by itself, and 3u-3x's MIUI proves nothing. Flip it:
- * ok = fastboot code (0x77665500), which a crash cannot produce without
- * the button; fail = normal boot. Run with no buttons pressed.
+ * Result signal, one bit per boot. 3u-3y used the IMEM restart reason +
+ * PS_HOLD, but a control run (no GPU access, "fastboot" code) booted MIUI:
+ * this phone ignores that code, so those results meant nothing.
+ * 3z: ok = PSCI SYSTEM_OFF (the phone switches off, or shows the charging
+ * screen on USB); fail = PSCI SYSTEM_RESET (boots MIUI, like any crash).
  */
+static void psci(uint64_t fn)
+{
+	register uint64_t x0 __asm__("x0") = fn;
+	register uint64_t x1 __asm__("x1") = 0;
+	register uint64_t x2 __asm__("x2") = 0;
+	register uint64_t x3 __asm__("x3") = 0;
+	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : : "memory");
+}
+
 static void __attribute__((noreturn)) report(int ok)
 {
-	wr(IMEM_RESTART_REASON, ok ? 0x77665500u : 0u);
+	psci(ok ? 0x84000008UL /* SYSTEM_OFF */ : 0x84000009UL /* SYSTEM_RESET */);
 	wr(PSHOLD, 0);
 	for (;;)
 		;
@@ -875,7 +885,7 @@ void probe_gpu(void)
 {
 #ifdef GPU_CONTROL
 	/* Control for the reboot signal: no GPU access, just ask for fastboot. */
-	con_str("CONTROL", "no gpu access; reboot to fastboot in 5 s");
+	con_str("CONTROL", "no gpu access; POWER OFF in 5 s");
 	con_str("CONTROL", "do not press any button");
 	spin_ms(5000);
 	report(1);
