@@ -843,6 +843,15 @@ static void gmu_hfi(void)
 		wr(S2CR(i), gmu_cb);
 		con_hex2("j read s2cr", "idx", (uint32_t)i, "val", rd(S2CR(i)));
 	}
+	/*
+	 * 4j: all five S2CR writes went through with GX on, but the chip still
+	 * died at the HFI start. 4k: every SMR read-back so far was with GX off;
+	 * retry the SMR now (SMR0 = SID 4 mask 0x401 -> S2CR0 -> our CB).
+	 */
+	con_str("k", "write smr0 with gx on");
+	wr(SMR(0), (1u << 31) | (GMU_SID_MASK << 16) | GMU_SID);
+	con_hex2("k smr0", "read", rd(SMR(0)), "s2cr0", rd(S2CR(0)));
+	con_hex2("k smr1", "read", rd(SMR(1)), "gfsr", rd(SMMU + 0x48));
 	step("hfi ctrl init + watch");
 	/*
 	 * 3f: the CPU stalled on this write (MMU off = Device-nGnRnE, the GMU
