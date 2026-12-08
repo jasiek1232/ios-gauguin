@@ -61,11 +61,17 @@ static void clear_row(int r)
 	}
 }
 
+static int in_place;
+
 static void begin_line(void)
 {
 	int rows = (FB_H - MARGIN) / CH_H;
 	if (row >= rows)
 		row = 0;
+	if (in_place) {		/* fixed-width redraw: no clearing, no blank band */
+		in_place = 0;
+		return;
+	}
 	clear_row(row);
 	if (row + 1 < rows)
 		clear_row(row + 1);
@@ -115,6 +121,18 @@ void con_line(const char *s, uint32_t fg)
 	begin_line();
 	put_str(0, s, fg);
 	row++;
+}
+
+int con_row(void)
+{
+	return row;
+}
+
+/* The next line redraws row r in place (for status lines updated in a loop). */
+void con_at(int r)
+{
+	row = r;
+	in_place = 1;
 }
 
 void con_skip(void)

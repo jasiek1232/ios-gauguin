@@ -428,6 +428,68 @@ static void hfi_table(void)
 
 static int gmu_cb;
 
+/*
+ * 4p flight recorder. The chip dies within 1 s of HFI_CTRL_INIT and the
+ * screen keeps its last frame, so for 4 s after the write redraw a block
+ * of status lines in place, reading one source per line, each tagged with
+ * the loop count "it". In the frozen frame: "t ms" is how long the CPU
+ * lived; a line whose "it" is one behind the line above it is the read
+ * that never returned; the values show what the GMU had done by then.
+ * Two lines below the block latch the first SMMU fault and HFI ready.
+ */
+#define FR_ROWS		12
+static int fr_base;
+
+static uint32_t log_sum(void)
+{
+	uint32_t s = 0;
+	for (uintptr_t a = GMEM_LOG; a < GMEM_LOG + 0x4000; a += 4)
+		s = s * 31 + rd(a);
+	return s;
+}
+
+static void fr_line(int n, const char *label, uint32_t v, uint32_t it)
+{
+	con_at(fr_base + n);
+	con_hex2(label, "v", v, "it", it);
+}
+
+static void flight_recorder(uint64_t t0)
+{
+	uintptr_t c = SMMU_CB(gmu_cb);
+	int fault = 0, ready = 0;
+	for (uint32_t it = 1;; it++) {
+		uint32_t ms = (uint32_t)((ticks() - t0) / 19200);
+		if (ms >= 4000)
+			break;
+		fr_line(1, "t ms", ms, it);			/* CPU + screen only */
+		fr_line(2, "log sum", log_sum(), it);		/* DDR: GMU log */
+		fr_line(3, "q0 hdr", rd(QHDR(0)), it);		/* DDR: HFI queue */
+		uint32_t fsr = rd(c + CB_FSR);
+		fr_line(4, "cb fsr", fsr, it);			/* SMMU */
+		fr_line(5, "cb far", rd(c + CB_FAR), it);
+		uint32_t hfic = rd(GMU_REG(GMU_HFI_CTRL));
+		fr_line(6, "hfi ctrl", hfic, it);		/* GMU */
+		fr_line(7, "rpmh st", rd(GMU_REG(GMU_RPMH_STATE)), it);
+		fr_line(8, "g2h", rd(GMU_REG(0x1f992)), it);	/* GMU2HOST_INTR_INFO */
+		fr_line(9, "cx busy", rd(GMU_REG(GMU_CX_BUSY)), it);
+		fr_line(10, "init res", rd(GMU_REG(GMU_INIT_RESULT)), it);
+		if (fsr && !fault) {
+			fault = 1;
+			con_at(fr_base + 11);
+			con_hex2("FAULT", "far", rd(c + CB_FAR), "ms", ms);
+		}
+		if ((hfic & 1) && !ready) {
+			ready = 1;
+			con_at(fr_base + 12);
+			con_hex2("HFI READY", "ms", ms, "it", it);
+		}
+	}
+	con_at(fr_base);
+	con_str("fr", "survived 4 s                   ");
+	con_at(fr_base + FR_ROWS + 1);
+}
+
 static int gmu_boot(void)
 {
 	uint32_t fwsize = (uint32_t)(gmu_fw_end - gmu_fw);
@@ -886,7 +948,15 @@ static void gmu_hfi(void)
 	 * write can be acked early; read the rest without barriers.
 	 */
 	crumb(CR_AT, 0x100);			/* about to write HFI_CTRL_INIT */
+	fr_base = con_row();
+	if (con_rows_left() < FR_ROWS + 1)
+		fr_base = 0;
+	con_at(fr_base);
+	con_str("fr", "writing HFI_CTRL_INIT...       ");
+	uint64_t t0 = ticks();
 	wr(GMU_REG(GMU_HFI_CTRL_INIT), 1);
+	con_at(fr_base);
+	con_str("fr", "write returned                 ");
 	crumb(CR_AT, 0x101);			/* write done */
 	/*
 	 * 3s/3t: RAM is not kept through the reset that follows. 3u-3y read
@@ -895,7 +965,7 @@ static void gmu_hfi(void)
 	 * "MIUI" results meant nothing. Results now come from report():
 	 * power off = ok, reboot = fail or crash (control verified).
 	 */
-	spin_ms(1000);
+	flight_recorder(t0);
 	/*
 	 * 3z rebooted (fail). 4a, first bisect step: is the CPU alive 1 s after
 	 * the HFI start (no GMU or screen access)? Power off = alive.

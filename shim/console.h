@@ -12,6 +12,8 @@ extern volatile uint32_t *con_fb;
 
 void con_clear(uint32_t bg);
 void con_skip(void);
+int con_row(void);
+void con_at(int r);		/* next line redraws row r in place */
 void con_mute(int m);		/* 1: drop all output (display not scanning out) */
 void con_scale(int s);		/* font scale, default 3; set before con_clear */
 int con_cols(void);
