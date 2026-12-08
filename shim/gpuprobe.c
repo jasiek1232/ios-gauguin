@@ -709,11 +709,18 @@ static void gmu_hfi(void)
 	crumb(CR_AT, 0x100);			/* about to write HFI_CTRL_INIT */
 	wr(GMU_REG(GMU_HFI_CTRL_INIT), 1);
 	crumb(CR_AT, 0x101);			/* write done */
-	/* 3s: 3 s of RAM-only heartbeat: does the CPU keep running at all? */
-	for (uint32_t k = 1; k <= 3000; k++) {
-		crumb(CR_HB, k);
-		spin_ms(1);
-	}
+	/*
+	 * 3u: RAM is not kept through the reset that follows (3s/3t), so ask
+	 * the bootloader instead: 1 s after the HFI start, touching neither
+	 * the GMU nor the screen, set the IMEM restart reason to recovery and
+	 * drop PS_HOLD (msm restart). Lineage recovery = the CPU was alive;
+	 * fastboot a few seconds later, as before = the CPU had stopped.
+	 */
+	spin_ms(1000);
+	wr(IMEM_RESTART_REASON, 0x77665502u);	/* recovery */
+	wr(PSHOLD, 0);
+	for (;;)
+		;
 	crumb(CR_AT, 0x102);
 	con_str("3s", "heartbeat done, cpu alive");
 	uint32_t last[6] = { ~0u, ~0u, ~0u, ~0u, ~0u, ~0u };
