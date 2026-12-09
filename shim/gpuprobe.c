@@ -267,6 +267,9 @@ static void fill_l3_scratch(uintptr_t l3)
 		wr64(l3 + 8 * i, (SCRATCH + 0x1000UL * i) | DESC_ATTR | 3u);
 }
 
+static uint32_t smr_want;
+static int smmu_ok_smr;
+
 static int smmu_setup(void)
 {
 	int smr = -1, cb = -1;
@@ -285,6 +288,26 @@ static int smmu_setup(void)
 	con_hex2("smmu smr/cb", "smr", (uint32_t)smr, "cb", (uint32_t)cb);
 	if (smr < 0 || cb < 0)
 		return -1;
+
+	/*
+	 * 4z: 4y read the SMR back as 00000004 after ten VALID writes with
+	 * pauses, while 4m (same writes, before any context bank existed and
+	 * with the S2CR untouched) read back 80000004. Program the SMR first,
+	 * the 4m way, and show it after every step to find what drops VALID.
+	 */
+	smr_want = (1u << 31) | (GMU_SID_MASK << 16) | GMU_SID;
+	wr(SMR(smr), 0x7fff);
+	con_hex2("z 7fff", "smr", rd(SMR(smr)), "", 0);
+	wr(SMR(smr), 0x7fffu << 16);
+	con_hex2("z 7fff0000", "smr", rd(SMR(smr)), "", 0);
+	wr(SMR(smr), GMU_SID);
+	con_hex2("z sid", "smr", rd(SMR(smr)), "", 0);
+	wr(SMR(smr), (1u << 31) | GMU_SID);
+	con_hex2("z valid", "smr", rd(SMR(smr)), "", 0);
+	wr(SMR(smr), smr_want);
+	con_hex2("z +mask", "smr", rd(SMR(smr)), "", 0);
+	wr(S2CR(smr), cb);
+	con_hex2("z s2cr", "smr", rd(SMR(smr)), "s2cr", rd(S2CR(smr)));
 
 	zero32(GMEM, GMEM_SIZE);
 	fill_l2_blocks(GMEM_L2_0);
@@ -336,39 +359,14 @@ static int smmu_setup(void)
 	 * VALID); every earlier probe wrote VALID straight into a zero SMR and
 	 * read back 0. Mask bit 10 does not exist here: 0x001 covers SIDs 4/5.
 	 */
-	/*
-	 * 4y: 4n-4x read this SMR back as 00000004: the VALID write was lost,
-	 * so the GMU's stream stayed unmatched and every GMU access faulted
-	 * (4x: even one aimed at an unmapped VA killed the chip the same way).
-	 * In 4m the same values stuck, with a screen print (milliseconds)
-	 * after every write. Read back and pause after each write here, and
-	 * retry the VALID write until it reads back.
-	 */
-	const uint32_t want = (1u << 31) | (GMU_SID_MASK << 16) | GMU_SID;
-	wr(SMR(smr), 0x7fff);
-	(void)rd(SMR(smr));
-	spin_ms(2);
-	wr(SMR(smr), 0x7fffu << 16);
-	(void)rd(SMR(smr));
-	spin_ms(2);
-	wr(SMR(smr), GMU_SID);
-	(void)rd(SMR(smr));
-	spin_ms(2);
-	wr(S2CR(smr), cb);
-	(void)rd(S2CR(smr));
-	spin_ms(2);
-	int tries = 0;
-	uint32_t got = 0;
-	while (tries < 10) {
-		tries++;
-		wr(SMR(smr), want);
-		spin_ms(2);
-		got = rd(SMR(smr));
-		if (got == want)
-			break;
+	/* 4z: SMR programmed before the context bank (see the start of smmu_setup). */
+	con_hex2("z after cb", "smr", rd(SMR(smr)), "s2cr", rd(S2CR(smr)));
+	if (!(rd(SMR(smr)) >> 31)) {
+		wr(SMR(smr), smr_want);
+		con_hex2("z rewrite", "smr", rd(SMR(smr)), "", 0);
 	}
-	con_hex2("y smr", "read", got, "tries", (uint32_t)tries);
 	con_hex2("smmu now", "s2cr", rd(S2CR(smr)), "sctlr", rd(c + CB_SCTLR));
+	smmu_ok_smr = rd(SMR(smr)) >> 31;
 	/*
 	 * 4g: SMRs read 0 and ignore writes; S2CRs and CBARs take writes, and
 	 * the bootloader left every S2CR as FAULT with USFCFG set. 4h: if the
@@ -681,6 +679,11 @@ static int gmu_boot(void)
 		return -1;
 	gmu_cb = cb;
 #ifdef GPU_ATOS
+	if (!smmu_ok_smr) {
+		con_str("4z", "SMR not VALID: no GMU start. photo, off in 20 s");
+		spin_ms(20000);
+		report(1);
+	}
 	if (!atos_test(cb)) {
 		con_str("4t", "translation FAILED: photo now, off in 20 s");
 		spin_ms(20000);
