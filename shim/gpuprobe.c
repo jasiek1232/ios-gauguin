@@ -899,8 +899,12 @@ static int hfi_send(uint32_t id, uint32_t *msg, uint32_t dwords)
 		wr(QDATA(0) + 4 * w, msg[i]);
 		w = (w + 1) % QSIZE;
 	}
-	for (; w % 4; w = (w + 1) % QSIZE)
-		wr(QDATA(0) + 4 * w, 0xfafafafa);
+	/*
+	 * 5c: no padding. This legacy GMU firmware's queue reader (0x2500)
+	 * sets read = read + size, unaligned; 5b's 0xfafafafa pad after the
+	 * 5-dword init was then read as a header, and a size-0 header hits
+	 * its bkpt #0, so the GMU died after acking init.
+	 */
 	wr(h + 44, w);
 	wr(GMU_REG(GMU_H2G_SET), 1);
 
@@ -917,8 +921,7 @@ static int hfi_send(uint32_t id, uint32_t *msg, uint32_t dwords)
 						buf[i] = v;
 					r = (r + 1) % QSIZE;
 				}
-				r = ((r + 3) & ~3u) % QSIZE;
-				wr(rh + 40, r);
+				wr(rh + 40, r);		/* 5c: replies are unpadded too */
 				if ((hdr & 0xff) == 100) {	/* F2H error */
 					con_hex2("hfi F2H ERROR", "code", buf[1], "p0", buf[2]);
 					continue;
