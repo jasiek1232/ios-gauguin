@@ -1242,9 +1242,15 @@ static int gpu_stream_cb(void)
 		(void)rd(SMR(i));
 		wr(S2CR(i), (uint32_t)gmu_cb);
 		con_hex2("5e gpu smr", "smr", rd(SMR(i)), "s2cr", rd(S2CR(i)));
-		done += ((rd(SMR(i)) >> 31) && rd(S2CR(i)) == (uint32_t)gmu_cb) ? 1 : 0;
+		if (s == 0)
+			done = ((rd(SMR(i)) >> 31) && rd(S2CR(i)) == (uint32_t)gmu_cb) ? 1 : 0;
 	}
-	return done == 2 ? 0 : -1;
+	/*
+	 * 5e: stream 2 (stock gfx3d_secure) keeps S2CR 000200ff whatever we
+	 * write (owned by the secure side); mainline maps only stream 0.
+	 * 5f: require stream 0 only.
+	 */
+	return done ? 0 : -1;
 }
 
 static void __attribute__((noreturn)) cp_stage(void)
