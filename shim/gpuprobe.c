@@ -1004,6 +1004,14 @@ static void __attribute__((noreturn)) report(int ok)
 		;
 }
 
+/* 5b: keep the screen for the video before the verdict. */
+static void __attribute__((noreturn)) hold_report(int ok)
+{
+	con_str("VERDICT", ok ? "OK: power off in 10 s" : "FAIL: reboot in 10 s");
+	spin_ms(10000);
+	report(ok);
+}
+
 static void gmu_hfi(void)
 {
 	static uint32_t msg[192];
@@ -1139,10 +1147,14 @@ static void gmu_hfi(void)
 		hfic = rd(GMU_REG(GMU_HFI_CTRL));
 		spin_ms(10);
 	}
-	/* 3x-3z: run the rest blind; ok only if CP_SCRATCH0 reads back (3z: failed). */
+	/*
+	 * 5a survived the HFI start (both GMU streams matched: hfi ctrl 1,
+	 * HFI READY, log sum 3). 5b: run the rest on screen, holding each
+	 * verdict 10 s for the video. OFF only if CP_SCRATCH0 reads back.
+	 */
+	con_hex2("5b hfi ctrl", "val", hfic, "", 0);
 	if (!(hfic & 1))
-		report(0);
-	con_mute(1);
+		hold_report(0);
 
 	step("hfi init");
 	for (int i = 0; i < 192; i++)
@@ -1154,7 +1166,7 @@ static void gmu_hfi(void)
 	rc = hfi_send(0, msg, 5);
 	con_hex2("hfi init", "rc", (uint32_t)rc, "seq", hfi_seq);
 	if (rc)
-		report(0);
+		hold_report(0);
 
 	msg[1] = (1u << 28) | (1u << 19) | (1u << 17);
 	rc = hfi_send(1, msg, 2);
@@ -1227,13 +1239,13 @@ static void gmu_hfi(void)
 	con_hex2("cb fault", "fsr", rd(SMMU_CB(gmu_cb) + CB_FSR), "far", rd(SMMU_CB(gmu_cb) + CB_FAR));
 	if (!(gx_gdsc & (1u << 31))) {
 		con_str("gpu", "GX NOT POWERED, not touching gpu regs");
-		report(0);
+		hold_report(0);
 	}
 	step("gpu register test");
 	con_hex2("gpu", "rbbm_stat", rd(GPU + 4 * 0x210), "cb fsr", rd(SMMU_CB(gmu_cb) + CB_FSR));
 	wr(GPU + 4 * 0x883, 0x41445245);
 	con_hex2("gpu", "scratch0", rd(GPU + 4 * 0x883), "want", 0x41445245);
-	report(rd(GPU + 4 * 0x883) == 0x41445245);
+	hold_report(rd(GPU + 4 * 0x883) == 0x41445245);
 }
 
 static void bus_votes(void)
