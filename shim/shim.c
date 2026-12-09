@@ -427,7 +427,7 @@ void shim_main(uint64_t dtb)
 	stage = "gpu";
 	con_scale(2);
 	con_clear(RED);
-	con_str("SHIM", DEVICE_NAME " gpu probe stage 5d (Adreno 619, CP: SQE, ring, zap via TZ; OFF=CP ok)");
+	con_str("SHIM", DEVICE_NAME " gpu probe stage 5e (Adreno 619, CP via the GMU context bank; OFF=CP ok)");
 	{
 		int mrc = mmu_enable(&mi);
 		con_hex2("MMU", "rc", (uint32_t)mrc, "sctlr", (uint32_t)mi.sctlr_after);
