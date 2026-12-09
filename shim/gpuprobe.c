@@ -1196,8 +1196,10 @@ static int zap_load(void)
 	con_hex2("zap fw", "mdt", mdt, "b02", b02);
 	int64_t rc = scm_call(SCM_SVC_PIL, 7, SCM_ARGS1, GPU_PAS_ID, 0, 0, &r1);
 	con_hex2("zap supported", "rc", (uint32_t)rc, "res", (uint32_t)r1);
-	if (rc || r1 != 1)
-		return -1;
+	/*
+	 * 5f: rc 0, res 0 ("not supported"). Mainline's zap loader never asks
+	 * (adreno_gpu.c goes straight to qcom_mdt_load), so only report it.
+	 */
 	copy32(CP_META_PA, zap_mdt, mdt);
 	rc = scm_call(SCM_SVC_PIL, 1, SCM_ARGS2_VAL_RW, GPU_PAS_ID, CP_META_PA, 0, &r1);
 	con_hex2("zap init_image", "rc", (uint32_t)rc, "res", (uint32_t)r1);
@@ -1255,7 +1257,7 @@ static int gpu_stream_cb(void)
 
 static void __attribute__((noreturn)) cp_stage(void)
 {
-	step("5e cp: gpu streams -> gmu context bank");
+	step("5g cp: gpu streams -> gmu context bank");
 	if (gpu_stream_cb())
 		hold_report(0);
 #ifdef GPU_ATOS
@@ -1265,7 +1267,7 @@ static void __attribute__((noreturn)) cp_stage(void)
 		hold_report(0);
 #endif
 
-	step("5e cp: init registers");
+	step("5g cp: init registers");
 	wr(GR(R_SECVID_TSB_CNTL), 0);
 	gw64(R_SECVID_TSB_BASE, 0);
 	wr(GR(R_SECVID_TSB_SIZE), 0);
@@ -1288,7 +1290,7 @@ static void __attribute__((noreturn)) cp_stage(void)
 	wr(GR(R_UCHE_CLIENT_PF), (1u << 7) | 1);
 	con_hex2("cp regs", "tsb cntl", rd(GR(R_SECVID_TSB_CNTL)), "trust", rd(GR(R_SECVID_TRUST_CNTL)));
 
-	step("5e cp: sqe microcode + ring");
+	step("5g cp: sqe microcode + ring");
 	uint32_t sqe = (uint32_t)(sqe_fw_end - sqe_fw);
 	copy32(CP_SQE_PA, sqe_fw + 4, sqe - 4);
 	con_hex2("sqe", "size", sqe, "ver word", rd(CP_SQE_PA));
@@ -1300,12 +1302,12 @@ static void __attribute__((noreturn)) cp_stage(void)
 	wr(GR(R_CP_RB_CNTL), 12u | (2u << 8) | (1u << 27));	/* 32 KB, blk 32 B, no rptr update */
 	con_hex2("ring", "base lo", rd(GR(R_CP_RB_BASE)), "cntl", rd(GR(R_CP_RB_CNTL)));
 
-	step("5e cp: SQE_CNTL = 1 (start)");
+	step("5g cp: SQE_CNTL = 1 (start)");
 	wr(GR(R_CP_SQE_CNTL), 1);
 	spin_ms(5);
 	cp_state("sqe on");
 
-	step("5e cp: CP_ME_INIT");
+	step("5g cp: CP_ME_INIT");
 	pkt7(CP_ME_INIT, 8);
 	out(0x2f);
 	out(0x3);
@@ -1320,20 +1322,20 @@ static void __attribute__((noreturn)) cp_stage(void)
 		hold_report(0);
 	}
 
-	step("5e cp: zap shader via TZ");
+	step("5g cp: zap shader via TZ");
 	int z = zap_load();
 	con_hex2("zap", "result", (uint32_t)z, "trust", rd(GR(R_SECVID_TRUST_CNTL)));
 	if (z)
 		hold_report(0);
 
-	step("5e cp: CP_SET_SECURE_MODE 0");
+	step("5g cp: CP_SET_SECURE_MODE 0");
 	pkt7(CP_SET_SECURE_MODE, 1);
 	out(0);
 	if (cp_kick("secure off"))
 		hold_report(0);
 	con_hex2("secure off", "trust", rd(GR(R_SECVID_TRUST_CNTL)), "", 0);
 
-	step("5e cp: mem write + reg write");
+	step("5g cp: mem write + reg write");
 	wr(CP_TEST_PA, 0);
 	wr(GR(R_CP_SCRATCH(2)), 0);
 	pkt7(CP_MEM_WRITE, 3);
