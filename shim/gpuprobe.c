@@ -1015,6 +1015,322 @@ static void __attribute__((noreturn)) hold_report(int ok)
 	report(ok);
 }
 
+/*
+ * 5d: command processor (CP) bring-up, following mainline a6xx hw_init():
+ * GPU stream (SID 0, stock DT gfx3d_user; 2 = gfx3d_secure) set to SMMU
+ * bypass so GPU addresses are physical; minimal a619 init registers; SQE
+ * microcode (a630_sqe.fw, skipping its first dword like adreno_fw_create_bo);
+ * ring; CP_ME_INIT; the zap shader (a615_zap, PAS id 13, into the stock DT
+ * region 0x8b715400) through the secure world's PIL calls; CP_SET_SECURE_MODE
+ * 0; then a CP_MEM_WRITE and a CP register write as the proof.
+ */
+extern const uint8_t sqe_fw[], sqe_fw_end[], zap_mdt[], zap_mdt_end[], zap_b02[], zap_b02_end[];
+
+#define CPMEM		0xf0800000UL		/* 2 MB past SCRATCH, free like GMEM */
+#define CP_SQE_PA	(CPMEM + 0x00000)
+#define CP_RING_PA	(CPMEM + 0x10000)	/* 32 KB */
+#define CP_META_PA	(CPMEM + 0x20000)	/* zap metadata (mdt) */
+#define CP_TEST_PA	(CPMEM + 0x30000)
+#define ZAP_PA		0x8b715400UL		/* pil_gpu_mem, 0x2000 */
+#define ZAP_SIZE	0x2000u
+#define GPU_PAS_ID	13
+
+#define GR(o)		(GPU + 4UL * (o))
+#define R_CP_RB_BASE		0x800
+#define R_CP_RB_CNTL		0x802
+#define R_CP_RB_RPTR		0x806
+#define R_CP_RB_WPTR		0x807
+#define R_CP_SQE_CNTL		0x808
+#define R_CP_HW_FAULT		0x821
+#define R_CP_INT_STATUS		0x823
+#define R_CP_PROTECT_STATUS	0x824
+#define R_CP_SQE_INSTR_BASE	0x830
+#define R_CP_ADDR_MODE_CNTL	0x842
+#define R_CP_SCRATCH(n)		(0x883 + (n))
+#define R_CP_ROQ_THRESHOLDS_1	0x8c1
+#define R_CP_ROQ_THRESHOLDS_2	0x8c2
+#define R_CP_MEM_POOL_SIZE	0x8c3
+#define R_CP_AHB_CNTL		0x98d
+#define R_RBBM_VBIF_QOS		0x010
+#define R_RBBM_HANG_INT_CNTL	0x01f
+#define R_RBBM_INT_0_STATUS	0x201
+#define R_RBBM_STATUS		0x210
+#define R_UCHE_ADDR_MODE	0xe00
+#define R_UCHE_WRITE_RANGE_MAX	0xe05
+#define R_UCHE_WRITE_THRU_BASE	0xe07
+#define R_UCHE_TRAP_BASE	0xe09
+#define R_UCHE_GMEM_MIN		0xe0b
+#define R_UCHE_GMEM_MAX		0xe0d
+#define R_UCHE_CACHE_WAYS	0xe17
+#define R_UCHE_FILTER_CNTL	0xe18
+#define R_UCHE_CLIENT_PF	0xe19
+#define R_SECVID_TRUST_CNTL	0xf400
+#define R_SECVID_TSB_BASE	0xf800
+#define R_SECVID_TSB_SIZE	0xf802
+#define R_SECVID_TSB_CNTL	0xf803
+#define R_SECVID_TSB_ADDR_MODE	0xf810
+
+#define CP_ME_INIT		0x48
+#define CP_SET_SECURE_MODE	0x66
+#define CP_MEM_WRITE		0x3d
+#define CP_WAIT_FOR_IDLE	0x26
+
+static void gw64(uint32_t o, uint64_t v)
+{
+	wr(GR(o), (uint32_t)v);
+	wr(GR(o + 1), (uint32_t)(v >> 32));
+}
+
+static uint32_t pm4_parity(uint32_t v)
+{
+	return (0x9669 >> (0xf & (v ^ (v >> 4) ^ (v >> 8) ^ (v >> 12) ^ (v >> 16) ^
+				  (v >> 20) ^ (v >> 24) ^ (v >> 28)))) & 1;
+}
+
+static uint32_t ring_w;
+
+static void out(uint32_t v)
+{
+	wr(CP_RING_PA + 4 * ring_w, v);
+	ring_w = (ring_w + 1) % (0x8000 / 4);
+}
+
+static void pkt7(uint32_t op, uint32_t cnt)
+{
+	out(0x70000000u | cnt | (pm4_parity(cnt) << 15) | ((op & 0x7f) << 16) | (pm4_parity(op) << 23));
+}
+
+static void pkt4(uint32_t reg, uint32_t cnt)
+{
+	out(0x40000000u | cnt | (pm4_parity(cnt) << 7) | ((reg & 0x3ffff) << 8) | (pm4_parity(reg) << 27));
+}
+
+static void cp_state(const char *label)
+{
+	con_hex2(label, "rptr", rd(GR(R_CP_RB_RPTR)), "wptr", ring_w);
+	con_hex2(label, "rbbm st", rd(GR(R_RBBM_STATUS)), "int0", rd(GR(R_RBBM_INT_0_STATUS)));
+	con_hex2(label, "hw fault", rd(GR(R_CP_HW_FAULT)), "cp int", rd(GR(R_CP_INT_STATUS)));
+	con_hex2(label, "protect", rd(GR(R_CP_PROTECT_STATUS)), "smmu gfsr", rd(SMMU + 0x48));
+}
+
+/* a6xx_flush + a6xx_idle: hand the ring to the CP, wait for rptr == wptr. */
+static int cp_kick(const char *label)
+{
+	wr(GR(R_CP_RB_WPTR), ring_w);
+	for (int i = 0; i < 1000; i++) {
+		if (rd(GR(R_CP_RB_RPTR)) == ring_w) {
+			con_hex2(label, "idle ms", (uint32_t)i, "rbbm st", rd(GR(R_RBBM_STATUS)));
+			return 0;
+		}
+		spin_ms(1);
+	}
+	cp_state(label);
+	return -1;
+}
+
+/*
+ * SCM (qcom_scm-smc.c): SMCCC std call, SMC64, owner SIP, fn (svc << 8) | cmd,
+ * x1 = arginfo, x2.. = args. x0 = 1 (INTERRUPTED): call again with x0 = 1 and
+ * the returned x6. x0 = -12 (EBUSY): retry after 30 ms.
+ */
+static int64_t scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo,
+			uint64_t a, uint64_t b, uint64_t c, uint64_t *res1)
+{
+	const uint64_t fn = (1ULL << 30) | (2ULL << 24) | (svc << 8) | cmd;
+	uint64_t r0 = 0, r1 = 0;
+	for (int busy = 0; busy < 20; busy++) {
+		uint64_t a0 = fn, a6 = 0;
+		int loops = 0;
+		do {
+			register uint64_t x0 __asm__("x0") = a0;
+			register uint64_t x1 __asm__("x1") = arginfo;
+			register uint64_t x2 __asm__("x2") = a;
+			register uint64_t x3 __asm__("x3") = b;
+			register uint64_t x4 __asm__("x4") = c;
+			register uint64_t x5 __asm__("x5") = 0;
+			register uint64_t x6 __asm__("x6") = a6;
+			register uint64_t x7 __asm__("x7") = 0;
+			__asm__ volatile("smc #0"
+					 : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+					 :
+					 : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+			r0 = x0;
+			r1 = x1;
+			a6 = x6;
+			if (r0 == 1)
+				a0 = 1;
+		} while (r0 == 1 && ++loops < 100000);
+		if ((int64_t)r0 != -12)
+			break;
+		spin_ms(30);
+	}
+	if (res1)
+		*res1 = r1;
+	return (int64_t)r0;
+}
+
+#define SCM_SVC_PIL	2
+#define SCM_ARGS1	1u
+#define SCM_ARGS2_VAL_RW	(2u | (2u << 6))
+#define SCM_ARGS3	3u
+
+static void copy32(uintptr_t dst, const uint8_t *src, uint32_t bytes)
+{
+	for (uint32_t o = 0; o < bytes; o += 4) {
+		uint32_t v = 0;
+		for (uint32_t k = 0; k < 4 && o + k < bytes; k++)
+			v |= (uint32_t)src[o + k] << (8 * k);
+		wr(dst + o, v);
+	}
+}
+
+/* mdt_loader: metadata = ELF header + phdrs + hash (here: the whole .mdt). */
+static int zap_load(void)
+{
+	uint64_t r1 = 0;
+	uint32_t mdt = (uint32_t)(zap_mdt_end - zap_mdt), b02 = (uint32_t)(zap_b02_end - zap_b02);
+	con_hex2("zap fw", "mdt", mdt, "b02", b02);
+	int64_t rc = scm_call(SCM_SVC_PIL, 7, SCM_ARGS1, GPU_PAS_ID, 0, 0, &r1);
+	con_hex2("zap supported", "rc", (uint32_t)rc, "res", (uint32_t)r1);
+	if (rc || r1 != 1)
+		return -1;
+	copy32(CP_META_PA, zap_mdt, mdt);
+	rc = scm_call(SCM_SVC_PIL, 1, SCM_ARGS2_VAL_RW, GPU_PAS_ID, CP_META_PA, 0, &r1);
+	con_hex2("zap init_image", "rc", (uint32_t)rc, "res", (uint32_t)r1);
+	if (rc || r1)
+		return -2;
+	rc = scm_call(SCM_SVC_PIL, 2, SCM_ARGS3, GPU_PAS_ID, ZAP_PA, ZAP_SIZE, &r1);
+	con_hex2("zap mem_setup", "rc", (uint32_t)rc, "res", (uint32_t)r1);
+	if (rc || r1)
+		return -3;
+	/* one PT_LOAD segment, paddr 0x5000 = mem_reloc, so offset 0 */
+	for (uint32_t o = 0; o < ZAP_SIZE; o += 4)
+		wr(ZAP_PA + o, 0);
+	copy32(ZAP_PA, zap_b02, b02);
+	rc = scm_call(SCM_SVC_PIL, 5, SCM_ARGS1, GPU_PAS_ID, 0, 0, &r1);
+	con_hex2("zap auth_reset", "rc", (uint32_t)rc, "res", (uint32_t)r1);
+	return (rc || r1) ? -4 : 0;
+}
+
+/* GPU streams: SMMU bypass (S2CR type 1). */
+static int gpu_stream_bypass(void)
+{
+	con_hex2("smmu idr0", "val", rd(SMMU + 0x20), "", 0);
+	int done = 0;
+	const uint32_t sids[2] = { 0, 2 };
+	for (int s = 0; s < 2; s++) {
+		int i;
+		for (i = 0; i < 5; i++)
+			if (!(rd(SMR(i)) >> 31))
+				break;
+		if (i == 5)
+			break;
+		wr(SMR(i), 0x7fff);
+		(void)rd(SMR(i));
+		wr(SMR(i), 0x7fffu << 16);
+		(void)rd(SMR(i));
+		wr(SMR(i), sids[s]);
+		(void)rd(SMR(i));
+		wr(S2CR(i), 1u << 16);
+		(void)rd(S2CR(i));
+		wr(SMR(i), (1u << 31) | sids[s]);
+		con_hex2("5d gpu smr", "smr", rd(SMR(i)), "s2cr", rd(S2CR(i)));
+		done += (rd(SMR(i)) >> 31) ? 1 : 0;
+	}
+	return done == 2 ? 0 : -1;
+}
+
+static void __attribute__((noreturn)) cp_stage(void)
+{
+	step("5d cp: gpu stream bypass");
+	if (gpu_stream_bypass())
+		hold_report(0);
+
+	step("5d cp: init registers");
+	wr(GR(R_SECVID_TSB_CNTL), 0);
+	gw64(R_SECVID_TSB_BASE, 0);
+	wr(GR(R_SECVID_TSB_SIZE), 0);
+	wr(GR(R_CP_ADDR_MODE_CNTL), 1);
+	wr(GR(R_UCHE_ADDR_MODE), 1);
+	wr(GR(R_SECVID_TSB_ADDR_MODE), 1);
+	wr(GR(R_RBBM_VBIF_QOS), 3);
+	gw64(R_UCHE_WRITE_RANGE_MAX, 0x1fffffffff000ull + 0xfc0);
+	gw64(R_UCHE_TRAP_BASE, 0x1fffffffff000ull);
+	gw64(R_UCHE_WRITE_THRU_BASE, 0x1fffffffff000ull);
+	gw64(R_UCHE_GMEM_MIN, 0x100000);
+	gw64(R_UCHE_GMEM_MAX, 0x100000 + 0x80000 - 1);	/* a619: 512 KB GMEM */
+	wr(GR(R_UCHE_FILTER_CNTL), 0x804);
+	wr(GR(R_UCHE_CACHE_WAYS), 0x4);
+	wr(GR(R_CP_ROQ_THRESHOLDS_2), 0x010000c0);
+	wr(GR(R_CP_ROQ_THRESHOLDS_1), 0x8040362c);
+	wr(GR(R_CP_MEM_POOL_SIZE), 128);
+	wr(GR(R_CP_AHB_CNTL), 1);
+	wr(GR(R_RBBM_HANG_INT_CNTL), (1u << 30) | 0x3fffff);
+	wr(GR(R_UCHE_CLIENT_PF), (1u << 7) | 1);
+	con_hex2("cp regs", "tsb cntl", rd(GR(R_SECVID_TSB_CNTL)), "trust", rd(GR(R_SECVID_TRUST_CNTL)));
+
+	step("5d cp: sqe microcode + ring");
+	uint32_t sqe = (uint32_t)(sqe_fw_end - sqe_fw);
+	copy32(CP_SQE_PA, sqe_fw + 4, sqe - 4);
+	con_hex2("sqe", "size", sqe, "ver word", rd(CP_SQE_PA));
+	for (uint32_t o = 0; o < 0x8000; o += 4)
+		wr(CP_RING_PA + o, 0);
+	ring_w = 0;
+	gw64(R_CP_SQE_INSTR_BASE, CP_SQE_PA);
+	gw64(R_CP_RB_BASE, CP_RING_PA);
+	wr(GR(R_CP_RB_CNTL), 12u | (2u << 8) | (1u << 27));	/* 32 KB, blk 32 B, no rptr update */
+	con_hex2("ring", "base lo", rd(GR(R_CP_RB_BASE)), "cntl", rd(GR(R_CP_RB_CNTL)));
+
+	step("5d cp: SQE_CNTL = 1 (start)");
+	wr(GR(R_CP_SQE_CNTL), 1);
+	spin_ms(5);
+	cp_state("sqe on");
+
+	step("5d cp: CP_ME_INIT");
+	pkt7(CP_ME_INIT, 8);
+	out(0x2f);
+	out(0x3);
+	out(0x20000000);
+	out(0);
+	out(0);
+	out(0);
+	out(0);
+	out(0);
+	if (cp_kick("me_init")) {
+		con_str("5d", "CP_ME_INIT not consumed");
+		hold_report(0);
+	}
+
+	step("5d cp: zap shader via TZ");
+	int z = zap_load();
+	con_hex2("zap", "result", (uint32_t)z, "trust", rd(GR(R_SECVID_TRUST_CNTL)));
+	if (z)
+		hold_report(0);
+
+	step("5d cp: CP_SET_SECURE_MODE 0");
+	pkt7(CP_SET_SECURE_MODE, 1);
+	out(0);
+	if (cp_kick("secure off"))
+		hold_report(0);
+	con_hex2("secure off", "trust", rd(GR(R_SECVID_TRUST_CNTL)), "", 0);
+
+	step("5d cp: mem write + reg write");
+	wr(CP_TEST_PA, 0);
+	wr(GR(R_CP_SCRATCH(2)), 0);
+	pkt7(CP_MEM_WRITE, 3);
+	out((uint32_t)CP_TEST_PA);
+	out(0);
+	out(0xc0dec0de);
+	pkt4(R_CP_SCRATCH(2), 1);
+	out(0x5eed5eed);
+	pkt7(CP_WAIT_FOR_IDLE, 0);
+	int k = cp_kick("test");
+	uint32_t m = rd(CP_TEST_PA), s = rd(GR(R_CP_SCRATCH(2)));
+	con_hex2("CP RESULT", "mem", m, "scratch2", s);
+	cp_state("end");
+	hold_report(k == 0 && m == 0xc0dec0de && s == 0x5eed5eed);
+}
+
 static void gmu_hfi(void)
 {
 	static uint32_t msg[192];
@@ -1248,7 +1564,9 @@ static void gmu_hfi(void)
 	con_hex2("gpu", "rbbm_stat", rd(GPU + 4 * 0x210), "cb fsr", rd(SMMU_CB(gmu_cb) + CB_FSR));
 	wr(GPU + 4 * 0x883, 0x41445245);
 	con_hex2("gpu", "scratch0", rd(GPU + 4 * 0x883), "want", 0x41445245);
-	hold_report(rd(GPU + 4 * 0x883) == 0x41445245);
+	if (rd(GPU + 4 * 0x883) != 0x41445245)
+		hold_report(0);
+	cp_stage();
 }
 
 static void bus_votes(void)

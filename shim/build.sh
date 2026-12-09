@@ -36,6 +36,12 @@ if [ "${PROBE:-}" = gpu ]; then
 	GMU_FW="${GMU_FW:-$PWD/../research/vendor/x/firmware/a619_gmu.bin}"
 	[ -f "$GMU_FW" ] || { echo "error: no GMU firmware at $GMU_FW (set GMU_FW=...)" >&2; exit 1; }
 	GMU_FW_FLAGS="-DGMU_FW_PATH=\"$GMU_FW\""
+	# 5d: CP microcode and zap shader from the same dump.
+	FWDIR="$(dirname "$GMU_FW")"
+	for f in a630_sqe.fw a615_zap.mdt a615_zap.b02; do
+		[ -f "$FWDIR/$f" ] || { echo "error: no $f in $FWDIR" >&2; exit 1; }
+	done
+	GMU_FW_FLAGS="$GMU_FW_FLAGS -DSQE_FW_PATH=\"$FWDIR/a630_sqe.fw\" -DZAP_MDT_PATH=\"$FWDIR/a615_zap.mdt\" -DZAP_B02_PATH=\"$FWDIR/a615_zap.b02\""
 fi
 CFLAGS="$PROBE_FLAGS -DDEVICE_${DEVICE^^} -O2 -ffreestanding -nostdlib -fno-pic -mgeneral-regs-only -mstrict-align -fno-stack-protector -Wall -Wextra"
 mkdir -p out
