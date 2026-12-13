@@ -1,0 +1,1258 @@
+diff --git a/bsd/dev/gauguin_gpu.c b/bsd/dev/gauguin_gpu.c
+index 14e00be..cdee861 100644
+--- a/bsd/dev/gauguin_gpu.c
++++ b/bsd/dev/gauguin_gpu.c
+@@ -36,6 +36,7 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
++#include <kern/locks.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern kern_return_t thread_terminate(thread_t);
+@@ -51,7 +52,7 @@ bool gauguin_gpu_ready(void);
+  */
+ 
+ #define WIN             0x10000ULL
+-#define NWIN            128
++#define NWIN            256
+ 
+ static struct {
+ 	vm_offset_t va;
+@@ -289,6 +290,7 @@ fw_get(DTEntry node, struct fw *f)
+ #define CP_TEST_PA      (CPMEM + 0x30000)
+ #define ZAP_PA          (CPMEM + 0x100000)      /* ordinary RAM: pil_gpu_mem fails */
+ #define ZAP_SIZE        0x2000u
++#define CP_FENCE_PA     (CPMEM + 0x40000)       /* user submits: the last fence done */
+ #define GPU_PAS_ID      13
+ 
+ static int gmu_cb = -1;
+@@ -556,7 +558,8 @@ smmu_setup(void)
+ 	wr(CBAR(cb), (1u << 16) | (0xfu << 12) | (3u << 8) | (uint32_t)(cb + 1));
+ 	wr(c + CB_TCR2, 2 | (7u << 15) | (1u << 4));            /* 40-bit PA, SEP upstream, AS */
+ 	wr64(c + CB_TTBR0, GMEM_L1);
+-	wr(c + CB_TCR, 32 | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23));
++	/* T0SZ 25: 39-bit input, so the client windows above 4 GB (gauguin_gpu_window_alloc) translate */
++	wr(c + CB_TCR, 25 | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23));
+ 	wr(c + CB_MAIR0, 0x0000ff44);
+ 	wr(c + CB_FSR, 0xffffffff);
+ 	wr(c + CB_SCTLR, 1 | 2 | 4 | 0x20 | 0x40);              /* M TRE AFE CFRE CFIE */
+@@ -1003,6 +1006,7 @@ pm4_parity(uint32_t v)
+ }
+ 
+ static uint32_t ring_w;
++static uint32_t fence_next;             /* last user fence queued (gauguin_gpu_submit) */
+ 
+ static void
+ out(uint32_t v)
+@@ -1156,6 +1160,19 @@ cp_start(void)
+ 	wr(GR(R_CP_AHB_CNTL), 1);
+ 	wr(GR(R_RBBM_HANG_INT_CNTL), (1u << 30) | 0x3fffff);
+ 	wr(GR(R_UCHE_CLIENT_PF), (1u << 7) | 1);
++	wr(GR(0x9e00), 0x00018000);                            /* PC_DBG_ECO_CNTL: a619 prim fifo threshold */
++	wr(GR(0x500), 1);                                       /* RBBM_PERFCTR_CNTL */
++	wr(GR(0x8d0), 0);                                       /* CP_PERFCTR_CP_SEL(0): always count */
++	/*
++	 * UBWC 2.0 with highest bank bit 14 (Linux soc/qcom/ubwc_config.c for
++	 * sm7225), programmed as msm's a6xx_set_ubwc_config: hbb - 13 = 1, so
++	 * hbb_lo 1, everything else 0. The ABI's device info reports the same.
++	 */
++	wr(GR(0x8e08), 1u << 1);                                /* RB_NC_MODE_CNTL */
++	wr(GR(0xb604), 1u << 1);                                /* TPL1_NC_MODE_CNTL */
++	wr(GR(0xae02), 1u << 1);                                /* SP_NC_MODE_CNTL */
++	wr(GR(0xe01), 1u << 21);                                /* UCHE_MODE_CNTL */
++	wr(GR(0x534), 0);                                       /* RBBM_NC_MODE_CNTL: 4-channel macrotile */
+ 
+ 	/* SQE microcode: the file minus its first dword. */
+ 	if (fw_sqe.len < 8 || fw_sqe.len > 0x10000) {
+@@ -1219,6 +1236,8 @@ cp_start(void)
+ 	LOG("CP test after %d ms: rbbm 0x%x int0 0x%x hwfault 0x%x cpint 0x%x protect 0x%x cbfsr 0x%x\n",
+ 	    ms, rd(GR(R_RBBM_STATUS)), rd(GR(R_RBBM_INT_0_STATUS)), rd(GR(R_CP_HW_FAULT)),
+ 	    rd(GR(R_CP_INT_STATUS)), rd(GR(R_CP_PROTECT_STATUS)), rd(SMMU_CB(gmu_cb) + CB_FSR));
++	wr(CP_FENCE_PA, 0);
++	fence_next = 0;
+ 	LOG("CP test: mem 0x%x scratch2 0x%x -> %s\n", m, s,
+ 	    (!k && m == 0xc0dec0de && s == 0x5eed5eed) ? "OK" : "FAILED");
+ 	return (!k && m == 0xc0dec0de && s == 0x5eed5eed) ? 0 : -1;
+@@ -1291,4 +1310,394 @@ gauguin_gpu_ready(void)
+ {
+ 	return gpu_ready;
+ }
++/*
++ * ---- user GPU work: the NativeAdreno ABI (iokit/Kernel/arm/GauguinGPU.cpp) ----
++ *
++ * After ios-flame's bsd/dev/sweet_gpu.c v2 part (MIT). One GPU address space
++ * (the GMU's context bank, which stream 0 shares): the kernel's own mappings
++ * stay below 4 GB, and each client gets a 1 GB window from 4 GB up (msm's
++ * private VM for ADRENO_QUIRK_4GB_VA GPUs such as the a619 is 4-8 GB), where it
++ * picks the addresses itself. Window n has its own L2 table (L1 entry 4 + n);
++ * L3 tables come from a 2 MB arena in the low bank (0xf0200000, free between
++ * GMEM and SCRATCH) and stay once made (the next client of that window reuses
++ * them). Unmapped addresses in a window fault (no SCRATCH fallback).
++ *
++ * Buffers come from a pool of low-bank RAM the kernel does not manage
++ * (0xd0000000-0xf0000000, past removed_region and the shim/ABL areas): the
++ * clients map it write-combined, and a WC view of a managed page would be a
++ * mismatched alias of the kernel's cacheable one (flame's lesson).
++ *
++ * Submits: msm's a6xx_submit wrapping as in flame (CCU invalidates, up to 16
++ * IBs, WFI, CACHE_FLUSH_TS writing the fence to CP_FENCE_PA), polled.
++ */
++#define UWIN_BASE       0x100000000ULL
++#define UWIN_SIZE       0x40000000ULL
++#define UWIN_COUNT      4
++#define UPT_PA          0xf0200000ULL
++#define UPT_TABLES      512
++#define UPOOL_PA        0xd0000000ULL
++#define UPOOL_SIZE      0x20000000ULL
++#define UPOOL_UNIT      0x4000ULL
++#define UPOOL_FREE_MAX  1024
++#define SUBMIT_MAX      16
++#define RING_DW         (0x8000u / 4)
++#define CP_EVENT_WRITE  0x46
++#define CP_INDIRECT_BUFFER 0x3f
++
++uint64_t gauguin_gpu_pool_avail(void);
++int gauguin_gpu_pool_alloc(uint64_t bytes, uint64_t *pa);
++void gauguin_gpu_pool_free(uint64_t pa, uint64_t bytes);
++int gauguin_gpu_window_alloc(uint64_t *base, uint64_t *size);
++void gauguin_gpu_window_free(uint64_t base);
++int gauguin_gpu_map_at(uint64_t iova, const uint64_t *pages, uint32_t npages);
++void gauguin_gpu_unmap_at(uint64_t iova, uint64_t len);
++uint32_t gauguin_gpu_submit(const uint64_t *iova, const uint32_t *dwords, unsigned n, bool *busy);
++int gauguin_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns);
++uint64_t gauguin_gpu_timestamp(void);
++uint64_t gauguin_gpu_faults(void);
++
++static LCK_GRP_DECLARE(gauguin_gpu_grp, "gauguin_gpu");
++static LCK_MTX_DECLARE(gauguin_gpu_lock, &gauguin_gpu_grp);
++static LCK_MTX_DECLARE(gauguin_pool_lock, &gauguin_gpu_grp);
++
++static uint32_t win_used;
++static uint32_t upt_next;               /* arena tables handed out */
++static uint64_t faults;                 /* submits that timed out with a context fault */
++
++/* ---- pool: first fit over a sorted, merged free list, in 16 KB units ---- */
++
++static struct { uint64_t pa, size; } upool_free[UPOOL_FREE_MAX];
++static uint32_t upool_nfree;
++static uint64_t upool_used;
++static bool upool_ready;
++
++uint64_t
++gauguin_gpu_pool_avail(void)
++{
++	return UPOOL_SIZE - upool_used;
++}
++
++int
++gauguin_gpu_pool_alloc(uint64_t bytes, uint64_t *pa)
++{
++	uint64_t size = (bytes + UPOOL_UNIT - 1) & ~(UPOOL_UNIT - 1);
++	int rc = -1;
++	lck_mtx_lock(&gauguin_pool_lock);
++	if (!upool_ready) {
++		upool_free[0].pa = UPOOL_PA;
++		upool_free[0].size = UPOOL_SIZE;
++		upool_nfree = 1;
++		upool_ready = true;
++	}
++	for (uint32_t i = 0; i < upool_nfree; i++) {
++		if (upool_free[i].size >= size) {
++			*pa = upool_free[i].pa;
++			upool_free[i].pa += size;
++			upool_free[i].size -= size;
++			if (upool_free[i].size == 0) {
++				memmove(&upool_free[i], &upool_free[i + 1], (upool_nfree - i - 1) * sizeof(upool_free[0]));
++				upool_nfree--;
++			}
++			upool_used += size;
++			rc = 0;
++			break;
++		}
++	}
++	lck_mtx_unlock(&gauguin_pool_lock);
++	if (rc) {
++		LOG("pool: no %llu bytes free (%llu MB in use)\n", (unsigned long long)size,
++		    (unsigned long long)(upool_used >> 20));
++	}
++	return rc;
++}
++
++void
++gauguin_gpu_pool_free(uint64_t pa, uint64_t bytes)
++{
++	uint64_t size = (bytes + UPOOL_UNIT - 1) & ~(UPOOL_UNIT - 1);
++	uint32_t i = 0;
++	lck_mtx_lock(&gauguin_pool_lock);
++	upool_used -= size;
++	while (i < upool_nfree && upool_free[i].pa < pa) {
++		i++;
++	}
++	if (i > 0 && upool_free[i - 1].pa + upool_free[i - 1].size == pa) {
++		upool_free[i - 1].size += size;
++		if (i < upool_nfree && pa + size == upool_free[i].pa) {
++			upool_free[i - 1].size += upool_free[i].size;
++			memmove(&upool_free[i], &upool_free[i + 1], (upool_nfree - i - 1) * sizeof(upool_free[0]));
++			upool_nfree--;
++		}
++	} else if (i < upool_nfree && pa + size == upool_free[i].pa) {
++		upool_free[i].pa = pa;
++		upool_free[i].size += size;
++	} else if (upool_nfree < UPOOL_FREE_MAX) {
++		memmove(&upool_free[i + 1], &upool_free[i], (upool_nfree - i) * sizeof(upool_free[0]));
++		upool_free[i].pa = pa;
++		upool_free[i].size = size;
++		upool_nfree++;
++	} else {
++		LOG("pool: free list full, %llu bytes at 0x%llx leak\n", (unsigned long long)size,
++		    (unsigned long long)pa);
++	}
++	lck_mtx_unlock(&gauguin_pool_lock);
++}
++
++/* ---- windows and page tables ---- */
++
++int
++gauguin_gpu_window_alloc(uint64_t *base, uint64_t *size)
++{
++	lck_mtx_lock(&gauguin_gpu_lock);
++	for (unsigned n = 0; n < UWIN_COUNT; n++) {
++		if (!(win_used & (1u << n))) {
++			win_used |= 1u << n;
++			lck_mtx_unlock(&gauguin_gpu_lock);
++			*base = UWIN_BASE + n * UWIN_SIZE;
++			*size = UWIN_SIZE;
++			return 0;
++		}
++	}
++	lck_mtx_unlock(&gauguin_gpu_lock);
++	return -1;
++}
++
++void
++gauguin_gpu_window_free(uint64_t base)
++{
++	if (base < UWIN_BASE || base >= UWIN_BASE + UWIN_COUNT * UWIN_SIZE) {
++		return;
++	}
++	lck_mtx_lock(&gauguin_gpu_lock);
++	win_used &= ~(1u << ((base - UWIN_BASE) / UWIN_SIZE));
++	lck_mtx_unlock(&gauguin_gpu_lock);
++}
++
++/* A zeroed arena table, 0 when the arena is used up. */
++static uint64_t
++upt_alloc(void)
++{
++	if (upt_next >= UPT_TABLES) {
++		return 0;
++	}
++	uint64_t t = UPT_PA + 0x1000ULL * upt_next++;
++	zero32(t, 0x1000);
++	return t;
++}
++
++/* The L3 table for iova (made when `make`), 0 if none. */
++static uint64_t
++upt_l3(uint64_t iova, bool make)
++{
++	uint64_t l1e = GMEM_L1 + 8 * ((iova >> 30) & 0x1ff);
++	uint64_t l2 = ((uint64_t)rd(l1e + 4) << 32 | rd(l1e)) & 0xfffffffff000ULL;
++	if (!(rd(l1e) & 1)) {
++		if (!make || !(l2 = upt_alloc())) {
++			return 0;
++		}
++		wr64(l1e, l2 | 3);
++	}
++	uint64_t l2e = l2 + 8 * ((iova >> 21) & 0x1ff);
++	uint64_t l3 = ((uint64_t)rd(l2e + 4) << 32 | rd(l2e)) & 0xfffffffff000ULL;
++	if (!(rd(l2e) & 1)) {
++		if (!make || !(l3 = upt_alloc())) {
++			return 0;
++		}
++		wr64(l2e, l3 | 3);
++	}
++	return l3;
++}
++
++static void
++utlb_flush(void)
++{
++	uint64_t c = SMMU_CB(gmu_cb);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	wr(c + 0x618, 0);                                       /* CB_TLBIALL */
++	wr(c + 0x7f0, 0);                                       /* CB_TLBSYNC */
++	(void)wait_bit(c + 0x7f4, 1, 0, 10);                    /* CB_TLBSTATUS */
++}
++
++static bool
++in_windows(uint64_t iova, uint64_t len)
++{
++	return iova >= UWIN_BASE && len <= UWIN_COUNT * UWIN_SIZE &&
++	       iova + len <= UWIN_BASE + UWIN_COUNT * UWIN_SIZE && iova + len > iova;
++}
++
++static void
++unmap_locked(uint64_t iova, uint64_t len)
++{
++	for (uint64_t o = 0; o < len; o += 0x1000) {
++		uint64_t l3 = upt_l3(iova + o, false);
++		if (l3) {
++			wr64(l3 + 8 * (((iova + o) >> 12) & 0x1ff), 0);
++		}
++	}
++}
++
++/* 4K pages at iova (inside the caller's window), then a TLB flush. 0 = ok. */
++int
++gauguin_gpu_map_at(uint64_t iova, const uint64_t *pages, uint32_t npages)
++{
++	int rc = 0;
++	if (!gpu_ready || npages == 0 || (iova & 0xfff) || !in_windows(iova, (uint64_t)npages << 12)) {
++		return -1;
++	}
++	lck_mtx_lock(&gauguin_gpu_lock);
++	for (uint32_t i = 0; i < npages; i++) {
++		uint64_t va = iova + ((uint64_t)i << 12), l3 = upt_l3(va, true);
++		if (!l3 || (pages[i] & 0xfff) || pages[i] >> 40) {
++			LOG("map 0x%llx: %s\n", (unsigned long long)va, l3 ? "bad page" : "page-table arena full");
++			unmap_locked(iova, (uint64_t)i << 12);
++			rc = -1;
++			break;
++		}
++		wr64(l3 + 8 * ((va >> 12) & 0x1ff), pages[i] | DESC_ATTR | 3u);
++	}
++	utlb_flush();
++	lck_mtx_unlock(&gauguin_gpu_lock);
++	return rc;
++}
++
++void
++gauguin_gpu_unmap_at(uint64_t iova, uint64_t len)
++{
++	if (!gpu_ready || (iova & 0xfff) || !in_windows(iova, len)) {
++		return;
++	}
++	lck_mtx_lock(&gauguin_gpu_lock);
++	unmap_locked(iova, len);
++	utlb_flush();
++	lck_mtx_unlock(&gauguin_gpu_lock);
++}
++
++/* ---- submits and fences ---- */
++
++static uint32_t
++fence_done_value(void)
++{
++	return rd(CP_FENCE_PA);
++}
++
++static bool
++fence_done(uint32_t fence)
++{
++	return (int32_t)(fence_done_value() - fence) >= 0;
++}
++
++static uint32_t
++pkt7_hdr(uint32_t op, uint32_t cnt)
++{
++	return 0x70000000u | cnt | (pm4_parity(cnt) << 15) | ((op & 0x7f) << 16) | (pm4_parity(op) << 23);
++}
++
++/* Queue up to SUBMIT_MAX IBs: the fence, 0 if the GPU is not usable, or 0 with *busy if the ring is full. */
++uint32_t
++gauguin_gpu_submit(const uint64_t *iova, const uint32_t *dwords, unsigned nib, bool *busy)
++{
++	uint32_t dw[4 + 4 * SUBMIT_MAX + 1 + 5], n = 0, fence;
++	uint64_t fva = GVA(CP_FENCE_PA);
++	*busy = false;
++	if (!gpu_ready || nib == 0 || nib > SUBMIT_MAX) {
++		return 0;
++	}
++	lck_mtx_lock(&gauguin_gpu_lock);
++	fence = fence_next + 1;
++	dw[n++] = pkt7_hdr(CP_EVENT_WRITE, 1);
++	dw[n++] = 0x18;                                         /* PC_CCU_INVALIDATE_DEPTH */
++	dw[n++] = pkt7_hdr(CP_EVENT_WRITE, 1);
++	dw[n++] = 0x19;                                         /* PC_CCU_INVALIDATE_COLOR */
++	for (unsigned i = 0; i < nib; i++) {
++		dw[n++] = pkt7_hdr(CP_INDIRECT_BUFFER, 3);
++		dw[n++] = (uint32_t)iova[i];
++		dw[n++] = (uint32_t)(iova[i] >> 32);
++		dw[n++] = dwords[i] & 0xfffff;
++	}
++	dw[n++] = pkt7_hdr(CP_WAIT_FOR_IDLE, 0);
++	dw[n++] = pkt7_hdr(CP_EVENT_WRITE, 4);
++	dw[n++] = 0x04;                                         /* CACHE_FLUSH_TS: lands once caches are clean */
++	dw[n++] = (uint32_t)fva;
++	dw[n++] = (uint32_t)(fva >> 32);
++	dw[n++] = fence;
++	/* room in the ring: what the CP has not read yet stays intact (up to 100 ms) */
++	for (unsigned i = 0;; i++) {
++		uint32_t used = (ring_w + RING_DW - rd(GR(R_CP_RB_RPTR))) % RING_DW;
++		if (used + n + 16 < RING_DW) {
++			break;
++		}
++		if (i >= 5000) {
++			lck_mtx_unlock(&gauguin_gpu_lock);
++			*busy = true;
++			return 0;
++		}
++		delay(20);
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		out(dw[i]);
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	wr(GR(R_CP_RB_WPTR), ring_w);
++	fence_next = fence;
++	lck_mtx_unlock(&gauguin_gpu_lock);
++	return fence;
++}
++
++/* Wait up to timeout_ns (0: look once): 0 done, 1 timeout. A wait over 1 s logs the CP state once per fence. */
++int
++gauguin_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns)
++{
++	static uint32_t logged;
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++	if (!gpu_ready) {
++		return 0;
++	}
++	for (;;) {
++		if (fence_done(fence)) {
++			return 0;
++		}
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		if (ns >= timeout_ns) {
++			break;
++		}
++		delay(20);
++	}
++	if (ns >= 1000000000ULL && logged != fence) {
++		uint64_t c = SMMU_CB(gmu_cb);
++		uint32_t fsr = rd(c + CB_FSR);
++		logged = fence;
++		if (fsr & 0xc00001feu) {
++			faults++;
++		}
++		LOG("fence %u not done after %llu ms (done %u): rptr %u wptr %u rbbm 0x%x hwfault 0x%x "
++		    "cpint 0x%x protect 0x%x ib1 0x%x%08x rem 0x%x, smmu fsr 0x%x far 0x%x%08x fsynr0 0x%x\n",
++		    fence, (unsigned long long)(ns / 1000000), fence_done_value(), rd(GR(R_CP_RB_RPTR)), ring_w,
++		    rd(GR(R_RBBM_STATUS)), rd(GR(R_CP_HW_FAULT)), rd(GR(R_CP_INT_STATUS)),
++		    rd(GR(R_CP_PROTECT_STATUS)), rd(GR(0x929)), rd(GR(0x928)), rd(GR(0x92a)), fsr,
++		    rd(c + CB_FAR + 4), rd(c + CB_FAR), rd(c + CB_FSYNR0));
++		if (fsr) {
++			wr(c + CB_FSR, fsr);
++		}
++	}
++	return 1;
++}
++
++uint64_t
++gauguin_gpu_timestamp(void)
++{
++	if (!gpu_ready) {
++		return 0;
++	}
++	uint32_t hi = rd(GR(0x981)), lo = rd(GR(0x980)), hi2 = rd(GR(0x981));
++	if (hi2 != hi) {
++		lo = rd(GR(0x980));
++	}
++	return (uint64_t)hi2 << 32 | lo;
++}
++
++uint64_t
++gauguin_gpu_faults(void)
++{
++	return faults;
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/GauguinGPU.cpp b/iokit/Kernel/arm/GauguinGPU.cpp
+new file mode 100644
+index 0000000..377e3fa
+--- /dev/null
++++ b/iokit/Kernel/arm/GauguinGPU.cpp
+@@ -0,0 +1,578 @@
++/*
++ * gauguin: the Adreno 619 for user space, through the NativeAdreno ABI v1
++ * (NativeAdrenoABI.h) that Turnip's darwin backend speaks.
++ *
++ * A trimmed port of ios-flame's iokit/Kernel/arm/SweetAccelerator.cpp v2 part
++ * (https://github.com/NWylynko/ios-flame, MIT) onto bsd/dev/gauguin_gpu.c.
++ * Published as GauguinGPU (IOResources) when booted with sweetgpu=N; it is not
++ * an IOAcceleratorES yet, so Metal does not look for a plugin (a later step).
++ *
++ * IOServiceOpen type 0x4147 or 2. Struct methods, either selector = method or
++ * tunnelled as {'NTNL', method, payload} through any selector. Each connection
++ * gets a 1 GB GPU address window and picks addresses inside it. Allocated
++ * buffers come from the low-bank GPU pool (gauguin_gpu.c), write-combined for
++ * the CPU and non-cacheable for the GPU; IOConnectMapMemory64 with the
++ * BoCpuMap token maps one. Imports pin the client's own pages, whose CPU
++ * caches the client maintains itself.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <pexpert/pexpert.h>
++#include "NativeAdrenoABI.h"
++
++extern "C" {
++void proc_selfname(char *buf, int size);
++bool gauguin_gpu_ready(void);
++uint64_t gauguin_gpu_pool_avail(void);
++int gauguin_gpu_pool_alloc(uint64_t bytes, uint64_t *pa);
++void gauguin_gpu_pool_free(uint64_t pa, uint64_t bytes);
++int gauguin_gpu_window_alloc(uint64_t *base, uint64_t *size);
++void gauguin_gpu_window_free(uint64_t base);
++int gauguin_gpu_map_at(uint64_t iova, const uint64_t *pages, uint32_t npages);
++void gauguin_gpu_unmap_at(uint64_t iova, uint64_t len);
++uint32_t gauguin_gpu_submit(const uint64_t *iova, const uint32_t *dwords, unsigned n, bool *busy);
++int gauguin_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns);
++uint64_t gauguin_gpu_timestamp(void);
++uint64_t gauguin_gpu_faults(void);
++}
++
++#define GG_OPEN_TYPE    0x4147          /* the darwin backend's default */
++#define GG_OPEN_DIRECT  2
++#define GG_TUNNEL       0x4e544e4cu     /* 'NTNL' */
++#define GG_MAX_BOS      65536
++#define GG_PAGEBUF      1024            /* 4K pages per gauguin_gpu_map_at call */
++
++/* One buffer object (slot + 1 = handle = CPU-map token) */
++struct GauguinBO {
++	IOMemoryDescriptor *md;         /* NULL: free slot */
++	uint64_t bytes;                 /* 4K multiple, as asked */
++	uint64_t iova;                  /* GPU address while mapped, else 0 */
++	uint64_t pool_pa;               /* allocated: its memory in the GPU pool */
++	bool imported;                  /* the client's own pages (no CPU-map token) */
++};
++
++class GauguinGPU : public IOService {
++	OSDeclareDefaultStructors(GauguinGPU);
++
++public:
++	IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(GauguinGPU, IOService);
++
++IOService *
++GauguinGPU::probe(IOService *provider, SInt32 *score)
++{
++	uint32_t on = 0;
++	PE_parse_boot_argn("sweetgpu", &on, sizeof(on));
++	return on ? IOService::probe(provider, score) : NULL;
++}
++
++bool
++GauguinGPU::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty("model", "Adreno 619");
++	setProperty(kIOUserClientClassKey, "GauguinGPUUserClient");
++	registerService();
++	IOLog("GAUGUIN GPU: user client published (NativeAdreno ABI v1)\n");
++	return true;
++}
++
++/* ---- user client ---- */
++
++class GauguinGPUUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(GauguinGPUUserClient);
++
++	task_t fTask;
++	IOLock *fLock;
++	uint64_t fWinBase, fWinSize;
++	GauguinBO *fBO;
++	uint32_t fBOCap;
++	uint64_t *fPageBuf;
++	uint32_t fLastFence;
++	uint64_t fPoolBytes;
++	char fName[32];
++
++	IOReturn method(uint32_t m, const void *in, uint32_t inSize, void *out, uint32_t *outSize);
++	GauguinBO *find(uint64_t handle);
++	IOReturn newSlot(IOMemoryDescriptor *md, uint64_t bytes, bool imported, uint64_t *handle);
++	void boRelease(GauguinBO *bo);
++
++public:
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(GauguinGPUUserClient, IOUserClient);
++
++bool
++GauguinGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	if ((type != GG_OPEN_TYPE && type != GG_OPEN_DIRECT) || !IOUserClient::initWithTask(owningTask, securityID, type)) {
++		return false;
++	}
++	fTask = owningTask;
++	fLock = IOLockAlloc();
++	fBOCap = 256;
++	fBO = IONewZero(GauguinBO, fBOCap);
++	fPageBuf = IONew(uint64_t, GG_PAGEBUF);
++	if (fLock == NULL || fBO == NULL || fPageBuf == NULL) {
++		return false;
++	}
++	if (!gauguin_gpu_ready() || gauguin_gpu_window_alloc(&fWinBase, &fWinSize)) {
++		IOLog("GAUGUIN GPU: client refused (%s)\n", gauguin_gpu_ready() ? "no free GPU window" : "GPU not up");
++		fWinSize = 0;
++		return false;
++	}
++	proc_selfname(fName, sizeof(fName));
++	IOLog("GAUGUIN GPU: client %s, window 0x%llx + 0x%llx\n", fName, fWinBase, fWinSize);
++	return true;
++}
++
++IOReturn
++GauguinGPUUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++void
++GauguinGPUUserClient::free(void)
++{
++	/* work still queued must not run on unmapped (or reused) memory */
++	if (fLastFence != 0 && gauguin_gpu_wait_fence_ns(fLastFence, 2000000000ULL)) {
++		IOLog("GAUGUIN GPU: client %s freed with fence %u still pending\n", fName, fLastFence);
++	}
++	if (fBO != NULL) {
++		for (uint32_t i = 0; i < fBOCap; i++) {
++			boRelease(&fBO[i]);
++		}
++		IODelete(fBO, GauguinBO, fBOCap);
++		fBO = NULL;
++	}
++	if (fPageBuf != NULL) {
++		IODelete(fPageBuf, uint64_t, GG_PAGEBUF);
++		fPageBuf = NULL;
++	}
++	if (fWinSize != 0) {
++		gauguin_gpu_window_free(fWinBase);
++		fWinSize = 0;
++	}
++	if (fLock != NULL) {
++		IOLockFree(fLock);
++		fLock = NULL;
++	}
++	IOUserClient::free();
++}
++
++IOReturn
++GauguinGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
++{
++	IOLockLock(fLock);
++	IOMemoryDescriptor *md = type >= 1 && type <= fBOCap && !fBO[type - 1].imported ? fBO[type - 1].md : NULL;
++	if (md != NULL) {
++		md->retain();
++	}
++	IOLockUnlock(fLock);
++	if (md == NULL) {
++		return kIOReturnBadArgument;
++	}
++	*options = (*options & ~kIOMapCacheMask) | kIOMapWriteCombineCache;
++	*memory = md;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++GauguinGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
++{
++	const uint8_t *w = (const uint8_t *)args->structureInput;
++	uint32_t isz = w != NULL ? args->structureInputSize : 0;
++	void *o = args->structureOutputDescriptor == NULL ? args->structureOutput : NULL;
++	uint32_t osz = o != NULL ? args->structureOutputSize : 0;
++	uint32_t hdr[2] = { 0, 0 };
++	IOReturn r;
++	if (isz >= 8) {
++		memcpy(hdr, w, sizeof(hdr));
++	}
++	if (hdr[0] == GG_TUNNEL) {
++		r = method(hdr[1], isz > 8 ? w + 8 : NULL, isz - 8, o, &osz);
++	} else {
++		r = method(selector, w, isz, o, &osz);
++	}
++	if (o != NULL) {
++		args->structureOutputSize = osz;
++	}
++	return r;
++}
++
++GauguinBO *
++GauguinGPUUserClient::find(uint64_t handle)
++{
++	return handle >= 1 && handle <= fBOCap && fBO[handle - 1].md != NULL ? &fBO[handle - 1] : NULL;
++}
++
++/* With fLock held: the first free slot (the table doubles when full) */
++IOReturn
++GauguinGPUUserClient::newSlot(IOMemoryDescriptor *md, uint64_t bytes, bool imported, uint64_t *handle)
++{
++	uint32_t i = 0;
++	while (i < fBOCap && fBO[i].md != NULL) {
++		i++;
++	}
++	if (i == fBOCap) {
++		if (fBOCap >= GG_MAX_BOS) {
++			return kIOReturnNoResources;
++		}
++		GauguinBO *n = IONewZero(GauguinBO, fBOCap * 2);
++		if (n == NULL) {
++			return kIOReturnNoMemory;
++		}
++		memcpy(n, fBO, sizeof(*n) * fBOCap);
++		IODelete(fBO, GauguinBO, fBOCap);
++		fBO = n;
++		fBOCap *= 2;
++	}
++	fBO[i].md = md;
++	fBO[i].bytes = bytes;
++	fBO[i].iova = 0;
++	fBO[i].imported = imported;
++	*handle = i + 1;
++	return kIOReturnSuccess;
++}
++
++/*
++ * Pool memory a task still maps (a buffer freed before its unmap, or a client
++ * that died) waits here until IOKit drops every mapping, then goes back to the
++ * pool. Swept on every allocation.
++ */
++static IOLock *gg_zombie_lock;
++static OSArray *gg_zombies;             /* OSData {IOMemoryDescriptor *, pa} */
++
++struct gg_zombie {
++	IOMemoryDescriptor *md;
++	uint64_t pa;
++};
++
++static void
++gg_zombie_sweep(void)
++{
++	if (gg_zombie_lock == NULL) {
++		return;
++	}
++	IOLockLock(gg_zombie_lock);
++	for (unsigned i = 0; gg_zombies != NULL && i < gg_zombies->getCount();) {
++		OSData *d = OSDynamicCast(OSData, gg_zombies->getObject(i));
++		struct gg_zombie z = { NULL, 0 };
++		if (d != NULL && d->getLength() == sizeof(z)) {
++			memcpy(&z, d->getBytesNoCopy(), sizeof(z));
++		}
++		if (z.md != NULL && z.md->getRetainCount() <= 1) {
++			uint64_t len = z.md->getLength();
++			z.md->release();
++			gauguin_gpu_pool_free(z.pa, len);
++			gg_zombies->removeObject(i);
++			continue;
++		}
++		i++;
++	}
++	IOLockUnlock(gg_zombie_lock);
++}
++
++static void
++gg_pool_release(IOMemoryDescriptor *md, uint64_t pa)
++{
++	if (md->getRetainCount() <= 1) {
++		uint64_t len = md->getLength();
++		md->release();
++		gauguin_gpu_pool_free(pa, len);
++		return;
++	}
++	if (gg_zombie_lock == NULL) {
++		IOLock *l = IOLockAlloc();
++		if (!OSCompareAndSwapPtr(NULL, l, &gg_zombie_lock)) {
++			IOLockFree(l);
++		}
++	}
++	IOLockLock(gg_zombie_lock);
++	if (gg_zombies == NULL) {
++		gg_zombies = OSArray::withCapacity(16);
++	}
++	struct gg_zombie z = { md, pa };
++	OSData *d = OSData::withBytes(&z, sizeof(z));
++	if (gg_zombies != NULL && d != NULL) {
++		gg_zombies->setObject(d);
++	}
++	OSSafeReleaseNULL(d);
++	IOLockUnlock(gg_zombie_lock);
++}
++
++/* Unmap from the GPU, unwire, drop (pool memory: once no task maps it any more) */
++void
++GauguinGPUUserClient::boRelease(GauguinBO *bo)
++{
++	if (bo->md == NULL) {
++		return;
++	}
++	if (bo->iova != 0) {
++		gauguin_gpu_unmap_at(bo->iova, bo->bytes);
++	}
++	if (bo->imported) {
++		bo->md->complete();
++		bo->md->release();
++	} else {
++		fPoolBytes -= bo->md->getLength();
++		gg_pool_release(bo->md, bo->pool_pa);
++	}
++	bzero(bo, sizeof(*bo));
++}
++
++IOReturn
++GauguinGPUUserClient::method(uint32_t m, const void *in, uint32_t inSize, void *out, uint32_t *outSize)
++{
++	static uint32_t logged;
++#define GG_IN(T)        if (in == NULL || inSize != sizeof(T)) return kIOReturnBadArgument; T rqv; \
++	                memcpy(&rqv, in, sizeof(T)); const T *rq = &rqv
++#define GG_OUT(T)       if (out == NULL || *outSize < sizeof(T)) return kIOReturnBadArgument; T *rp = (T *)out; \
++	                bzero(rp, sizeof(T)); *outSize = sizeof(T)
++	if (m < 32 && !(logged & (1u << m))) {
++		logged |= 1u << m;
++		IOLog("GAUGUIN GPU: method %u first used (in %u)\n", m, inSize);
++	}
++	switch (m) {
++	case NativeAdrenoMethodQuery: {
++		GG_OUT(NativeAdrenoAbiParams);
++		rp->abi_version = NativeAdrenoAbiVersion;
++		rp->input_bits = 39;            /* the context bank's T0SZ 25 */
++		rp->output_bits = 40;           /* TCR2 PASize */
++		rp->flags = NativeAdrenoParamsHostImport;
++		rp->max_bo_bytes = 1ULL << NativeAdrenoAbiMaxBoBytesShift;
++		return kIOReturnSuccess;
++	}
++	case NativeAdrenoMethodGetDeviceInfo: {
++		GG_OUT(NativeAdrenoAbiDeviceInfo);
++		/* what gauguin_gpu.c programs: GMEM 512 KB at 0x100000, UBWC 2.0, hbb 14 (lvl 2+3 swizzle) */
++		rp->chip_id = 0x06010900;
++		rp->gmem_bytes = 0x80000;
++		rp->gmem_base = 0x100000;
++		rp->uche_trap_base = 0x1fffffffff000ULL;
++		rp->va_start = fWinBase;
++		rp->va_size = fWinSize;
++		rp->highest_bank_bit = 14;
++		rp->ubwc_swizzle = 0x6;
++		rp->macrotile_mode = 0;
++		rp->ubwc_version = 2;
++		rp->flags = NativeAdrenoDeviceClientIova;
++		return kIOReturnSuccess;
++	}
++	case NativeAdrenoMethodBoAlloc: {
++		GG_IN(NativeAdrenoAbiBoAlloc);
++		GG_OUT(NativeAdrenoAbiBoAllocReply);
++		if (rq->bytes == 0 || (rq->bytes & 4095) || rq->bytes > (1ULL << NativeAdrenoAbiMaxBoBytesShift) ||
++		    rq->align_log2 < 12 || rq->align_log2 > 24 || rq->contiguous > 1) {
++			return kIOReturnBadArgument;
++		}
++		gg_zombie_sweep();
++		uint64_t len = round_page_64(rq->bytes), pa = 0;
++		if (gauguin_gpu_pool_alloc(len, &pa)) {
++			return kIOReturnNoMemory;
++		}
++		IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)pa, len, kIODirectionInOut);
++		IOMemoryMap *km = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
++		if (km == NULL) {
++			OSSafeReleaseNULL(md);
++			gauguin_gpu_pool_free(pa, len);
++			return kIOReturnNoMemory;
++		}
++		bzero((void *)km->getVirtualAddress(), len);
++		__asm__ volatile ("dsb sy" ::: "memory");
++		km->release();
++		IOLockLock(fLock);
++		uint64_t h = 0;
++		IOReturn r = newSlot(md, rq->bytes, false, &h);
++		if (r == kIOReturnSuccess) {
++			fBO[h - 1].pool_pa = pa;
++			fPoolBytes += len;
++		}
++		IOLockUnlock(fLock);
++		if (r != kIOReturnSuccess) {
++			md->release();
++			gauguin_gpu_pool_free(pa, len);
++			return r;
++		}
++		rp->handle = h;
++		return kIOReturnSuccess;
++	}
++	case NativeAdrenoMethodBoImport: {
++		GG_IN(NativeAdrenoAbiBoImport);
++		GG_OUT(NativeAdrenoAbiBoAllocReply);
++		if (rq->address == 0 || ((rq->address | rq->bytes) & 4095) || rq->bytes == 0 ||
++		    rq->bytes > (1ULL << NativeAdrenoAbiMaxBoBytesShift)) {
++			return kIOReturnBadArgument;
++		}
++		IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(rq->address, rq->bytes, kIODirectionInOut, fTask);
++		if (md != NULL && md->prepare() != kIOReturnSuccess) {
++			md->release();  /* read-only pages: pinned for reading */
++			md = IOMemoryDescriptor::withAddressRange(rq->address, rq->bytes, kIODirectionOut, fTask);
++			if (md != NULL && md->prepare() != kIOReturnSuccess) {
++				md->release();
++				md = NULL;
++			}
++		}
++		if (md == NULL) {
++			return kIOReturnBadArgument;
++		}
++		IOLockLock(fLock);
++		uint64_t h = 0;
++		IOReturn r = newSlot(md, rq->bytes, true, &h);
++		IOLockUnlock(fLock);
++		if (r != kIOReturnSuccess) {
++			md->complete();
++			md->release();
++			return r;
++		}
++		rp->handle = h;
++		return kIOReturnSuccess;
++	}
++	case NativeAdrenoMethodBoMap: {
++		GG_IN(NativeAdrenoAbiBoMap);
++		GG_OUT(NativeAdrenoAbiBoMapReply);
++		if (!(rq->permissions & 1) || (rq->permissions & ~3u) || (rq->iova & 4095) || rq->reserved) {
++			return kIOReturnBadArgument;
++		}
++		IOLockLock(fLock);
++		GauguinBO *bo = find(rq->handle);
++		IOReturn r = kIOReturnSuccess;
++		if (bo == NULL) {
++			r = kIOReturnBadArgument;
++		} else if (bo->iova != 0) {
++			r = kIOReturnBusy;
++		} else if (rq->iova < fWinBase || rq->iova + bo->bytes > fWinBase + fWinSize || rq->iova + bo->bytes < rq->iova) {
++			r = kIOReturnBadArgument;
++		}
++		/* the pages in 4K steps (16K VM pages, any 4K-aligned import), mapped in pieces */
++		for (uint64_t off = 0; r == kIOReturnSuccess && off < bo->bytes;) {
++			uint32_t n = 0;
++			uint64_t start = off;
++			for (; n < GG_PAGEBUF && off < bo->bytes; n++, off += 4096) {
++				IOByteCount seg = 0;
++				addr64_t pa = bo->md->getPhysicalSegment(off, &seg, kIOMemoryMapperNone);
++				if (pa == 0 || (pa & 4095)) {
++					r = kIOReturnVMError;
++					break;
++				}
++				fPageBuf[n] = pa;
++			}
++			if (r == kIOReturnSuccess && gauguin_gpu_map_at(rq->iova + start, fPageBuf, n)) {
++				r = kIOReturnNoResources;
++			}
++		}
++		if (r == kIOReturnSuccess) {
++			bo->iova = rq->iova;
++			rp->iova = rq->iova;
++		} else if (bo != NULL && bo->iova == 0 && r != kIOReturnBadArgument && r != kIOReturnBusy) {
++			gauguin_gpu_unmap_at(rq->iova, bo->bytes);
++		}
++		IOLockUnlock(fLock);
++		return r;
++	}
++	case NativeAdrenoMethodBoFree: {
++		GG_IN(NativeAdrenoAbiBoFree);
++		IOLockLock(fLock);
++		GauguinBO *bo = find(rq->handle);
++		if (bo != NULL) {
++			boRelease(bo);
++		}
++		IOLockUnlock(fLock);
++		return bo != NULL ? kIOReturnSuccess : kIOReturnBadArgument;
++	}
++	case NativeAdrenoMethodBoCpuMap: {
++		GG_IN(NativeAdrenoAbiBoCpuMap);
++		GG_OUT(NativeAdrenoAbiBoCpuMapReply);
++		IOLockLock(fLock);
++		GauguinBO *bo = find(rq->handle);
++		IOReturn r = bo == NULL || bo->imported ? kIOReturnBadArgument : kIOReturnSuccess;
++		if (r == kIOReturnSuccess) {
++			rp->token = (uint32_t)rq->handle;       /* clientMemoryForType type */
++			rp->bytes = bo->md->getLength();
++		}
++		IOLockUnlock(fLock);
++		return r;
++	}
++	case NativeAdrenoMethodBoCpuUnmap:
++		return kIOReturnSuccess;        /* the mapping is the client's (IOConnectUnmapMemory64) */
++	case NativeAdrenoMethodSubmit: {
++		GG_IN(NativeAdrenoAbiSubmit);
++		GG_OUT(NativeAdrenoAbiSubmitReply);
++		if (rq->buffer_count == 0 || rq->buffer_count > NativeAdrenoAbiMaxBuffers || rq->reserved) {
++			return kIOReturnBadArgument;
++		}
++		uint64_t iova[NativeAdrenoAbiMaxBuffers];
++		uint32_t dw[NativeAdrenoAbiMaxBuffers];
++		for (uint32_t i = 0; i < rq->buffer_count; i++) {
++			const NativeAdrenoAbiSubmitBuffer *b = &rq->buffers[i];
++			if ((b->bytes & 3) || b->bytes == 0 || b->bytes / 4 > 0xfffff || b->iova < fWinBase ||
++			    b->iova + b->bytes > fWinBase + fWinSize) {
++				return kIOReturnBadArgument;
++			}
++			iova[i] = b->iova;
++			dw[i] = (uint32_t)(b->bytes / 4);
++		}
++		if (rq->wait_fence != 0 && gauguin_gpu_wait_fence_ns((uint32_t)rq->wait_fence, rq->wait_timeout_ns)) {
++			return kIOReturnTimeout;
++		}
++		bool busy = false;
++		uint32_t fence = gauguin_gpu_submit(iova, dw, rq->buffer_count, &busy);
++		if (fence == 0) {
++			return busy ? kIOReturnBusy : kIOReturnNotReady;
++		}
++		fLastFence = fence;
++		rp->fence = fence;
++		return kIOReturnSuccess;
++	}
++	case NativeAdrenoMethodWaitFence: {
++		GG_IN(NativeAdrenoAbiWaitFence);
++		return gauguin_gpu_wait_fence_ns((uint32_t)rq->fence, rq->timeout_ns) ? kIOReturnTimeout : kIOReturnSuccess;
++	}
++	case NativeAdrenoMethodGetTimestamp: {
++		GG_OUT(NativeAdrenoAbiTimestamp);
++		rp->ticks = gauguin_gpu_timestamp();
++		return kIOReturnSuccess;
++	}
++	case NativeAdrenoMethodGetStatus: {
++		GG_OUT(NativeAdrenoAbiStatus);
++		rp->faults = gauguin_gpu_faults();
++		return kIOReturnSuccess;
++	}
++	case NativeAdrenoMethodSetMetadata:
++		return kIOReturnSuccess;        /* only for dma-buf exports, which Darwin has not */
++	case NativeAdrenoMethodGetMetadata: {
++		GG_OUT(NativeAdrenoAbiMetadata);
++		return kIOReturnSuccess;        /* bytes 0 */
++	}
++	case NativeAdrenoMethodCreateQueue: {
++		GG_OUT(NativeAdrenoAbiQueueReply);
++		rp->queue = 1;                  /* one ring: every queue is queue 0 */
++		return kIOReturnSuccess;
++	}
++	case NativeAdrenoMethodCloseQueue:
++		return kIOReturnSuccess;
++	default:
++		return kIOReturnUnsupported;
++	}
++#undef GG_IN
++#undef GG_OUT
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/NativeAdrenoABI.h b/iokit/Kernel/arm/NativeAdrenoABI.h
+new file mode 100644
+index 0000000..247b19a
+--- /dev/null
++++ b/iokit/Kernel/arm/NativeAdrenoABI.h
+@@ -0,0 +1,169 @@
++/*
++ * NativeAdreno user-client ABI v1, as ios-flame carries it (iokit/Kernel/arm/SweetGPUABI.h, from UniXNU
++ * drivers/NativeAdreno/NativeAdrenoABI.h, MIT). Served by GauguinGPU.cpp.
++ */
++/* SPDX-License-Identifier: MIT */
++#ifndef NATIVE_ADRENO_ABI_H
++#define NATIVE_ADRENO_ABI_H
++#include <stdint.h>
++
++/* Versioned kernel/user-client wire ABI for the native Adreno driver. This is
++ * NOT the Metal, IOKit or Turnip ABI and it does not describe an ioctl. The
++ * IOKit service will copy exactly these fixed-size records across its external
++ * methods. All fields are little endian; both participants are ARM64. Every
++ * array is inside one fixed record so a caller cannot pass a length that
++ * disagrees with the storage. Unknown versions, methods and flags are refused
++ * rather than ignored. */
++enum {
++    NativeAdrenoAbiVersion = 1,
++    NativeAdrenoAbiMaxBuffers = 16,
++    NativeAdrenoAbiMaxBoBytesShift = 28, /* 256MiB per object */
++    NativeAdrenoMethodQuery = 1,
++    NativeAdrenoMethodBoAlloc = 2,
++    NativeAdrenoMethodBoMap = 3,
++    NativeAdrenoMethodBoFree = 4,
++    NativeAdrenoMethodSubmit = 5,
++    NativeAdrenoMethodWaitFence = 6,
++    NativeAdrenoMethodGetTimestamp = 7,
++    NativeAdrenoMethodGetStatus = 8,
++    NativeAdrenoMethodSetMetadata = 9,
++    NativeAdrenoMethodGetMetadata = 10,
++    NativeAdrenoMethodCreateQueue = 11,
++    NativeAdrenoMethodCloseQueue = 12,
++    NativeAdrenoMethodBoCpuMap = 13,
++    NativeAdrenoMethodBoCpuUnmap = 14,
++    NativeAdrenoMethodGetDeviceInfo = 15,
++    NativeAdrenoMethodBoImport = 16,
++    NativeAdrenoAbiMetadataBytes = 64,
++    NativeAdrenoAbiMaxQueues = 8
++};
++struct NativeAdrenoAbiParams {
++    uint32_t abi_version;
++    uint32_t input_bits;          /* GPU VA bits below 2^input_bits */
++    uint32_t output_bits;         /* physical address bits */
++    uint32_t flags;               /* NativeAdrenoParamsHostImport or zero */
++    uint64_t max_bo_bytes;
++};
++enum {
++    NativeAdrenoParamsHostImport = 1  /* BoImport pins the caller's own pages (an IOSurface's) as a BO */
++};
++struct NativeAdrenoAbiBoAlloc {
++    uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
++    uint32_t align_log2;          /* 12..24 */
++    uint32_t contiguous;          /* 1 requires one raw physical span */
++};
++struct NativeAdrenoAbiBoAllocReply {
++    uint64_t handle;              /* opaque to userspace, nonzero */
++};
++/* Pins [address, address + bytes) of the CALLING task and makes it a BO (reply: NativeAdrenoAbiBoAllocReply). The pages stay wired
++ * until BoFree; they keep the caller's own CPU mapping and cache mode, so the caller cleans its caches before GPU use and invalidates
++ * them after GPU writes (the GPU maps them non-cacheable). An imported BO has no CPU-map token. */
++struct NativeAdrenoAbiBoImport {
++    uint64_t address;             /* 4KiB aligned */
++    uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
++};
++struct NativeAdrenoAbiBoMap {
++    uint64_t handle;
++    uint64_t iova;                /* 4KiB aligned, inside the mounted aperture */
++    uint32_t permissions;         /* bit0 read, bit1 write; read required */
++    uint32_t writeback;           /* 0 normal non-coherent, 1 WB/WA */
++    uint32_t shareability;        /* 2 outer, 3 inner */
++    uint32_t reserved;            /* zero */
++};
++struct NativeAdrenoAbiBoMapReply {
++    uint64_t iova;
++};
++struct NativeAdrenoAbiBoFree {
++    uint64_t handle;
++};
++struct NativeAdrenoAbiSubmitBuffer {
++    uint64_t handle;
++    uint64_t iova;
++    uint64_t bytes;               /* 4-byte multiple, dword count = bytes/4 */
++};
++struct NativeAdrenoAbiSubmit {
++    uint32_t buffer_count;        /* 1..NativeAdrenoAbiMaxBuffers */
++    uint32_t reserved;            /* zero */
++    uint64_t queue;               /* open queue; 0 is created by open() */
++    uint64_t wait_fence;          /* zero or an earlier fence of this client */
++    uint64_t wait_timeout_ns;     /* used only when wait_fence is nonzero */
++    NativeAdrenoAbiSubmitBuffer buffers[NativeAdrenoAbiMaxBuffers];
++};
++struct NativeAdrenoAbiMetadata {
++    uint64_t handle;              /* object identity */
++    uint32_t bytes;               /* set: length; get: requested capacity */
++    uint32_t reserved;            /* zero */
++    char text[NativeAdrenoAbiMetadataBytes]; /* raw bytes, not NUL terminated */
++};
++struct NativeAdrenoAbiSubmitReply {
++    uint64_t fence;               /* nonzero CP timestamp value */
++};
++struct NativeAdrenoAbiWaitFence {
++    uint64_t fence;
++    uint64_t timeout_ns;          /* 0 polls once */
++};
++struct NativeAdrenoAbiTimestamp {
++    uint64_t ticks;               /* GPU always-on counter value */
++};
++struct NativeAdrenoAbiBoCpuMap {
++    uint64_t handle;
++};
++struct NativeAdrenoAbiBoCpuMapReply {
++    uint32_t token;               /* clientMemoryForType selector */
++    uint32_t reserved;            /* zero */
++    uint64_t bytes;               /* bytes the mapping covers */
++};
++struct NativeAdrenoAbiBoCpuUnmap {
++    uint64_t handle;
++    uint32_t token;               /* exactly the token returned by map */
++    uint32_t reserved;            /* zero */
++};
++struct NativeAdrenoAbiQueue {
++    uint64_t queue;               /* zero for create, an open id for close */
++};
++struct NativeAdrenoAbiQueueReply {
++    uint64_t queue;               /* nonzero id of the created queue */
++};
++struct NativeAdrenoAbiStatus {
++    uint64_t faults;              /* monotonic; change means context lost */
++    uint64_t suspends;            /* monotonic suspend/reset count */
++};
++/* Fixed facts of the mounted GPU that the Vulkan driver needs and cannot derive: all come from the board code, which takes
++ * them from the pinned sources (a6xx catalog, UBWC config, the programmed UCHE ranges), never from a guess. */
++enum {
++    NativeAdrenoDeviceClientIova = 1,     /* flags: the client chooses BO addresses (BoMap iova) */
++    NativeAdrenoDeviceCachedCoherent = 2  /* flags: unused until IO-coherent BO memory exists */
++};
++struct NativeAdrenoAbiDeviceInfo {
++    uint32_t chip_id;             /* ADRENO_CHIPID, e.g. 0x43050a01 */
++    uint32_t gmem_bytes;
++    uint64_t gmem_base;           /* UCHE GMEM window start (GPU address) */
++    uint64_t uche_trap_base;
++    uint64_t va_start;            /* first GPU address the client may map */
++    uint64_t va_size;
++    uint32_t highest_bank_bit;
++    uint32_t ubwc_swizzle;        /* bit0 level 1, bit1 level 2, bit2 level 3 */
++    uint32_t macrotile_mode;      /* 0 four channel, 1 eight channel */
++    uint32_t ubwc_version;        /* encoder version, 4 for UBWC 4.0 */
++    uint32_t flags;
++    uint32_t reserved;            /* zero */
++};
++#if defined(__cplusplus)
++static_assert(sizeof(NativeAdrenoAbiDeviceInfo) == 64, "ABI device info layout");
++static_assert(sizeof(NativeAdrenoAbiParams) == 24, "ABI params layout");
++static_assert(sizeof(NativeAdrenoAbiBoAlloc) == 16, "ABI alloc layout");
++static_assert(sizeof(NativeAdrenoAbiBoMap) == 32, "ABI map layout");
++static_assert(sizeof(NativeAdrenoAbiBoImport) == 16, "ABI import layout");
++static_assert(sizeof(NativeAdrenoAbiSubmitBuffer) == 24, "ABI buffer layout");
++static_assert(sizeof(NativeAdrenoAbiSubmit) == 416, "ABI submit layout");
++static_assert(sizeof(NativeAdrenoAbiBoCpuMap) == 8, "ABI cpu map layout");
++static_assert(sizeof(NativeAdrenoAbiBoCpuMapReply) == 16, "ABI cpu map reply layout");
++static_assert(sizeof(NativeAdrenoAbiBoCpuUnmap) == 16, "ABI cpu unmap layout");
++static_assert(sizeof(NativeAdrenoAbiQueue) == 8, "ABI queue layout");
++static_assert(sizeof(NativeAdrenoAbiQueueReply) == 8, "ABI queue reply layout");
++static_assert(sizeof(NativeAdrenoAbiMetadata) == 80, "ABI metadata layout");
++static_assert(sizeof(NativeAdrenoAbiWaitFence) == 16, "ABI wait layout");
++static_assert(sizeof(NativeAdrenoAbiTimestamp) == 8, "ABI timestamp layout");
++static_assert(sizeof(NativeAdrenoAbiStatus) == 16, "ABI status layout");
++#endif
++#endif
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 92f3e26..32c8a04 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -82,6 +82,11 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetBattery;"
+     "   },"
++    "   {"
++    "     'IOClass'         = GauguinGPU;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = GauguinGPU;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index acc9ae0..3bc498b 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -16,6 +16,7 @@ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitc
+ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
++iokit/Kernel/arm/GauguinGPU.cpp                                  optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp

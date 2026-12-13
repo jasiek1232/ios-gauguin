@@ -1,0 +1,38 @@
+name: gpu-test
+
+# tools/gpu/gputest: the Adreno 619 user client test (xnu/patches/0097), for
+# arm64 iOS 16 with the iPhoneOS SDK, ad-hoc signed. Copy it to the phone and
+# run it as root over SSH.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [gauguin]
+    paths:
+      - "tools/gpu/**"
+      - ".github/workflows/gpu-test.yml"
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          set -ex
+          mkdir -p out
+          SDK=$(xcrun -sdk iphoneos --show-sdk-path)
+          xcrun -sdk iphoneos --show-sdk-version | tee out/sdk-version.txt
+          xcrun -sdk iphoneos clang++ -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 \
+            -std=c++17 -O2 -Wall -Wextra -Werror -framework IOKit \
+            -o out/gputest tools/gpu/gputest.cpp
+          codesign -s - -f out/gputest
+          file out/gputest
+          otool -L out/gputest
+          cd out && shasum -a 256 gputest | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gputest
+          path: out
