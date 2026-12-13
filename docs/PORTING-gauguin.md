@@ -218,5 +218,17 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
    - 2 MB `ml_io_map` windows (flame's size) panicked in `kmem_alloc` (KERN_NO_SPACE) at this point of the boot:
      64 KB windows.
    - rptr == wptr means fetched, not executed: wait for the CP's writes (the shim's screen output hid this).
-15. **Next:** GPU memory management and command submission for user space (flame's SweetAccelerator user client,
-   0096/0097/0115 there), then Turnip + metal2vulkan; display power, battery; later DVFS/thermal policy.
+15. **GPU command submission for user space (2026-12-13, patch 0097).** `GauguinGPU` (IOResources, `sweetgpu=N`)
+   serves the NativeAdreno ABI v1 that Turnip's darwin backend speaks (IOServiceOpen type 0x4147 or 2, a trimmed port
+   of flame's SweetAccelerator v2 client). The GMU/GPU context bank is 39-bit now (T0SZ 25); each client gets a 1 GB
+   window from 4 GB up (msm's 4GB_VA range for the a619), L3 tables from a 2 MB arena at 0xf0200000; buffers come
+   from unmanaged low-bank RAM 0xd0000000-0xf0000000 (write-combined for the CPU). Submits use flame's wrapping with a
+   CACHE_FLUSH_TS fence at CPMEM+0x40000; UBWC 2.0 / hbb 14 as msm programs it for sm7225. Device info: chip
+   0x06010900, GMEM 512 KB at 0x100000.
+   - **Result:** `tools/gpu/gputest` (workflow gpu-test) over SSH: CPU read-back through two WC mappings (at once and
+     200 ms later), GPU CP_MEM_WRITE into a buffer (fence in 85 us), 2000 submits through the wrapping ring (10 us
+     each, all values right), the always-on timestamp, buffer free, repeat runs reusing the window, and a
+     CP_MEM_WRITE into an imported malloc'd buffer (`gputest import`, EL0 dc civac works): ALL PASS, faults 0.
+   - Not yet: hang/fault recovery (a stuck fence only logs the CP and SMMU state), CP_PROTECT registers.
+16. **Next:** Turnip for the A619 (Mesa's darwin backend from flame) + a Vulkan smoke test, then metal2vulkan
+   (IOAcceleratorES / Metal plugin); GPU recovery and CP_PROTECT; display power, battery; later DVFS/thermal policy.
