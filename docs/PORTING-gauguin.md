@@ -187,4 +187,26 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
    bash busy-loop timings (A77 2208 MHz, A55 1804 MHz): 1 job 6.0 s (0092) -> 4.5 s (0093) -> **1.1 s** (0094);
    2 jobs 6.7 -> 1.2 s; 6 jobs 4.4 -> 2.8 s; 8 jobs ~4.2 s unchanged.
    Boot-args now: `cpus=8 ... sweetcpufreq=1 sweetfast=0xc0` (image `shim/out/shim-boot-fast94.img`).
-13. **Next:** display power, battery; later DVFS/thermal policy instead of fixed max clocks.
+13. **Adreno 619 up to the command processor, in the shim (2026-12-13, probes 4a-5i, `PROBE=gpu GPU_ATOS=1`).**
+   Bare-metal bring-up in `shim/gpuprobe.c`, with no Linux and no adb (MIUI cannot boot: userdata is iOS). The probe
+   reports by PSCI SYSTEM_OFF (ok) or SYSTEM_RESET (fail), and the screen keeps its last frame when the chip dies.
+   Firmware is the phone's own (`a619_gmu.bin`, `a630_sqe.fw`, `a615_zap.mdt/.b02` from the vendor dump), embedded
+   at build time only. What it took:
+   - **GPU SMMU** (0x3d40000, 5 SMRs): SMR writes only stick in the stock probe's order (0x7fff, 0x7fff<<16, ID,
+     then ID|VALID); mask bits are not implemented (a mask write is dropped). TCR2 needs SEP_UPSTREAM (7<<15) and
+     AS. S2CR bypass is refused (reads back as fault). The secure GPU stream 2 cannot be routed (S2CR stays 000200ff).
+   - **GMU** streams 4 *and* 5 (stock DT gmu_user/gmu_kernel), one SMR each: with only 4 matched, the GMU's first
+     memory read killed the whole chip. GMU buffers at 0x6000xxxx (0xE0000000+ is the Cortex-M3 system region).
+   - **HFI** (legacy, `gpu-quirk-hfi-use-reg`): queue messages are not padded to 4 dwords; the firmware's reader
+     (0x2500) advances by the exact size and hits `bkpt #0` on a pad. Then all HFI messages ack (fw 1.11), DCVS and
+     OOB GPU_SET ack, CP_SCRATCH reads back.
+   - **CP**: GPU stream 0 shares the GMU context bank; CP buffers in one 2 MB block at GPU VA 0x60200000. Minimal
+     mainline a6xx init registers, SQE microcode (file minus its first dword), 32 KB ring (NO_UPDATE), SQE_CNTL=1,
+     CP_ME_INIT consumed at once.
+   - **Zap** (PAS 13) via SCM PIL calls (SMCCC SMC64 std, owner SIP): `is_supported` says 0 but is not needed;
+     `init_image` with the whole .mdt; `mem_setup` must point at ordinary normal-world RAM (the DT's
+     `pil_gpu_mem` 0x8b715400 fails with rc 0xffcfffba; the stock zap node has no memory-region), size = image span
+     0x1000; copy .b02; `auth_and_reset` rc 0. Then CP_SET_SECURE_MODE 0 drops SECVID_TRUST_CNTL to 0.
+   - **Result (5i):** CP_MEM_WRITE wrote 0xc0dec0de to memory and a PKT4 wrote 0x5eed5eed to CP_SCRATCH2, no faults.
+14. **Next:** GPU in the kernel (port the Pixel 4 flame GPU patches with the sequence above), Turnip + metal2vulkan;
+   display power, battery; later DVFS/thermal policy instead of fixed max clocks.
