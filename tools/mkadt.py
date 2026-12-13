@@ -3,7 +3,7 @@
 
 Only what the early boot path actually reads (see NOTES.md); every MMIO
 address comes from the device's live FDT. Usage:
-  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--device sweet|gauguin] [--touch-fw FW.bin]
+  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--device sweet|gauguin] [--touch-fw FW.bin] [--gpu-fw DIR]
 """
 import hashlib, os, struct, sys
 
@@ -271,7 +271,7 @@ def build(seed=None, qemu=False, highmem=False):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram] + product + ([] if qemu else [ufs]) + touch_fw_node(ph))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram] + product + ([] if qemu else [ufs]) + touch_fw_node(ph) + gpu_fw_node(ph))
 
 
 TOUCH_FW = None     # --touch-fw FILE
@@ -293,6 +293,27 @@ def touch_fw_node(ph):
     ])]
 
 
+GPU_FW = None       # --gpu-fw DIR
+
+
+def gpu_fw_node(ph):
+    """gauguin: bsd/dev/gauguin_gpu.c (patch 0096) loads the Adreno 619 GMU
+    firmware, the SQE microcode and the zap shader (via the secure world) from
+    here. The blobs are the phone's own (vendor partition: a619_gmu.bin,
+    a630_sqe.fw, a615_zap.mdt/.b02); they only ever go into a local ADT."""
+    if not GPU_FW:
+        return []
+    files = [('gmu', 'a619_gmu.bin', 0x8000), ('sqe', 'a630_sqe.fw', 0x10000),
+             ('zap-mdt', 'a615_zap.mdt', 0x10000), ('zap-b02', 'a615_zap.b02', 0x2000)]
+    props = [ph(), ('compatible', cstr('qcom,adreno-619'))]
+    for prop, name, limit in files:
+        data = open(os.path.join(GPU_FW, name), 'rb').read()
+        if not 0 < len(data) <= limit or (prop == 'gmu' and len(data) % 4):
+            raise SystemExit(f'{name}: unexpected size {len(data)}')
+        props.append((prop, data))
+    return [node('gauguin-gpu', props)]
+
+
 if __name__ == '__main__':
     if '--device' in sys.argv:
         DEVICE = sys.argv[sys.argv.index('--device') + 1]
@@ -300,6 +321,8 @@ if __name__ == '__main__':
             raise SystemExit(f'unknown --device {DEVICE} ({", ".join(DEVICES)})')
     if '--touch-fw' in sys.argv:
         TOUCH_FW = sys.argv[sys.argv.index('--touch-fw') + 1]
+    if '--gpu-fw' in sys.argv:
+        GPU_FW = sys.argv[sys.argv.index('--gpu-fw') + 1]
     root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)

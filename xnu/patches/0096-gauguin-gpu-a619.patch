@@ -1,0 +1,1312 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 7021ee5..33b16c4 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -109,6 +109,7 @@ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/gauguin_touch.c			standard
++bsd/dev/gauguin_gpu.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+diff --git a/bsd/dev/gauguin_gpu.c b/bsd/dev/gauguin_gpu.c
+new file mode 100644
+index 0000000..92ead7d
+--- /dev/null
++++ b/bsd/dev/gauguin_gpu.c
+@@ -0,0 +1,1274 @@
++/*
++ * gauguin: Adreno 619 (SM7225 lagoon) bring-up in the kernel, up to a
++ * running command processor (CP).
++ *
++ * This is the sequence proven bare-metal in the shim (shim/gpuprobe.c,
++ * probes 4a-5i, docs/PORTING-gauguin.md step 13), structured after ios-flame's
++ * bsd/dev/sweet_gpu.c (Adreno 640, https://github.com/NWylynko/ios-flame, MIT):
++ *
++ *   GCC/GPUCC clocks and the CX GDSC; an RPMh bus vote (MC0/SH0/ACV);
++ *   GPU SMMU (0x3d40000): GMU streams 4 and 5 into one context bank;
++ *   RSCC/PDC tables, GMU firmware into ITCM, legacy GMU cold boot;
++ *   legacy HFI v1 (unpadded messages): init, perf table, bw table;
++ *   DCVS vote and OOB GPU_SET (GX rail on);
++ *   GPU stream 0 into the same context bank, CP init registers, SQE microcode,
++ *   ring, CP_ME_INIT, zap shader (PAS 13) through the secure world,
++ *   CP_SET_SECURE_MODE 0, then a CP_MEM_WRITE and a CP register write as proof.
++ *
++ * All GMU/GPU memory lives in the low DRAM bank at 0xf0000000-0xf0a00000,
++ * the shim's addresses: the kernel only manages the high bank (mkadt.py
++ * --highmem), so nothing else uses it. It is mapped as device memory and
++ * accessed in 32-bit words: no cache maintenance.
++ *
++ * Firmware (the phone's own a619_gmu.bin, a630_sqe.fw, a615_zap.mdt/.b02)
++ * comes from the ADT node /gauguin-gpu (tools/mkadt.py --gpu-fw DIR), only
++ * in a local ADT. Off unless booted with sweetgpu=N: start N seconds after
++ * this init (so USB/SSH and the live log are up first). Results are logged
++ * ("GAUGUIN GPU:") and published as IORegistry-free globals for later patches.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t thread_terminate(thread_t);
++void gauguin_gpu_init(void);
++bool gauguin_gpu_ready(void);
++
++#define LOG(...)        printf("GAUGUIN GPU: " __VA_ARGS__)
++
++/* ---- register and memory access (2 MB device windows) ---- */
++
++#define WIN             0x200000ULL
++#define NWIN            24
++
++static struct {
++	vm_offset_t va;
++	uint64_t pa;
++} win[NWIN];
++
++static volatile uint32_t *
++io(uint64_t pa)
++{
++	uint64_t w = pa & ~(WIN - 1);
++	for (unsigned i = 0; i < NWIN; i++) {
++		if (win[i].va && win[i].pa == w) {
++			return (volatile uint32_t *)(win[i].va + (pa - w));
++		}
++		if (!win[i].va) {
++			win[i].va = ml_io_map((vm_offset_t)w, WIN);
++			win[i].pa = w;
++			if (!win[i].va) {
++				panic("gauguin_gpu: cannot map 0x%llx", (unsigned long long)w);
++			}
++			return (volatile uint32_t *)(win[i].va + (pa - w));
++		}
++	}
++	panic("gauguin_gpu: out of windows at 0x%llx", (unsigned long long)pa);
++}
++
++static uint32_t
++rd(uint64_t pa)
++{
++	uint32_t v = *io(pa);
++	__asm__ volatile ("dsb ld" ::: "memory");
++	return v;
++}
++
++static void
++wr(uint64_t pa, uint32_t v)
++{
++	volatile uint32_t *p = io(pa);
++	__asm__ volatile ("dsb st" ::: "memory");
++	*p = v;
++}
++
++static void
++wr64(uint64_t pa, uint64_t v)
++{
++	wr(pa, (uint32_t)v);
++	wr(pa + 4, (uint32_t)(v >> 32));
++}
++
++static void
++spin_ms(unsigned ms)
++{
++	delay((int)ms * 1000);
++}
++
++static int sleep_chan;
++
++static void
++sleep_ms(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static int
++wait_bit(uint64_t reg, uint32_t mask, int set, unsigned ms)
++{
++	for (unsigned i = 0; i <= ms; i++) {
++		if (!!(rd(reg) & mask) == set) {
++			return 0;
++		}
++		spin_ms(1);
++	}
++	return -1;
++}
++
++static void
++zero32(uint64_t pa, uint64_t size)
++{
++	for (uint64_t o = 0; o < size; o += 4) {
++		wr(pa + o, 0);
++	}
++}
++
++static void
++copy32(uint64_t dst, const uint8_t *src, uint32_t bytes)
++{
++	for (uint32_t o = 0; o < bytes; o += 4) {
++		uint32_t v = 0;
++		for (uint32_t k = 0; k < 4 && o + k < bytes; k++) {
++			v |= (uint32_t)src[o + k] << (8 * k);
++		}
++		wr(dst + o, v);
++	}
++}
++
++/* ---- firmware from the ADT ---- */
++
++static struct fw {
++	const char *prop;
++	const uint8_t *data;
++	uint32_t len;
++} fw_gmu = { .prop = "gmu" }, fw_sqe = { .prop = "sqe" },
++  fw_mdt = { .prop = "zap-mdt" }, fw_b02 = { .prop = "zap-b02" };
++
++static int
++fw_get(DTEntry node, struct fw *f)
++{
++	void const *data;
++	unsigned int size;
++	if (SecureDTGetProperty(node, f->prop, &data, &size) != kSuccess || !size) {
++		LOG("no \"%s\" in /gauguin-gpu (mkadt.py --gpu-fw)\n", f->prop);
++		return -1;
++	}
++	f->data = data;
++	f->len = size;
++	return 0;
++}
++
++/* ---- addresses (stock DT; offsets as in the shim) ---- */
++
++#define GCC             0x00100000ULL
++#define GPUCC           0x03d90000ULL
++#define GPU             0x03d00000ULL
++#define GR(o)           (GPU + 4ULL * (o))
++#define SMMU            0x03d40000ULL
++#define CMDDB           0x80860000ULL
++#define RSC_TCS         (0x18220000ULL + 0xd00)  /* apps RSC, HLOS DRV 2 */
++
++#define GCC_GPU_CFG_AHB         0x45004
++#define GCC_DDRSS_GPU_AXI       0x2d038
++#define GCC_GPU_MEMNOC_GFX      0x4500c
++#define GCC_GPU_SNOC_DVM_GFX    0x45014
++#define GPUCC_CX_GDSCR          0x106c
++#define GPUCC_GX_GDSCR          0x100c
++#define GPUCC_GMU_RCG           0x1120
++#define GPUCC_AHB               0x1078
++#define GPUCC_CXO               0x109c
++#define GPUCC_CX_GMU            0x1098
++
++#define GMU_ITCM        0x1b400
++#define GMU_INIT_RESULT 0x1f81c
++#define GMU_GENERAL_7   0x1f9cc
++#define GMU_SYSRESET    0x1f800
++#define GMU_BOOT_CFG    0x1f801
++#define GMU_CM3_CFG     0x1f82d
++#define GMU_PWRCOL_CTRL 0x1f8c0
++#define GMU_RPMH_CTRL   0x1f8e8
++#define GMU_CP_MSG      0x1f900
++#define GMU_CP_RESP     0x1f901
++#define GMU_HFI_CTRL    0x1f980
++#define GMU_SFR_ADDR    0x1f982
++#define GMU_QTBL_INFO   0x1f984
++#define GMU_QTBL_ADDR   0x1f985
++#define GMU_HFI_CTRL_INIT 0x1f986
++#define GMU_SYS_BUS     0x1f40f
++#define GMU_ICACHE_CFG  0x1f400
++#define GMU_DCACHE_CFG  0x1f401
++#define GMU_FENCE0      0x23b11
++#define GMU_H2G_SET     0x1f994
++#define GMU_G2H_INFO    0x1f992
++#define GMU_G2H_CLR     0x1f991
++#define GMU_DCVS_ACK    0x1cbfc
++#define GMU_DCVS_PERF   0x1cbfd
++#define GMU_DCVS_BW     0x1cbfe
++#define GMU_BOOT_SLUMBER 0x1cbf8
++#define GMU_GX_VOTE_IDX 0x1cbf9
++#define GMU_MX_VOTE_IDX 0x1cbfa
++#define GMU_SPTPRAC_CTL 0x1a881
++#define GMU_SPTPRAC_ST  0x1f8d0
++#define A619_GMU_CHIPID 0x06019000
++
++#define SMR(n)          (SMMU + 0x800 + 4 * (n))
++#define S2CR(n)         (SMMU + 0xc00 + 4 * (n))
++#define CBAR(n)         (SMMU + 0x1000 + 4 * (n))
++#define CBA2R(n)        (SMMU + 0x1800 + 4 * (n))
++#define SMMU_CB(n)      (SMMU + 0x8000 + 0x1000ULL * (n))
++#define CB_SCTLR        0x00
++#define CB_TCR2         0x10
++#define CB_TTBR0        0x20
++#define CB_TCR          0x30
++#define CB_MAIR0        0x38
++#define CB_FSR          0x58
++#define CB_FAR          0x60
++#define CB_FSYNR0       0x68
++#define GMU_SID         4               /* stock DT: gmu_user 4, gmu_kernel 5 */
++
++#define RSCC            (0x03d6a000ULL + 0x23000)
++#define RSCC_REG(o)     (RSCC + 4ULL * (o))
++#define PDC             0x0b290000ULL
++#define PDC_REG(o)      (PDC + 4ULL * (o))
++#define PDC_SEQ         0x0b490000ULL
++#define PDC_ADDR_OFF    0x300a0
++
++/* Memory (low bank, see the top comment). */
++#define GMEM            0xf0000000ULL
++#define GMEM_SIZE       0x200000ULL
++#define GMEM_L1         (GMEM + 0x0000)
++#define GMEM_L2_1       (GMEM + 0x2000)         /* VA 0x40000000-0x7fffffff */
++#define GMEM_L3_6       (GMEM + 0x4000)         /* VA 0x60000000-0x601fffff */
++#define GMEM_L2_0       (GMEM + 0x6000)         /* VA 0x00000000-0x3fffffff */
++#define GMEM_L3_0       (GMEM + 0x8000)         /* VA 0x00000000-0x001fffff */
++#define GMEM_L2_3       (GMEM + 0xa000)         /* VA 0xc0000000-0xffffffff */
++#define GMEM_L3_F0      (GMEM + 0xc000)
++#define GMEM_L2_2       (GMEM + 0xe000)         /* VA 0x80000000-0xbfffffff */
++#define GMEM_DUMMY      (GMEM + 0x90000)
++#define GMEM_LOG        (GMEM + 0x91000)
++#define GMEM_HFI        (GMEM + 0x95000)
++#define GMEM_DEBUG      (GMEM + 0xa0000)
++#define GMEM_ICACHE     (GMEM + 0x100000)
++#define GMEM_DCACHE     (GMEM + 0x140000)
++#define SCRATCH         0xf0400000ULL           /* every unmapped GMU VA lands here */
++#define CPMEM           0xf0800000ULL           /* CP buffers, GPU VA 0x60200000 */
++#define DESC_ATTR       ((1u << 10) | (3u << 8) | (1u << 6))
++
++#define VA_ICACHE       0x00004000u
++#define VA_DCACHE       0x00044000u
++#define CACHE_SIZE      0x3c000u
++#define VA_DUMMY        0x60000000u
++#define VA_LOG          0x60001000u
++#define VA_HFI          0x60005000u
++#define VA_DEBUG        0x60010000u
++#define VA_CP           0x60200000u
++
++#define QHDR(q)         (GMEM_HFI + 24 + 48 * (q))
++#define QDATA(q)        (GMEM_HFI + 0x1000 * ((q) + 1))
++#define QSIZE           (0x1000 / 4)
++
++#define GVA(pa)         ((uint64_t)VA_CP + ((pa) - CPMEM))
++#define CP_SQE_PA       (CPMEM + 0x00000)
++#define CP_RING_PA      (CPMEM + 0x10000)       /* 32 KB */
++#define CP_META_PA      (CPMEM + 0x20000)       /* zap .mdt */
++#define CP_TEST_PA      (CPMEM + 0x30000)
++#define ZAP_PA          (CPMEM + 0x100000)      /* ordinary RAM: pil_gpu_mem fails */
++#define ZAP_SIZE        0x2000u
++#define GPU_PAS_ID      13
++
++static int gmu_cb = -1;
++static volatile bool gpu_ready;
++
++/* ---- clocks and power ---- */
++
++static int
++branch_on(const char *name, uint64_t reg)
++{
++	wr(reg, rd(reg) | 1);
++	int rc = wait_bit(reg, 1u << 31, 0, 10);
++	if (rc) {
++		LOG("%s still halted (cbcr 0x%x)\n", name, rd(reg));
++	}
++	return rc;
++}
++
++static uint32_t
++rd16(uint64_t pa)
++{
++	return (rd(pa & ~3ULL) >> (8 * (pa & 2))) & 0xffff;
++}
++
++/* cmd-db: address of an RPMh resource (name up to 8 chars, as two LE words), aux data. */
++static uint32_t
++cmddb_entry(uint32_t id0, uint32_t id1, uint64_t *aux, uint32_t *auxlen)
++{
++	uint64_t data = CMDDB + 144;
++	for (int slv = 0; slv < 8; slv++) {
++		uint64_t h = CMDDB + 8 + 16 * slv;
++		uint32_t hoff = rd16(h + 2), doff = rd16(h + 4), cnt = rd16(h + 6);
++		for (uint32_t e = 0; e < cnt && e < 512; e++) {
++			uint64_t ent = data + hoff + 24 * e;
++			if (rd(ent) != id0 || rd(ent + 4) != id1) {
++				continue;
++			}
++			uint32_t w5 = rd(ent + 20);
++			if (aux) {
++				*aux = data + doff + (w5 >> 16);
++				*auxlen = w5 & 0xffff;
++			}
++			return rd(ent + 16);
++		}
++	}
++	return 0;
++}
++
++/*
++ * The GPU's path to DDR (Linux gfx-mem: MC0 + SH0 + ACV), level 6 of the
++ * a619 bw table, active-only through one idle active TCS of the apps RSC.
++ */
++static int
++bus_vote(void)
++{
++	uint32_t addr[3] = { cmddb_entry(0x0030434d, 0, NULL, NULL),     /* MC0 */
++		             cmddb_entry(0x00304853, 0, NULL, NULL),     /* SH0 */
++		             cmddb_entry(0x00564341, 0, NULL, NULL) };   /* ACV */
++	static const uint32_t data[3] = { 0x600014c3, 0x600005d4, 0x60000008 };
++	if (!addr[0] || !addr[1] || !addr[2]) {
++		LOG("bw vote: cmd-db lookup failed (%x %x %x)\n", addr[0], addr[1], addr[2]);
++		return -1;
++	}
++	int t;
++	for (t = 0; t < 2; t++) {
++		uint64_t b = RSC_TCS + 0x2a0 * t;
++		if (rd(b + 0x18) && !rd(b + 0x14) && !rd(b + 0x1c) && !rd(b + 0x10) &&
++		    !(rd(RSC_TCS + 0x04) & (1u << t))) {
++			break;
++		}
++	}
++	if (t == 2) {
++		LOG("bw vote: no idle active TCS\n");
++		return -1;
++	}
++	uint64_t tb = RSC_TCS + 0x2a0 * t;
++	for (int n = 0; n < 3; n++) {
++		wr(tb + 0x30 + 0x14 * n, (1u << 16) | (1u << 8) | 8);
++		wr(tb + 0x34 + 0x14 * n, addr[n]);
++		wr(tb + 0x38 + 0x14 * n, data[n]);
++	}
++	wr(tb + 0x10, 7);
++	wr(tb + 0x1c, 7);
++	uint32_t ctl = rd(tb + 0x14);
++	ctl &= ~(1u << 24); wr(tb + 0x14, ctl);
++	ctl &= ~(1u << 16); wr(tb + 0x14, ctl);
++	ctl |= 1u << 16;    wr(tb + 0x14, ctl);
++	ctl |= 1u << 24;    wr(tb + 0x14, ctl);
++	int to = wait_bit(RSC_TCS + 0x04, 1u << t, 1, 100);
++	wr(RSC_TCS + 0x08, 1u << t);
++	wr(tb + 0x14, ctl & ~(1u << 24));
++	wr(tb + 0x14, 0);
++	wr(tb + 0x1c, 0);
++	wr(tb + 0x10, 0);
++	LOG("bw vote MC0/SH0/ACV via TCS%d: %s, memnoc 0x%x\n", t, to ? "TIMEOUT" : "done",
++	    rd(GCC + GCC_GPU_MEMNOC_GFX));
++	return to;
++}
++
++static int
++power_cx(void)
++{
++	branch_on("gcc gpu_cfg_ahb", GCC + GCC_GPU_CFG_AHB);
++	branch_on("gcc ddrss_gpu_axi", GCC + GCC_DDRSS_GPU_AXI);
++	wr(GCC + GCC_GPU_MEMNOC_GFX, rd(GCC + GCC_GPU_MEMNOC_GFX) | 1);
++	wr(GCC + GCC_GPU_SNOC_DVM_GFX, rd(GCC + GCC_GPU_SNOC_DVM_GFX) | 1);
++
++	/* The bootloader leaves CX on with the GBIF halted: power-cycle the CX GDSC. */
++	uint64_t gdsc = GPUCC + GPUCC_CX_GDSCR;
++	wr(gdsc, rd(gdsc) | 1u);
++	(void)wait_bit(gdsc, 1u << 31, 0, 100);
++	spin_ms(5);
++	wr(gdsc, rd(gdsc) & ~1u);
++	if (wait_bit(gdsc, 1u << 31, 1, 100)) {
++		LOG("CX GDSC does not come on (0x%x)\n", rd(gdsc));
++		return -1;
++	}
++
++	/* gmu_clk_src 200 MHz: GPLL0 main div (300 MHz) / 1.5. */
++	wr(GCC + 0x52008, rd(GCC + 0x52008) | (1u << 7) | (1u << 8));
++	spin_ms(1);
++	uint64_t rcg = GPUCC + GPUCC_GMU_RCG;
++	wr(rcg + 4, (rd(rcg + 4) & ~0x71fu) | (6u << 8) | 2u);
++	wr(rcg, rd(rcg) | 1u);
++	if (wait_bit(rcg, 1, 0, 10)) {
++		LOG("gmu rcg update timeout\n");
++	}
++	branch_on("gpucc ahb", GPUCC + GPUCC_AHB);
++	branch_on("gpucc cxo", GPUCC + GPUCC_CXO);
++	if (branch_on("gpucc cx_gmu", GPUCC + GPUCC_CX_GMU)) {
++		return -1;
++	}
++	(void)bus_vote();
++	wr(GCC + GCC_GPU_MEMNOC_GFX, rd(GCC + GCC_GPU_MEMNOC_GFX) | 1);
++	wr(GCC + GCC_GPU_SNOC_DVM_GFX, rd(GCC + GCC_GPU_SNOC_DVM_GFX) | 1);
++	spin_ms(5);
++	LOG("CX on: gdsc 0x%x memnoc 0x%x snoc 0x%x\n", rd(gdsc), rd(GCC + GCC_GPU_MEMNOC_GFX),
++	    rd(GCC + GCC_GPU_SNOC_DVM_GFX));
++	return 0;
++}
++
++/* ---- GPU SMMU ---- */
++
++static void
++map_pages(uint64_t l3, uint32_t va, uint64_t pa, uint32_t size)
++{
++	for (uint32_t o = 0; o < size; o += 0x1000) {
++		uint32_t idx = ((va + o) >> 12) & 0x1ff;
++		wr64(l3 + 8 * idx, (pa + o) | DESC_ATTR | 3u);
++	}
++}
++
++static void
++fill_l2_blocks(uint64_t l2)
++{
++	for (int i = 0; i < 512; i++) {
++		wr64(l2 + 8 * i, SCRATCH | DESC_ATTR | 1u);
++	}
++}
++
++static void
++fill_l3_scratch(uint64_t l3)
++{
++	for (int i = 0; i < 512; i++) {
++		wr64(l3 + 8 * i, (SCRATCH + 0x1000ULL * i) | DESC_ATTR | 3u);
++	}
++}
++
++/* SMR writes only stick in the stock driver's probe order (shim 4m, 4z). */
++static int
++smr_program(int i, uint32_t sid, int cb)
++{
++	wr(SMR(i), 0x7fff);
++	(void)rd(SMR(i));
++	wr(SMR(i), 0x7fffu << 16);
++	(void)rd(SMR(i));
++	wr(SMR(i), sid);
++	(void)rd(SMR(i));
++	wr(SMR(i), (1u << 31) | sid);
++	(void)rd(SMR(i));
++	wr(S2CR(i), (uint32_t)cb);
++	return (rd(SMR(i)) >> 31) && rd(S2CR(i)) == (uint32_t)cb;
++}
++
++static int
++smr_free(int from)
++{
++	for (int i = from; i < 5; i++) {
++		if (!(rd(SMR(i)) >> 31)) {
++			return i;
++		}
++	}
++	return -1;
++}
++
++static int
++smmu_setup(void)
++{
++	/* This phone's driver halts the micro-MMU and writes the impl-defs first. */
++	static const uint32_t impl[][2] = {
++		{ 0x6000, 0x2378 }, { 0x6060, 0x1055 }, { 0x678c, 0x08 },
++		{ 0x6794, 0x28 }, { 0x6800, 0x06 }, { 0x6900, 0x3ff },
++		{ 0x6924, 0x204 }, { 0x6928, 0x11000 }, { 0x6930, 0x800 },
++		{ 0x6960, 0xffffffff }, { 0x6b64, 0x1a5551 }, { 0x6b68, 0x9a82a382 },
++	};
++	uint64_t mmc = SMMU + 0x6000;
++	wr(mmc, rd(mmc) | (1u << 2));
++	(void)wait_bit(mmc, 1u << 3, 1, 10);
++	for (unsigned i = 0; i < sizeof(impl) / sizeof(impl[0]); i++) {
++		wr(SMMU + impl[i][0], impl[i][1]);
++	}
++	wr(mmc, rd(mmc) & ~(1u << 2));
++
++	uint32_t used_cb = 0;
++	for (int i = 0; i < 5; i++) {
++		uint32_t m = rd(SMR(i)), c = rd(S2CR(i));
++		if ((m >> 31) && ((c >> 16) & 3) == 0) {
++			used_cb |= 1u << (c & 0xff);
++		}
++	}
++	int cb = -1;
++	for (int i = 0; i < 5 && cb < 0; i++) {
++		if (!(used_cb & (1u << i)) && !(rd(SMMU_CB(i) + CB_SCTLR) & 1)) {
++			cb = i;
++		}
++	}
++	int s1 = smr_free(0), s2 = s1 < 0 ? -1 : smr_free(s1 + 1);
++	if (cb < 0 || s2 < 0) {
++		LOG("smmu: no free context bank/SMRs (cb %d smr %d/%d)\n", cb, s1, s2);
++		return -1;
++	}
++	/* GMU streams 4 and 5, one SMR each (mask bits are not implemented). */
++	if (!smr_program(s1, GMU_SID, cb) || !smr_program(s2, GMU_SID + 1, cb)) {
++		LOG("smmu: SMRs not VALID (0x%x 0x%x)\n", rd(SMR(s1)), rd(SMR(s2)));
++		return -1;
++	}
++
++	/* Whole 4 GB GMU space mapped: anything not mapped for real hits SCRATCH. */
++	zero32(GMEM, GMEM_SIZE);
++	fill_l2_blocks(GMEM_L2_0);
++	fill_l2_blocks(GMEM_L2_1);
++	fill_l2_blocks(GMEM_L2_2);
++	fill_l2_blocks(GMEM_L2_3);
++	fill_l3_scratch(GMEM_L3_0);
++	fill_l3_scratch(GMEM_L3_6);
++	fill_l3_scratch(GMEM_L3_F0);
++	wr64(GMEM_L1 + 0, GMEM_L2_0 | 3);
++	wr64(GMEM_L1 + 8, GMEM_L2_1 | 3);
++	wr64(GMEM_L1 + 16, GMEM_L2_2 | 3);
++	wr64(GMEM_L1 + 24, GMEM_L2_3 | 3);
++	wr64(GMEM_L2_1 + 8 * ((VA_DUMMY >> 21) & 0x1ff), GMEM_L3_6 | 3);
++	map_pages(GMEM_L3_6, VA_DUMMY, GMEM_DUMMY, 0x1000);
++	wr64(GMEM_L2_3 + 8 * ((GMEM >> 21) & 0x1ff), GMEM_L3_F0 | 3);
++	map_pages(GMEM_L3_6, VA_LOG, GMEM_LOG, 0x4000);
++	map_pages(GMEM_L3_6, VA_HFI, GMEM_HFI, 0x4000);
++	map_pages(GMEM_L3_6, VA_DEBUG, GMEM_DEBUG, 0x4000);
++	wr64(GMEM_L2_1 + 8 * ((VA_CP >> 21) & 0x1ff), CPMEM | DESC_ATTR | 1u);
++	wr64(GMEM_L2_0 + 0, GMEM_L3_0 | 3);
++	map_pages(GMEM_L3_0, VA_ICACHE, GMEM_ICACHE, CACHE_SIZE);
++	map_pages(GMEM_L3_0, VA_DCACHE, GMEM_DCACHE, CACHE_SIZE);
++
++	uint64_t c = SMMU_CB(cb);
++	wr(c + CB_SCTLR, 0);
++	wr(CBA2R(cb), 1);                                       /* AArch64 */
++	wr(CBAR(cb), (1u << 16) | (0xfu << 12) | (3u << 8) | (uint32_t)(cb + 1));
++	wr(c + CB_TCR2, 2 | (7u << 15) | (1u << 4));            /* 40-bit PA, SEP upstream, AS */
++	wr64(c + CB_TTBR0, GMEM_L1);
++	wr(c + CB_TCR, 32 | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23));
++	wr(c + CB_MAIR0, 0x0000ff44);
++	wr(c + CB_FSR, 0xffffffff);
++	wr(c + CB_SCTLR, 1 | 2 | 4 | 0x20 | 0x40);              /* M TRE AFE CFRE CFIE */
++	wr(SMMU + 0x68, 0);                                     /* TLBIALLNSNH */
++	wr(SMMU + 0x70, 0);                                     /* TLBGSYNC */
++	(void)wait_bit(SMMU + 0x74, 1, 0, 10);
++	LOG("smmu: cb %d, SMRs %d/%d = 0x%x/0x%x\n", cb, s1, s2, rd(SMR(s1)), rd(SMR(s2)));
++	return cb;
++}
++
++/* ---- GMU ---- */
++
++static void
++rpmh_init(void)
++{
++	wr(RSCC_REG(0x0004), 1u << 24);
++	wr(RSCC_REG(0x000b), 1);
++	wr(RSCC_REG(0x000e), 0);
++	wr(RSCC_REG(0x000d), 0);
++	wr(RSCC_REG(0x000e + 2), 0);
++	wr(RSCC_REG(0x000d + 2), 0);
++	wr(RSCC_REG(0x000e + 4), 0x80000000);
++	wr(RSCC_REG(0x000d + 4), 0);
++	wr(RSCC_REG(0x0100), 0);
++	wr(RSCC_REG(0x0008), 0x4520);
++	wr(RSCC_REG(0x0009), 0x4510);
++	wr(RSCC_REG(0x000a), 0x4514);
++	wr(RSCC_REG(0x0180), 0xa7a506a0);
++	wr(RSCC_REG(0x0181), 0xa1e6a6e7);
++	wr(RSCC_REG(0x0182), 0xa2e081e1);
++	wr(RSCC_REG(0x0183), 0xe9a982e2);
++	wr(RSCC_REG(0x0184), 0x0020e8a8);
++
++	wr(PDC_SEQ + 0, 0xfebea1e1);
++	wr(PDC_SEQ + 4, 0xa5a4a3a2);
++	wr(PDC_SEQ + 8, 0x8382a6e0);
++	wr(PDC_SEQ + 12, 0xbce3e284);
++	wr(PDC_SEQ + 16, 0x002081fc);
++
++	wr(PDC_REG(0x1573), 7);
++	wr(PDC_REG(0x1574), 0);
++	wr(PDC_REG(0x1572), 0);
++	wr(PDC_REG(0x1575), 0x10108);
++	wr(PDC_REG(0x1576), 0x30010);
++	wr(PDC_REG(0x1577), 1);
++	wr(PDC_REG(0x1575 + 4), 0x10108);
++	wr(PDC_REG(0x1576 + 4), 0x30000);
++	wr(PDC_REG(0x1577 + 4), 0);
++	wr(PDC_REG(0x1575 + 8), 0x10108);
++	wr(PDC_REG(0x1576 + 8), PDC_ADDR_OFF);
++	wr(PDC_REG(0x1577 + 8), 0);
++
++	wr(PDC_REG(0x15d7), 7);
++	wr(PDC_REG(0x15d8), 0);
++	wr(PDC_REG(0x15d6), 0);
++	wr(PDC_REG(0x15d9), 0x10108);
++	wr(PDC_REG(0x15da), 0x30010);
++	wr(PDC_REG(0x15db), 2);
++	wr(PDC_REG(0x15d9 + 4), 0x10108);
++	wr(PDC_REG(0x15da + 4), 0x30000);
++	wr(PDC_REG(0x15db + 4), 2);
++	wr(PDC_REG(0x15d9 + 8), 0x10108);
++	wr(PDC_REG(0x15da + 8), PDC_ADDR_OFF);
++	wr(PDC_REG(0x15db + 8), 3);
++
++	wr(PDC_REG(0x1148), 0);
++	wr(PDC_REG(0x1140), 0x80000001);
++}
++
++static void
++hfi_table(void)
++{
++	static const uint32_t qid[3] = { 0, 4, 5 };
++	uint64_t t = GMEM_HFI;
++	wr(t + 0, 0);
++	wr(t + 4, 6 * 4 + 3 * 12 * 4);
++	wr(t + 8, 6);
++	wr(t + 12, 12);
++	wr(t + 16, 3);
++	wr(t + 20, 3);
++	for (int q = 0; q < 3; q++) {
++		uint64_t h = t + 24 + 48 * q;
++		wr(h + 0, 1);
++		wr(h + 4, VA_HFI + 0x1000 * (q + 1));
++		wr(h + 8, (10u << 8) | qid[q]);
++		wr(h + 12, 0x1000 >> 2);
++		wr(h + 24, 1);
++		wr(h + 28, 1);
++		wr(h + 32, 1);
++	}
++}
++
++static int
++gmu_boot(void)
++{
++	if (!fw_gmu.len || fw_gmu.len > 0x8000 || (fw_gmu.len & 3)) {
++		LOG("gmu firmware: bad size %u\n", fw_gmu.len);
++		return -1;
++	}
++	gmu_cb = smmu_setup();
++	if (gmu_cb < 0) {
++		return -1;
++	}
++	rpmh_init();
++	hfi_table();
++	wr(GR(GMU_GENERAL_7), 1);
++	copy32(GR(GMU_ITCM), fw_gmu.data, fw_gmu.len);
++	wr(GR(GMU_INIT_RESULT), 0);
++	wr(GR(GMU_BOOT_CFG), 2);
++	wr(GR(GMU_QTBL_ADDR), VA_HFI);
++	wr(GR(GMU_QTBL_INFO), 0);
++	wr(GR(GMU_FENCE0), (1u << 31) | ((0xau << 2) << 18) | 0x8a0);
++	wr(GR(GMU_CM3_CFG), 0x4052);
++	wr(GR(GMU_SFR_ADDR), A619_GMU_CHIPID);
++	wr(GR(GMU_CP_MSG), VA_LOG | (0x4000 / 0x1000 - 1));
++	wr(GR(GMU_SYS_BUS), 1);
++	wr(GR(GMU_ICACHE_CFG), 1);
++	wr(GR(GMU_DCACHE_CFG), 1);
++	wr(GR(GMU_PWRCOL_CTRL), 0x9c40400);
++	wr(GR(GMU_RPMH_CTRL), rd(GR(GMU_RPMH_CTRL)) |
++	    1 | (1u << 4) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11));
++	wr(GR(GMU_SYSRESET), 1);
++	wr(GPU + 4 * 0x3c45, 0);                                /* GBIF_HALT */
++	wr(GR(GMU_CP_RESP), 0);
++	wr(GR(GMU_SYSRESET), 0);
++	uint32_t r = 0;
++	for (int i = 0; i < 2000; i++) {
++		r = rd(GR(GMU_INIT_RESULT));
++		if (r == 0xbabeface) {
++			LOG("GMU booted in %d ms\n", i);
++			return 0;
++		}
++		spin_ms(1);
++	}
++	uint64_t c = SMMU_CB(gmu_cb);
++	LOG("GMU boot TIMEOUT: init 0x%x, fsr 0x%x far 0x%x fsynr0 0x%x\n", r, rd(c + CB_FSR),
++	    rd(c + CB_FAR), rd(c + CB_FSYNR0));
++	return -1;
++}
++
++/* ---- HFI (legacy, unpadded) ---- */
++
++static uint32_t hfi_seq;
++
++static int
++hfi_send(uint32_t id, uint32_t *msg, uint32_t dwords)
++{
++	uint32_t seq = ++hfi_seq & 0xfff;
++	msg[0] = (seq << 20) | (dwords << 8) | id;
++	uint64_t h = QHDR(0);
++	uint32_t w = rd(h + 44);
++	for (uint32_t i = 0; i < dwords; i++) {
++		wr(QDATA(0) + 4 * w, msg[i]);
++		w = (w + 1) % QSIZE;
++	}
++	wr(h + 44, w);
++	wr(GR(GMU_H2G_SET), 1);
++	for (int t = 0; t < 1000; t++) {
++		if (rd(GR(GMU_G2H_INFO)) & 1) {
++			wr(GR(GMU_G2H_CLR), 1);
++			uint64_t rh = QHDR(1);
++			while (rd(rh + 40) != rd(rh + 44)) {
++				uint32_t r = rd(rh + 40), hdr = rd(QDATA(1) + 4 * r);
++				uint32_t n = (hdr >> 8) & 0xff, buf[8] = { 0 };
++				for (uint32_t i = 0; i < n; i++) {
++					uint32_t v = rd(QDATA(1) + 4 * r);
++					if (i < 8) {
++						buf[i] = v;
++					}
++					r = (r + 1) % QSIZE;
++				}
++				wr(rh + 40, r);
++				if ((hdr & 0xff) == 100) {
++					LOG("HFI F2H error 0x%x (0x%x)\n", buf[1], buf[2]);
++					continue;
++				}
++				if ((buf[1] >> 20) == seq) {
++					if (buf[2]) {
++						LOG("HFI msg %u: error %u\n", id, buf[2]);
++					}
++					return (int)buf[2];
++				}
++			}
++		}
++		spin_ms(1);
++	}
++	LOG("HFI msg %u: no ack (g2h 0x%x)\n", id, rd(GR(GMU_G2H_INFO)));
++	return -1;
++}
++
++/* Legacy OOB: set, wait for the ack bit, ack it, optionally clear. */
++static int
++oob(const char *name, int set, int ack, int clear, int do_clear)
++{
++	wr(GR(GMU_H2G_SET), 1u << set);
++	int rc = wait_bit(GR(GMU_G2H_INFO), 1u << ack, 1, 1000);
++	wr(GR(GMU_G2H_CLR), 1u << ack);
++	if (do_clear) {
++		wr(GR(GMU_H2G_SET), 1u << clear);
++	}
++	if (rc) {
++		LOG("OOB %s: no ack (g2h 0x%x)\n", name, rd(GR(GMU_G2H_INFO)));
++	}
++	return rc;
++}
++
++/* Lagoon GPU levels (stock DT speed-bin 0): index 0 is "off". */
++#define NGPU    8
++static const uint32_t gpu_khz[NGPU] = { 0, 253000, 355000, 430000, 565000, 650000, 800000, 850000 };
++static const uint32_t gpu_lvl[NGPU] = { 0, 64, 128, 192, 256, 320, 384, 416 };
++static const uint32_t gmu_khz[2] = { 0, 200000 };
++static const uint32_t gmu_lvl[2] = { 0, 48 };
++
++static uint32_t
++aux16(uint64_t aux, uint32_t i)
++{
++	return (rd(aux + 2 * (i & ~1u)) >> (16 * (i & 1))) & 0xffff;
++}
++
++/* a6xx_gmu_rpmh_arc_votes_init */
++static int
++arc_votes(uint32_t *votes, const uint32_t *lvl, int n, uint32_t p0, uint32_t p1, uint32_t s0, uint32_t s1)
++{
++	uint64_t pri, sec;
++	uint32_t plen, slen;
++	if (!cmddb_entry(p0, p1, &pri, &plen) || !cmddb_entry(s0, s1, &sec, &slen)) {
++		return -1;
++	}
++	plen /= 2;
++	slen /= 2;
++	for (int i = 0; i < n; i++) {
++		uint32_t pindex = 0, sindex = 0, j;
++		for (j = 0; j < plen; j++) {
++			if (aux16(pri, j) >= lvl[i]) {
++				pindex = j;
++				break;
++			}
++		}
++		if (j == plen) {
++			return -2;
++		}
++		for (j = 0; j < slen; j++) {
++			if (aux16(sec, j) >= lvl[i]) {
++				sindex = j;
++				break;
++			} else if (aux16(sec, j)) {
++				sindex = j;
++			}
++		}
++		votes[i] = (aux16(pri, pindex) << 16) | (sindex << 8) | pindex;
++	}
++	return 0;
++}
++
++#define ID_GFX  0x2e786667u, 0x006c766cu        /* "gfx.lvl" */
++#define ID_CX   0x6c2e7863u, 0x00006c76u        /* "cx.lvl" */
++#define ID_MX   0x6c2e786du, 0x00006c76u        /* "mx.lvl" */
++
++static int
++gmu_hfi(void)
++{
++	static uint32_t msg[192];
++	uint32_t gx[NGPU], cx[2];
++
++	if (arc_votes(gx, gpu_lvl, NGPU, ID_GFX, ID_MX) || arc_votes(cx, gmu_lvl, 2, ID_CX, ID_MX)) {
++		LOG("arc votes from cmd-db failed\n");
++		return -1;
++	}
++	wr(GR(GMU_G2H_CLR), 0xffffffff);
++
++	/* gfx rail on at the highest level (legacy a6xx_gmu_gfx_rail_on) */
++	wr(GR(GMU_BOOT_SLUMBER), 0);
++	wr(GR(GMU_GX_VOTE_IDX), gx[NGPU - 1] & 0xff);
++	wr(GR(GMU_MX_VOTE_IDX), (gx[NGPU - 1] >> 8) & 0xff);
++	if (oob("boot_slumber", 22, 30, 30, 0)) {
++		return -1;
++	}
++	wr(GR(GMU_SPTPRAC_CTL), 0x778000);
++	int to = 1;
++	for (int i = 0; i < 100 && to; i++) {
++		if ((rd(GR(GMU_SPTPRAC_ST)) & 0x38) == 0x28) {
++			to = 0;
++		} else {
++			spin_ms(1);
++		}
++	}
++	if (to) {
++		LOG("sptprac timeout (0x%x)\n", rd(GR(GMU_SPTPRAC_ST)));
++	}
++	if (!(rd(GPUCC + GPUCC_GX_GDSCR) & (1u << 31))) {
++		LOG("GX GDSC off after the rail vote\n");
++		return -1;
++	}
++	wr(GPU + 4 * 0x16, 0);          /* RBBM_GBIF_HALT */
++	wr(GPU + 4 * 0x3c45, 0);        /* GBIF_HALT */
++	spin_ms(1);
++
++	/*
++	 * HFI start: the firmware waits for HFI_CTRL_INIT, then QTBL_INFO != 0,
++	 * then reads the queue table through the SMMU.
++	 */
++	wr(GR(GMU_HFI_CTRL_INIT), 1);
++	spin_ms(10);
++	wr(GR(GMU_QTBL_INFO), 1);
++	uint32_t hfic = 0;
++	for (int i = 0; i < 100 && !(hfic & 1); i++) {
++		hfic = rd(GR(GMU_HFI_CTRL));
++		spin_ms(10);
++	}
++	if (!(hfic & 1)) {
++		LOG("HFI start timeout (ctrl 0x%x)\n", hfic);
++		return -1;
++	}
++
++	bzero(msg, sizeof(msg));
++	msg[2] = VA_DEBUG;
++	msg[3] = 0x4000;
++	msg[4] = 0;                     /* GMU_COLD_BOOT */
++	if (hfi_send(0, msg, 5)) {
++		return -1;
++	}
++	msg[1] = (1u << 28) | (1u << 19) | (1u << 17);
++	(void)hfi_send(1, msg, 2);      /* firmware version */
++
++	bzero(msg, sizeof(msg));
++	msg[1] = NGPU;
++	msg[2] = 2;
++	for (int i = 0; i < NGPU; i++) {
++		msg[3 + 2 * i] = gx[i];
++		msg[4 + 2 * i] = gpu_khz[i];
++	}
++	for (int i = 0; i < 2; i++) {
++		msg[35 + 2 * i] = cx[i];
++		msg[36 + 2 * i] = gmu_khz[i];
++	}
++	if (hfi_send(4, msg, 43)) {
++		return -1;
++	}
++
++	static const uint32_t ddr[13][3] = {
++		{ 0x40000000, 0x40000000, 0x40000000 },
++		{ 0x6000030c, 0x600000db, 0x60000008 },
++		{ 0x60000618, 0x600001b6, 0x60000008 },
++		{ 0x60000925, 0x60000291, 0x60000008 },
++		{ 0x60000dc1, 0x600003dc, 0x60000008 },
++		{ 0x600010ad, 0x600004ae, 0x60000008 },
++		{ 0x600014c3, 0x600005d4, 0x60000008 },
++		{ 0x6000176a, 0x60000693, 0x60000008 },
++		{ 0x60001f01, 0x600008b5, 0x60000008 },
++		{ 0x60002940, 0x60000b95, 0x60000008 },
++		{ 0x60002f68, 0x60000d50, 0x60000008 },
++		{ 0x60003700, 0x60000f71, 0x60000008 },
++		{ 0x60003fce, 0x600011ea, 0x60000008 },
++	};
++	bzero(msg, sizeof(msg));
++	msg[1] = 13;                    /* bw levels */
++	msg[2] = 1;                     /* cnoc cmds */
++	msg[3] = 3;                     /* ddr cmds */
++	msg[6] = 0x50054;
++	msg[12] = 0x40000000;
++	msg[24] = 0x50000;
++	msg[25] = 0x50004;
++	msg[26] = 0x50080;
++	for (int l = 0; l < 13; l++) {
++		for (int c = 0; c < 3; c++) {
++			msg[32 + 8 * l + c] = ddr[l][c];
++		}
++	}
++	if (hfi_send(3, msg, 160)) {
++		return -1;
++	}
++	(void)hfi_send(5, msg, 1);      /* TEST */
++
++	/* DCVS: 253 MHz, then OOB GPU_SET (GX on, GPU registers reachable). */
++	wr(GR(GMU_DCVS_ACK), 0);
++	wr(GR(GMU_DCVS_PERF), (3u << 28) | 1);
++	wr(GR(GMU_DCVS_BW), 0xff);
++	(void)oob("dcvs_set", 23, 31, 31, 1);
++	if (oob("gpu_set", 16, 24, 24, 0)) {
++		return -1;
++	}
++	wr(GR(0x883), 0x41445245);
++	if (rd(GR(0x883)) != 0x41445245) {
++		LOG("GPU register test failed (0x%x)\n", rd(GR(0x883)));
++		return -1;
++	}
++	LOG("HFI up, GX on, GPU registers respond\n");
++	return 0;
++}
++
++/* ---- command processor ---- */
++
++#define R_CP_RB_BASE            0x800
++#define R_CP_RB_CNTL            0x802
++#define R_CP_RB_RPTR            0x806
++#define R_CP_RB_WPTR            0x807
++#define R_CP_SQE_CNTL           0x808
++#define R_CP_HW_FAULT           0x821
++#define R_CP_INT_STATUS         0x823
++#define R_CP_PROTECT_STATUS     0x824
++#define R_CP_SQE_INSTR_BASE     0x830
++#define R_CP_ADDR_MODE_CNTL     0x842
++#define R_CP_SCRATCH(n)         (0x883 + (n))
++#define R_CP_ROQ_THRESHOLDS_1   0x8c1
++#define R_CP_ROQ_THRESHOLDS_2   0x8c2
++#define R_CP_MEM_POOL_SIZE      0x8c3
++#define R_CP_AHB_CNTL           0x98d
++#define R_RBBM_VBIF_QOS         0x010
++#define R_RBBM_HANG_INT_CNTL    0x01f
++#define R_RBBM_INT_0_STATUS     0x201
++#define R_RBBM_STATUS           0x210
++#define R_UCHE_ADDR_MODE        0xe00
++#define R_UCHE_WRITE_RANGE_MAX  0xe05
++#define R_UCHE_WRITE_THRU_BASE  0xe07
++#define R_UCHE_TRAP_BASE        0xe09
++#define R_UCHE_GMEM_MIN         0xe0b
++#define R_UCHE_GMEM_MAX         0xe0d
++#define R_UCHE_CACHE_WAYS       0xe17
++#define R_UCHE_FILTER_CNTL      0xe18
++#define R_UCHE_CLIENT_PF        0xe19
++#define R_SECVID_TRUST_CNTL     0xf400
++#define R_SECVID_TSB_BASE       0xf800
++#define R_SECVID_TSB_SIZE       0xf802
++#define R_SECVID_TSB_CNTL       0xf803
++#define R_SECVID_TSB_ADDR_MODE  0xf810
++
++#define CP_ME_INIT              0x48
++#define CP_SET_SECURE_MODE      0x66
++#define CP_MEM_WRITE            0x3d
++#define CP_WAIT_FOR_IDLE        0x26
++
++static void
++gw64(uint32_t o, uint64_t v)
++{
++	wr(GR(o), (uint32_t)v);
++	wr(GR(o + 1), (uint32_t)(v >> 32));
++}
++
++static uint32_t
++pm4_parity(uint32_t v)
++{
++	return (0x9669 >> (0xf & (v ^ (v >> 4) ^ (v >> 8) ^ (v >> 12) ^ (v >> 16) ^
++	       (v >> 20) ^ (v >> 24) ^ (v >> 28)))) & 1;
++}
++
++static uint32_t ring_w;
++
++static void
++out(uint32_t v)
++{
++	wr(CP_RING_PA + 4 * ring_w, v);
++	ring_w = (ring_w + 1) % (0x8000 / 4);
++}
++
++static void
++pkt7(uint32_t op, uint32_t cnt)
++{
++	out(0x70000000u | cnt | (pm4_parity(cnt) << 15) | ((op & 0x7f) << 16) | (pm4_parity(op) << 23));
++}
++
++static void
++pkt4(uint32_t reg, uint32_t cnt)
++{
++	out(0x40000000u | cnt | (pm4_parity(cnt) << 7) | ((reg & 0x3ffff) << 8) | (pm4_parity(reg) << 27));
++}
++
++static int
++cp_kick(const char *label)
++{
++	wr(GR(R_CP_RB_WPTR), ring_w);
++	for (int i = 0; i < 1000; i++) {
++		if (rd(GR(R_CP_RB_RPTR)) == ring_w) {
++			return 0;
++		}
++		spin_ms(1);
++	}
++	LOG("CP %s: stuck, rptr %u wptr %u rbbm 0x%x int0 0x%x hwfault 0x%x cpint 0x%x protect 0x%x\n",
++	    label, rd(GR(R_CP_RB_RPTR)), ring_w, rd(GR(R_RBBM_STATUS)), rd(GR(R_RBBM_INT_0_STATUS)),
++	    rd(GR(R_CP_HW_FAULT)), rd(GR(R_CP_INT_STATUS)), rd(GR(R_CP_PROTECT_STATUS)));
++	return -1;
++}
++
++/*
++ * SCM (qcom_scm-smc.c): SMCCC std call, SMC64, owner SIP, fn (svc << 8) | cmd,
++ * x1 = arginfo, x2.. = args. 1 (INTERRUPTED): call again with x0 = 1 and the
++ * returned x6. -12 (EBUSY): retry after 30 ms.
++ */
++static int64_t
++scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t *res1)
++{
++	const uint64_t fn = (1ULL << 30) | (2ULL << 24) | ((uint64_t)svc << 8) | cmd;
++	uint64_t r0 = 0, r1 = 0;
++	for (int busy = 0; busy < 20; busy++) {
++		uint64_t a0 = fn, a6 = 0;
++		int loops = 0;
++		do {
++			register uint64_t x0 __asm__("x0") = a0;
++			register uint64_t x1 __asm__("x1") = arginfo;
++			register uint64_t x2 __asm__("x2") = a;
++			register uint64_t x3 __asm__("x3") = b;
++			register uint64_t x4 __asm__("x4") = c;
++			register uint64_t x5 __asm__("x5") = 0;
++			register uint64_t x6 __asm__("x6") = a6;
++			register uint64_t x7 __asm__("x7") = 0;
++			__asm__ volatile ("smc #0"
++                            : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
++                            :
++                            : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++			r0 = x0;
++			r1 = x1;
++			a6 = x6;
++			if (r0 == 1) {
++				a0 = 1;
++			}
++		} while (r0 == 1 && ++loops < 100000);
++		if ((int64_t)r0 != -12) {
++			break;
++		}
++		spin_ms(30);
++	}
++	if (res1) {
++		*res1 = r1;
++	}
++	return (int64_t)r0;
++}
++
++#define SCM_SVC_PIL             2
++#define SCM_ARGS1               1u
++#define SCM_ARGS2_VAL_RW        (2u | (2u << 6))
++#define SCM_ARGS3               3u
++
++static int
++zap_load(void)
++{
++	uint64_t r1 = 0;
++	if (fw_mdt.len > 0x10000) {
++		LOG("zap .mdt too big (%u)\n", fw_mdt.len);
++		return -1;
++	}
++	copy32(CP_META_PA, fw_mdt.data, fw_mdt.len);
++	int64_t rc = scm_call(SCM_SVC_PIL, 1, SCM_ARGS2_VAL_RW, GPU_PAS_ID, CP_META_PA, 0, &r1);
++	if (rc || r1) {
++		LOG("zap init_image rc 0x%llx res 0x%llx\n", (unsigned long long)rc, (unsigned long long)r1);
++		return -2;
++	}
++	/* size = image span (one PT_LOAD at paddr 0x5000, < 4 KB) */
++	rc = scm_call(SCM_SVC_PIL, 2, SCM_ARGS3, GPU_PAS_ID, ZAP_PA, 0x1000, &r1);
++	if (rc || r1) {
++		LOG("zap mem_setup rc 0x%llx res 0x%llx\n", (unsigned long long)rc, (unsigned long long)r1);
++		return -3;
++	}
++	zero32(ZAP_PA, ZAP_SIZE);
++	copy32(ZAP_PA, fw_b02.data, fw_b02.len < ZAP_SIZE ? fw_b02.len : ZAP_SIZE);
++	rc = scm_call(SCM_SVC_PIL, 5, SCM_ARGS1, GPU_PAS_ID, 0, 0, &r1);
++	if (rc || r1) {
++		LOG("zap auth_and_reset rc 0x%llx res 0x%llx\n", (unsigned long long)rc, (unsigned long long)r1);
++		return -4;
++	}
++	return 0;
++}
++
++/* GPU stream 0 into the GMU's context bank (bypass is refused; stream 2 is secure). */
++static int
++gpu_stream(void)
++{
++	int i = smr_free(0);
++	if (i < 0 || !smr_program(i, 0, gmu_cb)) {
++		LOG("GPU stream 0: no SMR (%d)\n", i);
++		return -1;
++	}
++	return 0;
++}
++
++static int
++cp_start(void)
++{
++	if (gpu_stream()) {
++		return -1;
++	}
++	wr(GR(R_SECVID_TSB_CNTL), 0);
++	gw64(R_SECVID_TSB_BASE, 0);
++	wr(GR(R_SECVID_TSB_SIZE), 0);
++	wr(GR(R_CP_ADDR_MODE_CNTL), 1);
++	wr(GR(R_UCHE_ADDR_MODE), 1);
++	wr(GR(R_SECVID_TSB_ADDR_MODE), 1);
++	wr(GR(R_RBBM_VBIF_QOS), 3);
++	gw64(R_UCHE_WRITE_RANGE_MAX, 0x1fffffffff000ull + 0xfc0);
++	gw64(R_UCHE_TRAP_BASE, 0x1fffffffff000ull);
++	gw64(R_UCHE_WRITE_THRU_BASE, 0x1fffffffff000ull);
++	gw64(R_UCHE_GMEM_MIN, 0x100000);
++	gw64(R_UCHE_GMEM_MAX, 0x100000 + 0x80000 - 1);         /* a619: 512 KB GMEM */
++	wr(GR(R_UCHE_FILTER_CNTL), 0x804);
++	wr(GR(R_UCHE_CACHE_WAYS), 0x4);
++	wr(GR(R_CP_ROQ_THRESHOLDS_2), 0x010000c0);
++	wr(GR(R_CP_ROQ_THRESHOLDS_1), 0x8040362c);
++	wr(GR(R_CP_MEM_POOL_SIZE), 128);
++	wr(GR(R_CP_AHB_CNTL), 1);
++	wr(GR(R_RBBM_HANG_INT_CNTL), (1u << 30) | 0x3fffff);
++	wr(GR(R_UCHE_CLIENT_PF), (1u << 7) | 1);
++
++	/* SQE microcode: the file minus its first dword. */
++	if (fw_sqe.len < 8 || fw_sqe.len > 0x10000) {
++		LOG("sqe firmware: bad size %u\n", fw_sqe.len);
++		return -1;
++	}
++	copy32(CP_SQE_PA, fw_sqe.data + 4, fw_sqe.len - 4);
++	zero32(CP_RING_PA, 0x8000);
++	ring_w = 0;
++	gw64(R_CP_SQE_INSTR_BASE, GVA(CP_SQE_PA));
++	gw64(R_CP_RB_BASE, GVA(CP_RING_PA));
++	wr(GR(R_CP_RB_CNTL), 12u | (2u << 8) | (1u << 27));    /* 32 KB, no rptr update */
++	wr(GR(R_CP_SQE_CNTL), 1);
++	spin_ms(5);
++
++	pkt7(CP_ME_INIT, 8);
++	out(0x2f);
++	out(0x3);
++	out(0x20000000);
++	for (int i = 0; i < 5; i++) {
++		out(0);
++	}
++	if (cp_kick("me_init")) {
++		return -1;
++	}
++	int z = zap_load();
++	if (z) {
++		return -1;
++	}
++	pkt7(CP_SET_SECURE_MODE, 1);
++	out(0);
++	if (cp_kick("secure off")) {
++		return -1;
++	}
++	LOG("zap loaded, secure mode off (trust 0x%x)\n", rd(GR(R_SECVID_TRUST_CNTL)));
++
++	wr(CP_TEST_PA, 0);
++	wr(GR(R_CP_SCRATCH(2)), 0);
++	pkt7(CP_MEM_WRITE, 3);
++	out((uint32_t)GVA(CP_TEST_PA));
++	out((uint32_t)(GVA(CP_TEST_PA) >> 32));
++	out(0xc0dec0de);
++	pkt4(R_CP_SCRATCH(2), 1);
++	out(0x5eed5eed);
++	pkt7(CP_WAIT_FOR_IDLE, 0);
++	int k = cp_kick("test");
++	uint32_t m = rd(CP_TEST_PA), s = rd(GR(R_CP_SCRATCH(2)));
++	LOG("CP test: mem 0x%x scratch2 0x%x -> %s\n", m, s,
++	    (!k && m == 0xc0dec0de && s == 0x5eed5eed) ? "OK" : "FAILED");
++	return (!k && m == 0xc0dec0de && s == 0x5eed5eed) ? 0 : -1;
++}
++
++/* ---- bring-up thread ---- */
++
++static unsigned gpu_delay_s;
++
++static void
++gpu_thread(void *arg __unused, wait_result_t wr_ __unused)
++{
++	if (gpu_delay_s) {
++		LOG("starting in %u s\n", gpu_delay_s);
++		sleep_ms(gpu_delay_s * 1000);
++	}
++	uint64_t t0 = mach_absolute_time(), ns;
++	const char *stage = "cx power";
++	int rc = power_cx();
++	if (!rc) {
++		stage = "gmu boot";
++		LOG("GMU boot\n");
++		rc = gmu_boot();
++	}
++	if (!rc) {
++		stage = "hfi";
++		rc = gmu_hfi();
++	}
++	if (!rc) {
++		stage = "cp";
++		rc = cp_start();
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	if (!rc) {
++		gpu_ready = true;
++		LOG("bring-up done in %llu ms: Adreno 619 CP running\n", (unsigned long long)(ns / 1000000));
++	} else {
++		LOG("bring-up FAILED at %s after %llu ms\n", stage, (unsigned long long)(ns / 1000000));
++	}
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++gauguin_gpu_init(void)
++{
++	DTEntry node;
++	thread_t thread;
++	unsigned on = 0;
++
++	if (SecureDTLookupEntry(NULL, "/gauguin-gpu", &node) != kSuccess) {
++		return;
++	}
++	if (!PE_parse_boot_argn("sweetgpu", &on, sizeof(on)) || !on) {
++		LOG("off (boot with sweetgpu=N: start N s after this point)\n");
++		return;
++	}
++	if (fw_get(node, &fw_gmu) || fw_get(node, &fw_sqe) || fw_get(node, &fw_mdt) || fw_get(node, &fw_b02)) {
++		return;
++	}
++	LOG("firmware gmu %u sqe %u zap %u+%u bytes\n", fw_gmu.len, fw_sqe.len, fw_mdt.len, fw_b02.len);
++	gpu_delay_s = on;
++	if (kernel_thread_start(gpu_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
++bool
++gauguin_gpu_ready(void)
++{
++	return gpu_ready;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 6b926fe..361a1e2 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -53,6 +53,7 @@ extern void sweet_sample_start(void);
+ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
+ extern void sweet_usb_probe(void);
++extern void gauguin_gpu_init(void);
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -660,6 +661,7 @@ sweet_ufs_init(void)
+ 	sweet_keys_init();
+ 	sweet_touch_init();
+ 	sweet_usb_probe();
++	gauguin_gpu_init();       /* Adreno 619 (ADT /gauguin-gpu, sweetgpu=N): bsd/dev/gauguin_gpu.c */
+ 	return 0;
+ }
+ 
