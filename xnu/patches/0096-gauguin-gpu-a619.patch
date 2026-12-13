@@ -12,10 +12,10 @@ index 7021ee5..33b16c4 100644
  bsd/dev/sweet_usb.c			standard
 diff --git a/bsd/dev/gauguin_gpu.c b/bsd/dev/gauguin_gpu.c
 new file mode 100644
-index 0000000..7329513
+index 0000000..14e00be
 --- /dev/null
 +++ b/bsd/dev/gauguin_gpu.c
-@@ -0,0 +1,1278 @@
+@@ -0,0 +1,1294 @@
 +/*
 + * gauguin: Adreno 619 (SM7225 lagoon) bring-up in the kernel, up to a
 + * running command processor (CP).
@@ -1220,7 +1220,23 @@ index 0000000..7329513
 +	out(0x5eed5eed);
 +	pkt7(CP_WAIT_FOR_IDLE, 0);
 +	int k = cp_kick("test");
-+	uint32_t m = rd(CP_TEST_PA), s = rd(GR(R_CP_SCRATCH(2)));
++	/*
++	 * rptr == wptr only says the CP fetched the packets; the shim's check
++	 * passed because drawing its log line took a few ms. Wait for the writes.
++	 */
++	uint32_t m = 0, s = 0;
++	int ms;
++	for (ms = 0; ms < 500; ms++) {
++		m = rd(CP_TEST_PA);
++		s = rd(GR(R_CP_SCRATCH(2)));
++		if (m == 0xc0dec0de && s == 0x5eed5eed) {
++			break;
++		}
++		spin_ms(1);
++	}
++	LOG("CP test after %d ms: rbbm 0x%x int0 0x%x hwfault 0x%x cpint 0x%x protect 0x%x cbfsr 0x%x\n",
++	    ms, rd(GR(R_RBBM_STATUS)), rd(GR(R_RBBM_INT_0_STATUS)), rd(GR(R_CP_HW_FAULT)),
++	    rd(GR(R_CP_INT_STATUS)), rd(GR(R_CP_PROTECT_STATUS)), rd(SMMU_CB(gmu_cb) + CB_FSR));
 +	LOG("CP test: mem 0x%x scratch2 0x%x -> %s\n", m, s,
 +	    (!k && m == 0xc0dec0de && s == 0x5eed5eed) ? "OK" : "FAILED");
 +	return (!k && m == 0xc0dec0de && s == 0x5eed5eed) ? 0 : -1;
