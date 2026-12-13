@@ -1,0 +1,139 @@
+name: turnip
+
+# Turnip (Mesa's Vulkan driver for Adreno) for iOS 16 arm64 with the darwin
+# kernel backend, which talks to the GauguinGPU user client (NativeAdreno ABI
+# v1, xnu/patches/0097), plus tools/turnip/vktest. As ios-flame builds it
+# (tools/build-turnip-ios.sh): Mesa 85fda3b3 + UniXNU's 8 patches/mesa at
+# UniXNU 6c56ecec (the last ABI v1 set; BSD-2-Clause-Patent / MIT), fetched
+# here by commit and checked by sha256, never copied into this repo. Our own
+# Mesa patches, if any, are tools/turnip/patches/*.patch (applied after).
+#
+# On the phone: libvulkan_freedreno.dylib and vktest into /var/local/lib and
+# /var/root, then `vktest` as root (boot with sweetgpu=N).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [gauguin]
+    paths:
+      - "tools/turnip/**"
+      - ".github/workflows/turnip.yml"
+
+env:
+  MESA_COMMIT: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+  UNIXNU_COMMIT: 6c56ecec192aa3b71388152546370411fcc1c062
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          brew install bison flex glslang >/dev/null 2>&1 || true
+          echo "$(brew --prefix bison)/bin" >> $GITHUB_PATH
+          echo "$(brew --prefix flex)/bin" >> $GITHUB_PATH
+          python3 -m venv venv
+          venv/bin/pip install -q meson mako pyyaml packaging
+          echo "$PWD/venv/bin" >> $GITHUB_PATH
+          mkdir -p out/logs
+
+      - name: Sources
+        run: |
+          set -e
+          git init -q mesa
+          git -C mesa fetch -q --depth 1 https://gitlab.freedesktop.org/mesa/mesa.git "$MESA_COMMIT" \
+            || git -C mesa fetch -q --depth 1 https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa "$MESA_COMMIT"
+          git -C mesa checkout -q FETCH_HEAD
+          test "$(git -C mesa rev-parse HEAD)" = "$MESA_COMMIT"
+          base=https://raw.githubusercontent.com/UniXNU/UniXNU/$UNIXNU_COMMIT/patches/mesa
+          while read sum p; do
+            curl -fsSL -o "$p" "$base/$p"
+            echo "$sum  $p" | shasum -a 256 -c -
+            git -C mesa apply --whitespace=nowarn "../$p"
+            echo "applied $p"
+          done <<'EOF'
+          77e966b6e9a725892d10889a4d8deeefb03a32ae3a007904868132e56350191f freedreno-tools-nir.patch
+          be3ca7840a16cb7696d8d7e67195c8d097cf0e38a3b5011edc674a5aed9c6975 ir3-darwin-build-id.patch
+          bfc5552bc2bd6e1668d75773cce7bf62fd19065e6281bf7da49f9ddfc2e79339 ir3-portable-asm-roundtrip.patch
+          b7d7a113beb5ef99edea24858d906194d4b4755c987520545ad2f7f3136bb4fb offline-adreno-compiler-probe.patch
+          f3bc6d470f8e0bde1b1d0d370175ec105ee45fe50075e43279581e61b1455c2b turnip-darwin-kmd.patch
+          07f397e38d9acfb0085db4c19567c84fd8a3bcd63d6fd05192857abfbde5aed2 turnip-graphics-cache-feedback.patch
+          dec657626dcd8e8d3f1447e44574f31e4afb8c90b6ebf7d589ba10ee0f8b6461 turnip-empty-scissor.patch
+          3c606dc99643c3ca3e4736c5783348cd85cbff3fbc55161e53226ab459f34473 turnip-builtin-shader-pack.patch
+          EOF
+          for p in tools/turnip/patches/*.patch; do
+            [ -f "$p" ] || continue
+            git -C mesa apply --whitespace=nowarn "../$p"
+            echo "applied $p"
+          done
+          echo "mesa $MESA_COMMIT + UniXNU $UNIXNU_COMMIT patches/mesa (8)" > out/SOURCES.txt
+
+      - name: Turnip
+        run: |
+          set -e
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          flags="'-target', 'arm64-apple-ios16.0', '-isysroot', '$SDK', '-fstack-protector-strong'"
+          cat > ios16.cross <<EOF
+          [binaries]
+          c = '$(xcrun --sdk iphoneos --find clang)'
+          cpp = '$(xcrun --sdk iphoneos --find clang++)'
+          objc = '$(xcrun --sdk iphoneos --find clang)'
+          ar = '$(xcrun --sdk iphoneos --find ar)'
+          strip = '$(xcrun --sdk iphoneos --find strip)'
+          pkg-config = '/usr/bin/false'
+          [host_machine]
+          system = 'darwin'
+          cpu_family = 'aarch64'
+          cpu = 'arm64'
+          endian = 'little'
+          [properties]
+          needs_exe_wrapper = true
+          [built-in options]
+          c_args = [$flags]
+          cpp_args = [$flags]
+          objc_args = [$flags]
+          c_link_args = [$flags]
+          cpp_link_args = [$flags]
+          objc_link_args = [$flags]
+          EOF
+          unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS
+          export CC=$(xcrun --sdk iphoneos --find clang) CXX=$(xcrun --sdk iphoneos --find clang++)
+          meson setup build mesa --wrap-mode=nodownload --cross-file ios16.cross \
+            -Dgallium-drivers= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=darwin \
+            -Dtu-darwin-abi-dir=$PWD/tools/gpu -Dplatforms=macos -Dglx=disabled -Degl=disabled \
+            -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled \
+            -Dshared-glapi=disabled -Dxmlconfig=disabled -Dshader-cache=disabled -Dtools= \
+            -Dbuild-tests=false -Dvideo-codecs= -Dvulkan-layers= -Dlibunwind=disabled \
+            -Dlmsensors=disabled -Dvalgrind=disabled -Dexpat=disabled -Dzstd=disabled \
+            -Dbuildtype=release -Db_ndebug=true > out/logs/configure.log 2>&1 \
+            || { tail -40 out/logs/configure.log; exit 1; }
+          ninja -C build src/freedreno/vulkan/libvulkan_freedreno.dylib > out/logs/build.log 2>&1 \
+            || { grep -E "error:|FAILED" out/logs/build.log | head -40; exit 1; }
+          lib=build/src/freedreno/vulkan/libvulkan_freedreno.dylib
+          nm -gU "$lib" | grep -E " T _(vk_icd)?[vV]kGetInstanceProcAddr$"
+          # iOS 16 lacks symbols newer SDKs declare: weak imports resolve to NULL there
+          nm -m "$lib" | grep "weak external" | tee out/logs/weak-imports.txt || true
+          otool -l "$lib" | grep -A4 LC_BUILD_VERSION | head -6
+          cp "$lib" out/
+
+      - name: vktest
+        run: |
+          set -e
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          : > shaders.h
+          for s in fill.comp:fill_comp tri.vert:tri_vert tri.frag:tri_frag; do
+            glslangValidator -V --target-env vulkan1.2 --vn "${s#*:}" -o "${s#*:}.h" "tools/turnip/shaders/${s%%:*}" >/dev/null
+            cat "${s#*:}.h" >> shaders.h
+          done
+          xcrun -sdk iphoneos clang -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 -O2 -Wall \
+            -I. -Imesa/include -o out/vktest tools/turnip/vktest.c
+          codesign -s - -f out/vktest out/libvulkan_freedreno.dylib
+          cd out && shasum -a 256 vktest libvulkan_freedreno.dylib | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: turnip
+          path: out
