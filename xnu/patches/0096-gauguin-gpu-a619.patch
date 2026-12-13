@@ -12,7 +12,7 @@ index 7021ee5..33b16c4 100644
  bsd/dev/sweet_usb.c			standard
 diff --git a/bsd/dev/gauguin_gpu.c b/bsd/dev/gauguin_gpu.c
 new file mode 100644
-index 0000000..92ead7d
+index 0000000..e159014
 --- /dev/null
 +++ b/bsd/dev/gauguin_gpu.c
 @@ -0,0 +1,1274 @@
@@ -366,19 +366,19 @@ index 0000000..92ead7d
 +		LOG("bw vote: cmd-db lookup failed (%x %x %x)\n", addr[0], addr[1], addr[2]);
 +		return -1;
 +	}
-+	int t;
-+	for (t = 0; t < 2; t++) {
-+		uint64_t b = RSC_TCS + 0x2a0 * t;
-+		if (rd(b + 0x18) && !rd(b + 0x14) && !rd(b + 0x1c) && !rd(b + 0x10) &&
-+		    !(rd(RSC_TCS + 0x04) & (1u << t))) {
-+			break;
-+		}
-+	}
-+	if (t == 2) {
-+		LOG("bw vote: no idle active TCS\n");
++	/*
++	 * Active TCS 0, as the shim: nothing else in this kernel drives the
++	 * apps RSC on gauguin (sweet_rpmh.c is sweet's), and ABL leaves its last
++	 * BCM commands there. It only has to be idle; a stale IRQ is cleared.
++	 */
++	const int t = 0;
++	uint64_t tb = RSC_TCS;
++	uint32_t idle = rd(tb + 0x18);
++	if (!idle || idle == 0xffffffff) {
++		LOG("bw vote: TCS0 busy (status 0x%x)\n", idle);
 +		return -1;
 +	}
-+	uint64_t tb = RSC_TCS + 0x2a0 * t;
++	wr(RSC_TCS + 0x08, 1u << t);
 +	for (int n = 0; n < 3; n++) {
 +		wr(tb + 0x30 + 0x14 * n, (1u << 16) | (1u << 8) | 8);
 +		wr(tb + 0x34 + 0x14 * n, addr[n]);
