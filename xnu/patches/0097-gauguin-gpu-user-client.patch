@@ -471,10 +471,10 @@ index 14e00be..cdee861 100644
  #endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/iokit/Kernel/arm/GauguinGPU.cpp b/iokit/Kernel/arm/GauguinGPU.cpp
 new file mode 100644
-index 0000000..377e3fa
+index 0000000..a6aa8ee
 --- /dev/null
 +++ b/iokit/Kernel/arm/GauguinGPU.cpp
-@@ -0,0 +1,578 @@
+@@ -0,0 +1,579 @@
 +/*
 + * gauguin: the Adreno 619 for user space, through the NativeAdreno ABI v1
 + * (NativeAdrenoABI.h) that Turnip's darwin backend speaks.
@@ -685,12 +685,13 @@ index 0000000..377e3fa
 +		memcpy(hdr, w, sizeof(hdr));
 +	}
 +	if (hdr[0] == GG_TUNNEL) {
-+		r = method(hdr[1], isz > 8 ? w + 8 : NULL, isz - 8, o, &osz);
++		/* method 0xffffffff is Turnip's probe for a selector the sandbox admits (dw_probe_selector) */
++		r = hdr[1] == 0xffffffffu ? kIOReturnSuccess : method(hdr[1], isz > 8 ? w + 8 : NULL, isz - 8, o, &osz);
 +	} else {
 +		r = method(selector, w, isz, o, &osz);
 +	}
 +	if (o != NULL) {
-+		args->structureOutputSize = osz;
++		args->structureOutputSize = r == kIOReturnSuccess ? osz : 0;
 +	}
 +	return r;
 +}
