@@ -1035,7 +1035,13 @@ extern const uint8_t sqe_fw[], sqe_fw_end[], zap_mdt[], zap_mdt_end[], zap_b02[]
 #define CP_RING_PA	(CPMEM + 0x10000)	/* 32 KB */
 #define CP_META_PA	(CPMEM + 0x20000)	/* zap metadata (mdt) */
 #define CP_TEST_PA	(CPMEM + 0x30000)
-#define ZAP_PA		0x8b715400UL		/* pil_gpu_mem, 0x2000 */
+/*
+ * 5i: not pil_gpu_mem (0x8b715400): mem_setup there failed (rc ffcfffba)
+ * with both 0x2000 and 0x1000. Nothing in the stock DT references that
+ * region; the stock pil-tz-generic node for the zap has no memory-region,
+ * so its loader takes ordinary kernel RAM. Use 1 MB-aligned RAM of ours.
+ */
+#define ZAP_PA		(CPMEM + 0x100000)
 #define ZAP_SIZE	0x2000u
 #define GPU_PAS_ID	13
 
@@ -1262,7 +1268,7 @@ static int gpu_stream_cb(void)
 
 static void __attribute__((noreturn)) cp_stage(void)
 {
-	step("5h cp: gpu streams -> gmu context bank");
+	step("5i cp: gpu streams -> gmu context bank");
 	if (gpu_stream_cb())
 		hold_report(0);
 #ifdef GPU_ATOS
@@ -1272,7 +1278,7 @@ static void __attribute__((noreturn)) cp_stage(void)
 		hold_report(0);
 #endif
 
-	step("5h cp: init registers");
+	step("5i cp: init registers");
 	wr(GR(R_SECVID_TSB_CNTL), 0);
 	gw64(R_SECVID_TSB_BASE, 0);
 	wr(GR(R_SECVID_TSB_SIZE), 0);
@@ -1295,7 +1301,7 @@ static void __attribute__((noreturn)) cp_stage(void)
 	wr(GR(R_UCHE_CLIENT_PF), (1u << 7) | 1);
 	con_hex2("cp regs", "tsb cntl", rd(GR(R_SECVID_TSB_CNTL)), "trust", rd(GR(R_SECVID_TRUST_CNTL)));
 
-	step("5h cp: sqe microcode + ring");
+	step("5i cp: sqe microcode + ring");
 	uint32_t sqe = (uint32_t)(sqe_fw_end - sqe_fw);
 	copy32(CP_SQE_PA, sqe_fw + 4, sqe - 4);
 	con_hex2("sqe", "size", sqe, "ver word", rd(CP_SQE_PA));
@@ -1307,12 +1313,12 @@ static void __attribute__((noreturn)) cp_stage(void)
 	wr(GR(R_CP_RB_CNTL), 12u | (2u << 8) | (1u << 27));	/* 32 KB, blk 32 B, no rptr update */
 	con_hex2("ring", "base lo", rd(GR(R_CP_RB_BASE)), "cntl", rd(GR(R_CP_RB_CNTL)));
 
-	step("5h cp: SQE_CNTL = 1 (start)");
+	step("5i cp: SQE_CNTL = 1 (start)");
 	wr(GR(R_CP_SQE_CNTL), 1);
 	spin_ms(5);
 	cp_state("sqe on");
 
-	step("5h cp: CP_ME_INIT");
+	step("5i cp: CP_ME_INIT");
 	pkt7(CP_ME_INIT, 8);
 	out(0x2f);
 	out(0x3);
@@ -1327,20 +1333,20 @@ static void __attribute__((noreturn)) cp_stage(void)
 		hold_report(0);
 	}
 
-	step("5h cp: zap shader via TZ");
+	step("5i cp: zap shader via TZ");
 	int z = zap_load();
 	con_hex2("zap", "result", (uint32_t)z, "trust", rd(GR(R_SECVID_TRUST_CNTL)));
 	if (z)
 		hold_report(0);
 
-	step("5h cp: CP_SET_SECURE_MODE 0");
+	step("5i cp: CP_SET_SECURE_MODE 0");
 	pkt7(CP_SET_SECURE_MODE, 1);
 	out(0);
 	if (cp_kick("secure off"))
 		hold_report(0);
 	con_hex2("secure off", "trust", rd(GR(R_SECVID_TRUST_CNTL)), "", 0);
 
-	step("5h cp: mem write + reg write");
+	step("5i cp: mem write + reg write");
 	wr(CP_TEST_PA, 0);
 	wr(GR(R_CP_SCRATCH(2)), 0);
 	pkt7(CP_MEM_WRITE, 3);
