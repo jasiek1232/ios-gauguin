@@ -12,10 +12,10 @@ index 7021ee5..33b16c4 100644
  bsd/dev/sweet_usb.c			standard
 diff --git a/bsd/dev/gauguin_gpu.c b/bsd/dev/gauguin_gpu.c
 new file mode 100644
-index 0000000..e159014
+index 0000000..7329513
 --- /dev/null
 +++ b/bsd/dev/gauguin_gpu.c
-@@ -0,0 +1,1274 @@
+@@ -0,0 +1,1278 @@
 +/*
 + * gauguin: Adreno 619 (SM7225 lagoon) bring-up in the kernel, up to a
 + * running command processor (CP).
@@ -62,10 +62,14 @@ index 0000000..e159014
 +
 +#define LOG(...)        printf("GAUGUIN GPU: " __VA_ARGS__)
 +
-+/* ---- register and memory access (2 MB device windows) ---- */
++/*
++ * ---- register and memory access (64 KB device windows) ----
++ * 2 MB windows (as in flame) panicked in kmem_alloc (KERN_NO_SPACE) on the
++ * first ml_io_map at this point of the boot; ~60 small ones cover everything.
++ */
 +
-+#define WIN             0x200000ULL
-+#define NWIN            24
++#define WIN             0x10000ULL
++#define NWIN            128
 +
 +static struct {
 +	vm_offset_t va;
