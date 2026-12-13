@@ -208,5 +208,15 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      `pil_gpu_mem` 0x8b715400 fails with rc 0xffcfffba; the stock zap node has no memory-region), size = image span
      0x1000; copy .b02; `auth_and_reset` rc 0. Then CP_SET_SECURE_MODE 0 drops SECVID_TRUST_CNTL to 0.
    - **Result (5i):** CP_MEM_WRITE wrote 0xc0dec0de to memory and a PKT4 wrote 0x5eed5eed to CP_SCRATCH2, no faults.
-14. **Next:** GPU in the kernel (port the Pixel 4 flame GPU patches with the sequence above), Turnip + metal2vulkan;
-   display power, battery; later DVFS/thermal policy instead of fixed max clocks.
+14. **Adreno 619 CP running in the kernel (2026-12-13, patch 0096).** `bsd/dev/gauguin_gpu.c` runs the step-13
+   sequence in a kernel thread, structured after flame's `sweet_gpu.c`. Firmware comes from the ADT node `/gauguin-gpu`
+   (`mkadt.py --gpu-fw research/vendor/x/firmware`, local ADT only). GMU/GPU memory is the shim's low-bank 0xf0000000
+   area (not kernel-managed), mapped as device memory. Boot-arg `sweetgpu=N` starts it N s after init (off without it).
+   Live log, image `shim/out/shim-boot-gpu96c.img` (fast94 boot-args + `sweetgpu=90`): bw vote, CX on, SMRs
+   0x80000004/0x80000005, GMU booted in 1 ms, HFI up, GX on, zap loaded, secure mode off, CP test mem 0xc0dec0de
+   scratch2 0x5eed5eed, **bring-up done in 257 ms**; iOS keeps running.
+   - 2 MB `ml_io_map` windows (flame's size) panicked in `kmem_alloc` (KERN_NO_SPACE) at this point of the boot:
+     64 KB windows.
+   - rptr == wptr means fetched, not executed: wait for the CP's writes (the shim's screen output hid this).
+15. **Next:** GPU memory management and command submission for user space (flame's SweetAccelerator user client,
+   0096/0097/0115 there), then Turnip + metal2vulkan; display power, battery; later DVFS/thermal policy.
