@@ -230,5 +230,15 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      each, all values right), the always-on timestamp, buffer free, repeat runs reusing the window, and a
      CP_MEM_WRITE into an imported malloc'd buffer (`gputest import`, EL0 dc civac works): ALL PASS, faults 0.
    - Not yet: hang/fault recovery (a stuck fence only logs the CP and SMMU state), CP_PROTECT registers.
-16. **Next:** Turnip for the A619 (Mesa's darwin backend from flame) + a Vulkan smoke test, then metal2vulkan
-   (IOAcceleratorES / Metal plugin); GPU recovery and CP_PROTECT; display power, battery; later DVFS/thermal policy.
+16. **Turnip (Mesa Vulkan) on the A619 (2026-12-14).** Workflow `turnip` builds `libvulkan_freedreno.dylib` from Mesa
+   85fda3b3 plus UniXNU 6c56ecec's darwin-backend patches (fetched by commit, sha256-checked, not vendored) and
+   `tools/turnip/vktest`; both go to `/var/local/lib` and `/var/root`, and vktest sets `TU_DARWIN_SERVICE=GauguinGPU`.
+   Two kernel fixes in 0097 were needed: the tunnel method 0xffffffff (Turnip's selector probe) must succeed, and
+   every GPU block needs 64-bit addressing (msm sets all twelve `*_ADDR_MODE_CNTL`; with only CP/UCHE/TSB the
+   2D/3D/shader blocks dropped the high bits of the 4 GB+ client addresses: fill all wrong, compute hung in HLSQ/SP).
+   - **Result:** vktest over SSH, ALL PASS: device "Turnip Adreno (TM) 619", Vulkan 1.3; empty submit 0.056 ms
+     round trip; 1 MB fill+copy right (1.6 ms); a compute shader compiled on the phone (5.5 ms) writes 65536 right
+     values; a 256x256 triangle draw with the pipeline compiled on the phone renders right (red centre, blue clear).
+     No fence timeouts or SMMU faults in the kernel log.
+17. **Next:** metal2vulkan (IOAcceleratorES / Metal plugin, as flame's SweetMetal2); GPU recovery and CP_PROTECT;
+   display power, battery; later DVFS/thermal policy.
