@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/gauguin_gpu.c b/bsd/dev/gauguin_gpu.c
-index 14e00be..cdee861 100644
+index 14e00be..8052e97 100644
 --- a/bsd/dev/gauguin_gpu.c
 +++ b/bsd/dev/gauguin_gpu.c
 @@ -36,6 +36,7 @@
@@ -45,7 +45,32 @@ index 14e00be..cdee861 100644
  
  static void
  out(uint32_t v)
-@@ -1156,6 +1160,19 @@ cp_start(void)
+@@ -1139,9 +1143,21 @@ cp_start(void)
+ 	wr(GR(R_SECVID_TSB_CNTL), 0);
+ 	gw64(R_SECVID_TSB_BASE, 0);
+ 	wr(GR(R_SECVID_TSB_SIZE), 0);
+-	wr(GR(R_CP_ADDR_MODE_CNTL), 1);
+-	wr(GR(R_UCHE_ADDR_MODE), 1);
+-	wr(GR(R_SECVID_TSB_ADDR_MODE), 1);
++	/*
++	 * 64-bit addresses in every block (msm's a6xx_hw_init). Client buffers
++	 * live above 4 GB; a block left in 32-bit mode drops the high bits and
++	 * reads or writes the kernel's low mappings instead (vktest's fill came
++	 * back all wrong and the first compute dispatch hung in HLSQ/SP).
++	 */
++	static const uint16_t addr_mode[] = {
++		R_CP_ADDR_MODE_CNTL, 0x0c01 /* VSC */, 0x8601 /* GRAS */, 0x8e05 /* RB */,
++		0x9e01 /* PC */, 0xbe05 /* HLSQ */, 0xa601 /* VFD */, 0x9601 /* VPC */,
++		R_UCHE_ADDR_MODE, 0xae01 /* SP */, 0xb601 /* TPL1 */, R_SECVID_TSB_ADDR_MODE,
++	};
++	for (unsigned i = 0; i < sizeof(addr_mode) / sizeof(addr_mode[0]); i++) {
++		wr(GR(addr_mode[i]), 1);
++	}
++	wr(GR(0x50b), 0xffffffffu);                            /* RBBM_PERFCTR_GPU_BUSY_MASKED */
+ 	wr(GR(R_RBBM_VBIF_QOS), 3);
+ 	gw64(R_UCHE_WRITE_RANGE_MAX, 0x1fffffffff000ull + 0xfc0);
+ 	gw64(R_UCHE_TRAP_BASE, 0x1fffffffff000ull);
+@@ -1156,6 +1172,19 @@ cp_start(void)
  	wr(GR(R_CP_AHB_CNTL), 1);
  	wr(GR(R_RBBM_HANG_INT_CNTL), (1u << 30) | 0x3fffff);
  	wr(GR(R_UCHE_CLIENT_PF), (1u << 7) | 1);
@@ -65,7 +90,7 @@ index 14e00be..cdee861 100644
  
  	/* SQE microcode: the file minus its first dword. */
  	if (fw_sqe.len < 8 || fw_sqe.len > 0x10000) {
-@@ -1219,6 +1236,8 @@ cp_start(void)
+@@ -1219,6 +1248,8 @@ cp_start(void)
  	LOG("CP test after %d ms: rbbm 0x%x int0 0x%x hwfault 0x%x cpint 0x%x protect 0x%x cbfsr 0x%x\n",
  	    ms, rd(GR(R_RBBM_STATUS)), rd(GR(R_RBBM_INT_0_STATUS)), rd(GR(R_CP_HW_FAULT)),
  	    rd(GR(R_CP_INT_STATUS)), rd(GR(R_CP_PROTECT_STATUS)), rd(SMMU_CB(gmu_cb) + CB_FSR));
@@ -74,7 +99,7 @@ index 14e00be..cdee861 100644
  	LOG("CP test: mem 0x%x scratch2 0x%x -> %s\n", m, s,
  	    (!k && m == 0xc0dec0de && s == 0x5eed5eed) ? "OK" : "FAILED");
  	return (!k && m == 0xc0dec0de && s == 0x5eed5eed) ? 0 : -1;
-@@ -1291,4 +1310,394 @@ gauguin_gpu_ready(void)
+@@ -1291,4 +1322,394 @@ gauguin_gpu_ready(void)
  {
  	return gpu_ready;
  }
