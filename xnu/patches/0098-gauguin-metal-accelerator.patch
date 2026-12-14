@@ -1,0 +1,89 @@
+diff --git a/iokit/Kernel/arm/GauguinGPU.cpp b/iokit/Kernel/arm/GauguinGPU.cpp
+index a6aa8ee..2528d16 100644
+--- a/iokit/Kernel/arm/GauguinGPU.cpp
++++ b/iokit/Kernel/arm/GauguinGPU.cpp
+@@ -4,8 +4,8 @@
+  *
+  * A trimmed port of ios-flame's iokit/Kernel/arm/SweetAccelerator.cpp v2 part
+  * (https://github.com/NWylynko/ios-flame, MIT) onto bsd/dev/gauguin_gpu.c.
+- * Published as GauguinGPU (IOResources) when booted with sweetgpu=N; it is not
+- * an IOAcceleratorES yet, so Metal does not look for a plugin (a later step).
++ * Published as GauguinGPU (IOResources) when booted with sweetgpu=N, and with
++ * sweetmtl=2 also as GauguinAccelerator, the IOAcceleratorES Metal looks for.
+  *
+  * IOServiceOpen type 0x4147 or 2. Struct methods, either selector = method or
+  * tunnelled as {'NTNL', method, payload} through any selector. Each connection
+@@ -86,6 +86,57 @@ GauguinGPU::start(IOService *provider)
+ 	return true;
+ }
+ 
++/*
++ * The GPU as Metal sees it (as ios-flame's SweetAccelerator). Metal.framework
++ * (MTLRegisterDevices) iterates IOServiceMatching("IOAcceleratorES"), loads
++ * /System/Library/Extensions/<MetalPluginName>.bundle and calls
++ * -initWithAcceleratorPort: on its MetalPluginClassName with the service.
++ * SweetMetal2.bundle (workflow metal2: metal2vulkan + Turnip) is that plugin;
++ * Turnip's darwin backend opens IOAcceleratorES by default, which reaches the
++ * same user client. Published only with sweetgpu=N and sweetmtl=2: without it
++ * Metal finds no device and Core Animation keeps its software renderer.
++ */
++class IOAcceleratorES : public IOService {
++	OSDeclareDefaultStructors(IOAcceleratorES);
++};
++
++OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
++
++class GauguinAccelerator : public IOAcceleratorES {
++	OSDeclareDefaultStructors(GauguinAccelerator);
++
++public:
++	IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(GauguinAccelerator, IOAcceleratorES);
++
++IOService *
++GauguinAccelerator::probe(IOService *provider, SInt32 *score)
++{
++	uint32_t on = 0, mtl = 0;
++	PE_parse_boot_argn("sweetgpu", &on, sizeof(on));
++	PE_parse_boot_argn("sweetmtl", &mtl, sizeof(mtl));
++	return on && mtl == 2 ? IOService::probe(provider, score) : NULL;
++}
++
++bool
++GauguinAccelerator::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty("MetalPluginName", "SweetMetal2");
++	setProperty("MetalPluginClassName", "SweetMTL2Device");
++	setProperty("IOGLBundleName", "SweetMetal2");
++	setProperty("model", "Adreno 619");
++	setProperty(kIOUserClientClassKey, "GauguinGPUUserClient");
++	registerService();
++	IOLog("GAUGUIN GPU: IOAcceleratorES published (MetalPluginName SweetMetal2)\n");
++	return true;
++}
++
+ /* ---- user client ---- */
+ 
+ class GauguinGPUUserClient : public IOUserClient {
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 32c8a04..e6a9b70 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -87,6 +87,11 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = GauguinGPU;"
+     "   },"
++    "   {"
++    "     'IOClass'         = GauguinAccelerator;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = GauguinAccelerator;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
