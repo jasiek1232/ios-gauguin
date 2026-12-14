@@ -1,0 +1,164 @@
+name: metal2
+
+# Metal on the Adreno 619: SweetMetal2.bundle (a Metal.framework plugin) and
+# m2vtest, as ios-flame builds them (phone/metal2/build.sh,
+# tools/build-m2v-bridge.sh). The chain is Metal frontend (ObjC++) ->
+# metal2vulkan runtime (Rust: AIR -> SPIR-V, the Metal object model on
+# Vulkan) -> Turnip (the libvulkan_freedreno.dylib of the latest `turnip`
+# run, put inside the bundle) -> GauguinGPU (xnu/patches/0097).
+#
+# Third-party sources are fetched by commit and checked by sha256, never
+# copied into this repo:
+#   metal2vulkan 720ef1ce (UniXNU's pin; GPL-2.0-or-later OR LGPL-3.0-or-later)
+#   ios-flame 745c4341 phone/metal2 (MIT; the bridge and frontend are
+#   UniXNU's NativeMetal, MIT) and its metal2vulkan patches.
+#
+# On the phone: m2vtest runs the bridge's self-test (compute, render, host
+# import, every QuartzCore pipeline) without touching the GUI:
+#   TU_DARWIN_SERVICE=GauguinGPU ./m2vtest /var/local/lib/libvulkan_freedreno.dylib
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [gauguin]
+    paths:
+      - "tools/metal2/**"
+      - ".github/workflows/metal2.yml"
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  M2V_COMMIT: 720ef1ce9ae2a2068999a8675717418b9416283e
+  FLAME_COMMIT: 745c4341af86089efb0df851fa8a27fb8face624
+  RUST: 1.98.0
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Turnip from the latest turnip run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          id=$(gh run list -R "$GITHUB_REPOSITORY" -w turnip.yml -b gauguin -s success -L 1 --json databaseId --jq '.[0].databaseId')
+          gh run download "$id" -R "$GITHUB_REPOSITORY" -n turnip -D turnip
+          (cd turnip && shasum -a 256 -c SHA256SUMS)
+          mkdir -p out/logs
+          echo "turnip run $id" > out/SOURCES.txt
+
+      - name: Toolchain
+        run: |
+          set -e
+          brew install llvm >/dev/null 2>&1 || true
+          rustup toolchain install "$RUST" --profile minimal -t aarch64-apple-ios
+          rustc +"$RUST" --version
+
+      - name: Sources
+        run: |
+          set -e
+          git init -q m2v
+          git -C m2v fetch -q --depth 1 https://github.com/steelbrain/metal2vulkan.git "$M2V_COMMIT"
+          git -C m2v checkout -q FETCH_HEAD
+          test "$(git -C m2v rev-parse HEAD)" = "$M2V_COMMIT"
+          base=https://raw.githubusercontent.com/NWylynko/ios-flame/$FLAME_COMMIT/phone/metal2
+          mkdir -p src/bridge/patches
+          while read sum p; do
+            curl -fsSL -o "src/$p" "$base/$p"
+            echo "$sum  src/$p" | shasum -a 256 -c -
+          done <<'EOF'
+          7424a5efc6c97cbf90ae7ab25f516715937060813330a7245a6eecdd088bb1b2 SweetMetal2.mm
+          7620cd1b7e62c1b9b8b76332197dfe934a98372490ba5501e47234e53ccec649 NativeBridgeMetalFrontend.mm
+          50e6fbc267b7d77d46bce3cd86b0842bce738f5a4a0c5cdd2b1054d10477bfc2 NativeBridgeMetalFrontend.h
+          a55297a605418d317edf2e69f7c61c1e8d82e276d2149a9a7dee08574de19bf6 m2vtest.c
+          82f7230b96029d524d5b34207b4519d485e2d79cd72e8502551b59783c7c5914 Info.plist
+          10bc30e6f2f9ee8c9d92d16f3355c2fa9698f228e7462b01efb6ec750ab76862 bridge/NativeMetalBridge.rs
+          5deb52c8cbb9097e8431f719cced1b534eed5a1e87410ca86f78478c09b08448 bridge/NativeMetalBridge.h
+          46cb745efed78852f12395860d8eb4e2eb69061428c3722f0971e577440c2ca3 bridge/NativeMetalObjects.rs
+          6b63ddce1cbe084b458ad7bc6d0d06bba6d2bd917f7c15b7f51a8a4aca16895b bridge/NativeMetalObjects.h
+          c51a32dfc2140d3d56f796a3a7010e574f2e3649b97c42e010303ad57f848265 bridge/LICENSE
+          4873084b07b44f7dd3dc3419fb8d758e275fd630435a3c7de3939219a41f5846 bridge/patches/0001-optional-constant-output-members.patch
+          fc1d13dc6e8fbdb0f7bc5e7e5a8144e4e1a4a148586a89384d4ed7645b7c2712 bridge/patches/0002-resource-wait-storage-dependencies.patch
+          f734b0811904ff096df4f7f0b44e410f0ad046af1bda8ee2a4b52363b3cd92ba bridge/patches/0003-cache-device-entry-point-priming.patch
+          1b00fe99626deffb1343b676d12c6929c4eafe9710f175ce97f13ffcc788a5c1 bridge/patches/0004-fold-constant-global-field-loads.patch
+          03e9968db60fead33992d941a18f37291afc18b9fc981f388f844450c3ec35b4 bridge/patches/0005-keep-module-decodes-and-profile-fingerprints.patch
+          3ee976e3e134c1f0fc1758c910fe75768a1338286ecf55970537fa783f3298cf bridge/patches/0006-skip-draws-without-a-pipeline.patch
+          9a9fdc8ef1050142c196c50fe22880db657f8c6c4c41b96706468024b6c94a00 bridge/patches/0100-sweet-8mb-memory-blocks.patch
+          3b031122cfc8f82e86ece7f98b95d64c16a272527dc226d35f4eaf42e5bb273f bridge/patches/0101-sweet-padded-writers-alias.patch
+          EOF
+          for p in src/bridge/patches/*.patch tools/metal2/patches/*.patch; do
+            [ -f "$p" ] || continue
+            git -C m2v apply --whitespace=nowarn "$PWD/$p"
+            echo "applied $p"
+          done
+          echo "metal2vulkan $M2V_COMMIT + ios-flame $FLAME_COMMIT phone/metal2 (+ its patches)" >> out/SOURCES.txt
+
+      - name: Bridge (Rust staticlib)
+        run: |
+          set -e
+          B=$PWD/bridge-build
+          mkdir -p "$B"
+          LLVM_AS=$(brew --prefix llvm)/bin/llvm-as
+          "$LLVM_AS" -o "$B/runtime_examples.air" m2v/crates/metal2vulkan-validation/fixtures/public/examples/runtime_examples.ll
+          "$LLVM_AS" -o "$B/function_constant.air" m2v/crates/metal2vulkan-validation/fixtures/public/kernel_function_constant_gate_fold.ll
+          cat > "$B/Cargo.toml" <<EOF
+          [package]
+          name = "native-metal-bridge"
+          version = "0.1.0"
+          edition = "2024"
+          rust-version = "1.98"
+          [workspace]
+          [lib]
+          crate-type = ["staticlib"]
+          path = "$PWD/src/bridge/NativeMetalBridge.rs"
+          [dependencies]
+          metal2vulkan = { path = "$PWD/m2v/crates/metal2vulkan", features = ["ash"] }
+          metal2vulkan-runtime = { path = "$PWD/m2v/crates/metal2vulkan-runtime" }
+          libc = "0.2"
+          sha2 = { version = "0.10", features = ["asm"] }
+          [profile.release]
+          panic = "unwind"
+          debug = 1
+          EOF
+          NMB_FIXTURE_AIR=$B/runtime_examples.air NMB_FC_AIR=$B/function_constant.air IPHONEOS_DEPLOYMENT_TARGET=16.0 \
+            cargo +"$RUST" build --release --manifest-path "$B/Cargo.toml" --target aarch64-apple-ios \
+            --target-dir "$B/target" > out/logs/bridge.log 2>&1 \
+            || { grep -E "^error" -A8 out/logs/bridge.log | head -80; exit 1; }
+          cp "$B/target/aarch64-apple-ios/release/libnative_metal_bridge.a" bridge-build/
+
+      - name: SweetMetal2.bundle and m2vtest
+        run: |
+          set -e
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          CC="xcrun -sdk iphoneos clang -arch arm64 -isysroot $SDK -miphoneos-version-min=16.0"
+          BR=bridge-build/libnative_metal_bridge.a
+          B=out/SweetMetal2.bundle
+          mkdir -p "$B"
+          cd src
+          $CC -x objective-c++ -std=c++17 -fobjc-arc -O2 -g -Wall -Wno-deprecated-declarations -Wno-unused-function -bundle \
+            -o "../$B/SweetMetal2" SweetMetal2.mm NativeBridgeMetalFrontend.mm -x none "../$BR" -Wl,-dead_strip -lc++ \
+            -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation \
+            2>&1 | grep -v "was built for newer 'iOS' version" || true
+          $CC -O2 -Wall -o ../out/m2vtest m2vtest.c "../$BR" -Wl,-dead_strip 2>&1 | grep -v "was built for newer" || true
+          cd ..
+          test -f "$B/SweetMetal2" && test -f out/m2vtest
+          dsymutil "$B/SweetMetal2" -o out/SweetMetal2.dSYM 2>/dev/null || true
+          strip -x "$B/SweetMetal2" out/m2vtest
+          cp src/Info.plist "$B/Info.plist"
+          cp turnip/libvulkan_freedreno.dylib "$B/"
+          codesign -f -s - "$B/libvulkan_freedreno.dylib"
+          codesign -f -s - "$B"
+          codesign -f -s - out/m2vtest
+          # iOS 16 lacks symbols newer SDKs declare: weak imports resolve to NULL there
+          nm -m "$B/SweetMetal2" out/m2vtest | grep "weak external" | grep -v "dynamically looked up" | tee out/logs/weak-imports.txt || true
+          cd out && shasum -a 256 m2vtest SweetMetal2.bundle/SweetMetal2 SweetMetal2.bundle/libvulkan_freedreno.dylib | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: metal2
+          path: out
