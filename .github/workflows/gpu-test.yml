@@ -14,7 +14,8 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15
+    # repo variable MAC_RUNNER = ["self-hosted","gauguin-mac"] (tools/mac-runner-setup.sh); unset = GitHub's macos-15
+    runs-on: ${{ fromJSON(vars.MAC_RUNNER || '"macos-15"') }}
     steps:
       - uses: actions/checkout@v4
 

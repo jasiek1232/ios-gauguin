@@ -41,7 +41,8 @@ jobs:
     # 'macos-14-arm64-us-default' is not supported"). macos-15 only ships Xcode 16.x,
     # whose iig emits IORPC.kernelContent; xnu/patches/0000-iorpc-kernelcontent-for-xcode16-iig.patch
     # adds that field to this older xnu.
-    runs-on: macos-15
+    # repo variable MAC_RUNNER = ["self-hosted","gauguin-mac"] (tools/mac-runner-setup.sh); unset = GitHub's macos-15
+    runs-on: ${{ fromJSON(vars.MAC_RUNNER || '"macos-15"') }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -62,16 +63,20 @@ jobs:
       - name: Deps
         run: |
           brew install jq gum bash cmake ninja
-          # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
-          sudo mkdir -p /usr/local/bin
-          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
-          sudo chmod +x /usr/local/bin/xcodes
+          # build.sh only checks that xcodes exists (Xcode is preinstalled); no sudo:
+          # a self-hosted runner cannot answer a password prompt
+          mkdir -p "$RUNNER_TEMP/bin"
+          printf '#!/bin/sh\nexit 0\n' > "$RUNNER_TEMP/bin/xcodes"
+          chmod +x "$RUNNER_TEMP/bin/xcodes"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           sw_vers
           ls -d /Applications/Xcode*.app
           XC=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -1)
           [ -n "$XC" ] || XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
-          sudo xcode-select -s "$XC"
+          export DEVELOPER_DIR=$XC/Contents/Developer
+          # the KDK install in build.sh needs sudo: on the Mac it is installed once by mac-runner-setup.sh
+          ls -d /Library/Developer/KDKs/KDK_13.5_22G74.kdk || [ "$RUNNER_ENVIRONMENT" = github-hosted ]
           xcodebuild -version
           xcrun --find iig
 
