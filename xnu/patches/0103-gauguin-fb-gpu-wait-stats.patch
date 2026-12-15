@@ -1,0 +1,63 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 4c17864..87632d7 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -127,6 +127,9 @@ public:
+ 	bool          fDeferred;      /* a copy waits for fPendingFence: retry every tick */
+ 	uint32_t      fDeferTicks;    /* ticks waited so far: after 6 (0.1 s) copy anyway */
+ 	uint32_t      fStatWaits;     /* vsync ticks a copy waited for the GPU, this window */
++	uint64_t      fStatWaitAbs;   /* swap time spent waiting for the GPU (abs units) */
++	uint64_t      fStatWaitMax;   /* longest such wait */
++	uint32_t      fStatFence0;    /* GPU fence at window start: submits per window */
+ 	uint32_t      fStatLate;      /* copies made before the GPU finished (waited 0.1 s) */
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+@@ -351,13 +354,19 @@ AppleCLCD::stats(uint64_t now)
+ 	uint64_t ms = win_ns / 1000000;
+ 	uint64_t swaps = sweet_fb_swap_count - fStatSwaps0;
+ 	uint64_t vsyncs = fVsyncCount - fStatVsync0;
+-	char line[240];
++	uint64_t wavg_ns = 0, wmax_ns;
++	if (fStatWaits != 0) {
++		absolutetime_to_nanoseconds(fStatWaitAbs / fStatWaits, &wavg_ns);
++	}
++	absolutetime_to_nanoseconds(fStatWaitMax, &wmax_ns);
++	char line[300];
+ 	snprintf(line, sizeof(line),
+-	    "swaps %llu.%llu/s presents %llu.%llu/s vsync %llu.%llu/s copy avg %llu us max %llu us cpus 0x%x gpu waits %u late %u",
++	    "swaps %llu.%llu/s presents %llu.%llu/s vsync %llu.%llu/s copy avg %llu us max %llu us cpus 0x%x gpu waits %u (avg %llu max %llu us) late %u submits %u",
+ 	    swaps * 1000 / ms, (swaps * 10000 / ms) % 10,
+ 	    (uint64_t)fStatPresents * 1000 / ms, ((uint64_t)fStatPresents * 10000 / ms) % 10,
+ 	    vsyncs * 1000 / ms, (vsyncs * 10000 / ms) % 10,
+-	    avg_ns / 1000, max_ns / 1000, fStatCpus, fStatWaits, fStatLate);
++	    avg_ns / 1000, max_ns / 1000, fStatCpus, fStatWaits, wavg_ns / 1000, wmax_ns / 1000, fStatLate, gauguin_gpu_last_fence() - fStatFence0);
++	fStatFence0 = gauguin_gpu_last_fence();
+ 	IOLog("SWEET FB: stats %s\n", line);
+ 	setProperty("sweet-fb-stats", line);
+ 	fStatT0 = now;
+@@ -365,6 +374,8 @@ AppleCLCD::stats(uint64_t now)
+ 	fStatSwaps0 = sweet_fb_swap_count;
+ 	fStatPresents = 0;
+ 	fStatWaits = 0;
++	fStatWaitAbs = 0;
++	fStatWaitMax = 0;
+ 	fStatLate = 0;
+ 	fStatCopyAbs = 0;
+ 	fStatCopyMax = 0;
+@@ -430,10 +441,16 @@ AppleCLCD::swap(const uint8_t *rec)
+ 		IOLockUnlock(fLock);
+ 		if (!off) {
+ 			if (fence != 0 && gauguin_gpu_wait_fence_ns(fence, 0) != 0) {
++				uint64_t w0 = mach_absolute_time();
+ 				fStatWaits++;
+ 				if (gauguin_gpu_wait_fence_ns(fence, 100ULL * NSEC_PER_MSEC) != 0) {
+ 					fStatLate++;
+ 				}
++				uint64_t w = mach_absolute_time() - w0;
++				fStatWaitAbs += w;
++				if (w > fStatWaitMax) {
++					fStatWaitMax = w;
++				}
+ 			}
+ 			IOLockLock(fPresentLock);
+ 			uint64_t t0 = mach_absolute_time();
