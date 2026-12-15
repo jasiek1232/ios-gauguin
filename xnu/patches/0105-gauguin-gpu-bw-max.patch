@@ -1,0 +1,27 @@
+diff --git a/bsd/dev/gauguin_gpu.c b/bsd/dev/gauguin_gpu.c
+index 9898cae..c7a9353 100644
+--- a/bsd/dev/gauguin_gpu.c
++++ b/bsd/dev/gauguin_gpu.c
+@@ -362,7 +362,8 @@ static const uint32_t ddr[13][3] = {
+ 
+ /*
+  * The GPU's path to DDR (Linux gfx-mem: MC0 + SH0 + ACV), a level of the
+- * a619 bw table (boot-arg sweetgpubw=1..12, default 6), active-only through
++ * a619 bw table (boot-arg sweetgpubw=1..12, default 12: level 6 left Metal frames
++ * memory-bound, 50-100 ms of GPU time, and the panel copy at 7-10 ms), active-only through
+  * one idle active TCS of the apps RSC.
+  */
+ static int
+@@ -371,10 +372,10 @@ bus_vote(void)
+ 	uint32_t addr[3] = { cmddb_entry(0x0030434d, 0, NULL, NULL),     /* MC0 */
+ 		             cmddb_entry(0x00304853, 0, NULL, NULL),     /* SH0 */
+ 		             cmddb_entry(0x00564341, 0, NULL, NULL) };   /* ACV */
+-	uint32_t bw = 6;
++	uint32_t bw = 12;
+ 	PE_parse_boot_argn("sweetgpubw", &bw, sizeof(bw));
+ 	if (bw < 1 || bw > 12) {
+-		bw = 6;
++		bw = 12;
+ 	}
+ 	const uint32_t *data = ddr[bw];
+ 	if (!addr[0] || !addr[1] || !addr[2]) {
