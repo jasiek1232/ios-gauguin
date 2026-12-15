@@ -264,6 +264,19 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
    - **Result (mtl108, sysmem):** home screen, apps and animations on the GPU, no glitches, 21-23 frames/s while
      swiping (7-12 with the copy in the swap call), no GPU hang with `nolrz,noubwc`. UBWC hangs the GPU (CP, VBIF,
      CCU, LRZ, UCHE busy, no fault; registers match msm), LRZ hung once in three boots: both off for now.
+   - **Toward 60 fps (0109 + metal2 frontend patch, untested batch):** where a frame went at 22 fps: GPU 15-35 ms
+     for 8-15 render passes / 8-17 Mpx (an idle 2.7 Mpx frame takes ~5.5 ms, ~0.5 Gpx/s in sysmem), panel copy
+     5-6 ms on the present thread (in parallel). Changes: DCVS default level 7 (850 MHz, RPMh level 416, stock
+     speed-bin 0; `sweetgpufreq=5` = the tested 650 MHz, image `mtl109safe`); fence waits poll 20 us only for the
+     first 0.2 ms, then 100/250 us (delay() sleeps on a timer here, so 20 us polls of a frame-long wait were
+     interrupts and context switches); the vsync timer re-arms from fixed 16.667 ms deadlines (was ~57 ticks/s);
+     each submit stamps CP_ALWAYS_ON_COUNTER before and after its IBs, and the 5 s FB line adds `gpu busy N ms of
+     M (P%), S submits, U us each`. Frontend (`tools/metal2/frontend-patches/0001`): surfaces whose IOSurface seed
+     has not changed since their last clean are not cleaned again (every 64th use is), `SWEET_FLUSH_ALL=1` in
+     `/var/local/mtl2-env` restores cleaning all; telemetry `J surface cache ... skip=`. Installed as the
+     bundle's SweetMetal2 only, keeping the phone's Turnip; the previous bundle is `/var/local/SweetMetal2.bundle.mtl108`.
+     Biggest remaining lever is the frame's pixel count: Reduce Transparency (Settings > Accessibility > Display &
+     Text Size) removes the blur passes.
 18. **Next:** UBWC hang (would cut GPU memory traffic); CPU side of a frame (CoreAnimation + translation, now the
    limit); widgets (chronod / RenderBox not on Metal); GPU recovery and CP_PROTECT; display power, battery; later
    DVFS/thermal policy (the GPU clock and DDR vote are fixed at maximum-ish levels).
