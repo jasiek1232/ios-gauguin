@@ -1,0 +1,210 @@
+diff --git a/bsd/dev/gauguin_gpu.c b/bsd/dev/gauguin_gpu.c
+index c7a9353..ce317a0 100644
+--- a/bsd/dev/gauguin_gpu.c
++++ b/bsd/dev/gauguin_gpu.c
+@@ -950,13 +950,14 @@ gmu_hfi(void)
+ 	/*
+ 	 * DCVS vote (msm's legacy a6xx_gmu_set_freq), then OOB GPU_SET (GX on,
+ 	 * GPU registers reachable). Level 1 (253 MHz) made Metal's frames slow;
+-	 * boot-arg sweetgpufreq=1..7 picks gpu_khz[] (default 5, 650 MHz). The
++	 * boot-arg sweetgpufreq=1..7 picks gpu_khz[] (default 7, 850 MHz, the top
++	 * level of the stock speed-bin 0 table; 5 = 650 MHz ran stable). The
+ 	 * GMU sets the GX voltage from the perf table's ARC votes.
+ 	 */
+-	uint32_t lvl = 5;
++	uint32_t lvl = 7;
+ 	PE_parse_boot_argn("sweetgpufreq", &lvl, sizeof(lvl));
+ 	if (lvl < 1 || lvl >= NGPU) {
+-		lvl = 5;
++		lvl = 7;
+ 	}
+ 	LOG("DCVS: level %u, %u MHz\n", lvl, gpu_khz[lvl] / 1000);
+ 	wr(GR(GMU_DCVS_ACK), 0);
+@@ -1382,6 +1383,10 @@ gauguin_gpu_ready(void)
+ #define RING_DW         (0x8000u / 4)
+ #define CP_EVENT_WRITE  0x46
+ #define CP_INDIRECT_BUFFER 0x3f
++#define CP_REG_TO_MEM   0x3e
++/* GPU time per submit: CP_ALWAYS_ON_COUNTER at the start and end of each, by fence */
++#define TS_SLOTS        256
++#define TS_PA(f, e)     (CP_FENCE_PA + 0x1000 + 16 * ((f) % TS_SLOTS) + 8 * (e))
+ 
+ uint64_t gauguin_gpu_pool_avail(void);
+ int gauguin_gpu_pool_alloc(uint64_t bytes, uint64_t *pa);
+@@ -1393,6 +1398,7 @@ void gauguin_gpu_unmap_at(uint64_t iova, uint64_t len);
+ uint32_t gauguin_gpu_submit(const uint64_t *iova, const uint32_t *dwords, unsigned n, bool *busy);
+ uint32_t gauguin_gpu_last_fence(void);
+ uint32_t gauguin_gpu_clock_khz(uint32_t *level, int *rc, uint32_t *ret);
++uint64_t gauguin_gpu_busy_us(uint32_t *submits);
+ int gauguin_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns);
+ uint64_t gauguin_gpu_timestamp(void);
+ uint64_t gauguin_gpu_faults(void);
+@@ -1637,7 +1643,7 @@ pkt7_hdr(uint32_t op, uint32_t cnt)
+ uint32_t
+ gauguin_gpu_submit(const uint64_t *iova, const uint32_t *dwords, unsigned nib, bool *busy)
+ {
+-	uint32_t dw[4 + 4 * SUBMIT_MAX + 1 + 5], n = 0, fence;
++	uint32_t dw[4 + 4 + 4 * SUBMIT_MAX + 1 + 4 + 5], n = 0, fence;
+ 	uint64_t fva = GVA(CP_FENCE_PA);
+ 	*busy = false;
+ 	if (!gpu_ready || nib == 0 || nib > SUBMIT_MAX) {
+@@ -1645,6 +1651,11 @@ gauguin_gpu_submit(const uint64_t *iova, const uint32_t *dwords, unsigned nib, b
+ 	}
+ 	lck_mtx_lock(&gauguin_gpu_lock);
+ 	fence = fence_next + 1;
++	uint64_t ts0 = GVA(TS_PA(fence, 0)), ts1 = GVA(TS_PA(fence, 1));
++	dw[n++] = pkt7_hdr(CP_REG_TO_MEM, 3);                  /* start: CP_ALWAYS_ON_COUNTER, 64-bit */
++	dw[n++] = 0x980 | (2u << 18) | (1u << 30);
++	dw[n++] = (uint32_t)ts0;
++	dw[n++] = (uint32_t)(ts0 >> 32);
+ 	dw[n++] = pkt7_hdr(CP_EVENT_WRITE, 1);
+ 	dw[n++] = 0x18;                                         /* PC_CCU_INVALIDATE_DEPTH */
+ 	dw[n++] = pkt7_hdr(CP_EVENT_WRITE, 1);
+@@ -1656,6 +1667,10 @@ gauguin_gpu_submit(const uint64_t *iova, const uint32_t *dwords, unsigned nib, b
+ 		dw[n++] = dwords[i] & 0xfffff;
+ 	}
+ 	dw[n++] = pkt7_hdr(CP_WAIT_FOR_IDLE, 0);
++	dw[n++] = pkt7_hdr(CP_REG_TO_MEM, 3);                  /* end, after the work is idle */
++	dw[n++] = 0x980 | (2u << 18) | (1u << 30);
++	dw[n++] = (uint32_t)ts1;
++	dw[n++] = (uint32_t)(ts1 >> 32);
+ 	dw[n++] = pkt7_hdr(CP_EVENT_WRITE, 4);
+ 	dw[n++] = 0x04;                                         /* CACHE_FLUSH_TS: lands once caches are clean */
+ 	dw[n++] = (uint32_t)fva;
+@@ -1708,7 +1723,13 @@ gauguin_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns)
+ 		if (ns >= timeout_ns) {
+ 			break;
+ 		}
+-		delay(20);
++		/*
++		 * delay() blocks on a timer here (cpu_idle_latency is 0): every
++		 * 20 us poll was an interrupt and two context switches for each
++		 * waiter, taken from CoreAnimation. Short waits keep 20 us steps,
++		 * longer ones (a frame: 10-40 ms) back off to 100 and 250 us.
++		 */
++		delay(ns < 200000 ? 20 : ns < 2000000 ? 100 : 250);
+ 	}
+ 	if (ns >= 1000000000ULL && logged != fence) {
+ 		uint64_t c = SMMU_CB(gmu_cb);
+@@ -1761,6 +1782,35 @@ gauguin_gpu_clock_khz(uint32_t *level, int *rc, uint32_t *ret)
+ 	return khz;
+ }
+ 
++/*
++ * GPU busy time of the submits retired since the last call, in us (from the
++ * per-submit always-on stamps), and how many submits that was.
++ */
++uint64_t
++gauguin_gpu_busy_us(uint32_t *submits)
++{
++	static uint32_t accounted;
++	uint64_t ticks = 0;
++	*submits = 0;
++	if (!gpu_ready) {
++		return 0;
++	}
++	uint32_t done = fence_done_value();
++	if (accounted == 0 || (int32_t)(done - accounted) > TS_SLOTS - 8 || (int32_t)(done - accounted) < 0) {
++		accounted = done > TS_SLOTS - 8 ? done - (TS_SLOTS - 8) : 0;
++	}
++	for (uint32_t f = accounted + 1; (int32_t)(done - f) >= 0; f++) {
++		uint64_t a = (uint64_t)rd(TS_PA(f, 0)) | (uint64_t)rd(TS_PA(f, 0) + 4) << 32;
++		uint64_t b = (uint64_t)rd(TS_PA(f, 1)) | (uint64_t)rd(TS_PA(f, 1) + 4) << 32;
++		if (b > a && b - a < 19200000ULL * 5) {
++			ticks += b - a;
++			(*submits)++;
++		}
++	}
++	accounted = done;
++	return ticks * 10 / 192;                /* 19.2 MHz ticks -> us */
++}
++
+ uint64_t
+ gauguin_gpu_timestamp(void)
+ {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 3e52abe..6d5c0b9 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -48,6 +48,7 @@ extern "C" uint32_t gauguin_gpu_last_fence(void);
+ static bool sweet_fb_gpu_surfaces(void);
+ static void sweet_fb_rec_use(const uint8_t *rec, int delta);
+ extern "C" uint32_t gauguin_gpu_clock_khz(uint32_t *level, int *rc, uint32_t *ret);
++extern "C" uint64_t gauguin_gpu_busy_us(uint32_t *submits);
+ extern "C" int gauguin_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns);
+ 
+ 
+@@ -109,6 +110,8 @@ class AppleCLCD : public IOMobileFramebuffer {
+ 	IOWorkLoop         *fWorkLoop;
+ 	IOTimerEventSource *fVsync;
+ 	uint64_t            fVsyncCount;
++	uint64_t            fVsyncNext;     /* deadline of the next tick (abs): fixed 60 Hz, no drift */
++	void armVsync(IOTimerEventSource *t);
+ 
+ 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
+ 
+@@ -253,6 +256,22 @@ AppleCLCD::start(IOService *provider)
+ 	return true;
+ }
+ 
++/*
++ * Re-arm from fixed deadlines: re-arming SWEET_FB_VSYNC_US after each tick's
++ * work gave ~57 ticks/s, and Core Animation paces its frames by these.
++ */
++void
++AppleCLCD::armVsync(IOTimerEventSource *t)
++{
++	uint64_t period, now = mach_absolute_time();
++	nanoseconds_to_absolutetime(16666667ULL, &period);
++	fVsyncNext = fVsyncNext ? fVsyncNext + period : now + period;
++	if (fVsyncNext <= now) {
++		fVsyncNext = now + period;      /* fell behind: skip, do not burst */
++	}
++	t->wakeAtTime(fVsyncNext);
++}
++
+ void
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+@@ -286,7 +305,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 				}
+ 			}
+ 		}
+-		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++		fb->armVsync(sender);
+ 		return;
+ 	}
+ 	if (fb->fAsync) {
+@@ -296,7 +315,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		}
+ 		IOLockUnlock(fb->fLock);
+ 		fb->stats(now);
+-		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++		fb->armVsync(sender);
+ 		return;
+ 	}
+ 	bool flush = fb->fDirty && (fb->fDeferred || (count % fb->fFlushTicks) == 0);
+@@ -345,7 +364,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		fb->fStatCpus |= 1u << (cpu_number() & 31);
+ 	}
+ 	fb->stats(now);
+-	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++	fb->armVsync(sender);
+ }
+ 
+ /* gauguin, boot-arg sweetmtl=2: backboardd renders its frames with Metal on the Adreno */
+@@ -469,8 +488,12 @@ AppleCLCD::stats(uint64_t now)
+ 		uint32_t lvl, ret;
+ 		int rc;
+ 		uint32_t khz = gauguin_gpu_clock_khz(&lvl, &rc, &ret);
+-		IOLog("SWEET FB: gpu clock %u MHz (cycles/s over 5 s), dcvs level %u oob %d return 0x%x, ddr bw level %u\n",
+-		    khz / 1000, lvl & 0xff, rc, ret, lvl >> 8);
++		uint32_t nsub = 0;
++		uint64_t busy = gauguin_gpu_busy_us(&nsub);
++		IOLog("SWEET FB: gpu clock %u MHz (cycles/s over 5 s), dcvs level %u oob %d return 0x%x, ddr bw level %u; "
++		    "gpu busy %llu ms of %llu (%llu%%), %u submits, %llu us each\n",
++		    khz / 1000, lvl & 0xff, rc, ret, lvl >> 8, busy / 1000, ms, ms ? busy / 10 / ms : 0, nsub,
++		    nsub ? busy / nsub : 0);
+ 	}
+ 	setProperty("sweet-fb-stats", line);
+ 	fStatT0 = now;
