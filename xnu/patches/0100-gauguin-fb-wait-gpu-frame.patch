@@ -1,0 +1,108 @@
+diff --git a/bsd/dev/gauguin_gpu.c b/bsd/dev/gauguin_gpu.c
+index 8052e97..ce305bb 100644
+--- a/bsd/dev/gauguin_gpu.c
++++ b/bsd/dev/gauguin_gpu.c
+@@ -1655,6 +1655,13 @@ gauguin_gpu_submit(const uint64_t *iova, const uint32_t *dwords, unsigned nib, b
+ 	return fence;
+ }
+ 
++/* The newest fence queued so far (0: none, or the GPU is not up): what a frame swapped now waits for. */
++uint32_t
++gauguin_gpu_last_fence(void)
++{
++	return gpu_ready ? fence_next : 0;
++}
++
+ /* Wait up to timeout_ns (0: look once): 0 done, 1 timeout. A wait over 1 s logs the CP state once per fence. */
+ int
+ gauguin_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns)
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index ddceb61..c4678f0 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -43,6 +43,9 @@ static uint64_t sweet_fb_swap_count;
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
++extern "C" uint32_t gauguin_gpu_last_fence(void);
++extern "C" int gauguin_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns);
++
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -119,6 +122,9 @@ public:
+ 	bool          fConsolePaused;
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
+ 	bool          fDirty;
++	uint32_t      fPendingFence;  /* sweetmtl=2: GPU work queued when fPending was swapped */
++	bool          fDeferred;      /* a copy waits for fPendingFence: retry every tick */
++	uint32_t      fDeferTicks;    /* ticks waited so far: after 30 (0.5 s) copy anyway */
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;
+@@ -257,7 +263,22 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 		return;
+ 	}
+-	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
++	bool flush = fb->fDirty && (fb->fDeferred || (count % fb->fFlushTicks) == 0);
++	if (flush && fb->fPendingFence != 0 && fb->fDeferTicks < 30 &&
++	    gauguin_gpu_wait_fence_ns(fb->fPendingFence, 0) != 0) {
++		/*
++		 * The GPU has not finished the frame yet (Metal commits it, then
++		 * backboardd swaps at once): copying now shows it half drawn, with
++		 * layers missing for a frame. Try again at the next vsync tick.
++		 */
++		fb->fDeferred = true;
++		fb->fDeferTicks++;
++		flush = false;
++	}
++	if (flush) {
++		fb->fDeferred = false;
++		fb->fDeferTicks = 0;
++	}
+ 	uint8_t *rec = NULL;
+ 	if (flush) {
+ 		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+@@ -283,6 +304,19 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ }
+ 
++/* gauguin, boot-arg sweetmtl=2: backboardd renders its frames with Metal on the Adreno */
++static bool
++sweet_fb_gpu_surfaces(void)
++{
++	static int on = -1;
++	if (on < 0) {
++		uint32_t mtl = 0;
++		PE_parse_boot_argn("sweetmtl", &mtl, sizeof(mtl));
++		on = mtl == 2;
++	}
++	return on != 0;
++}
++
+ /* Every 5 s: swaps/s from iOS, panel copies/s, copy time, real vsync rate. */
+ void
+ AppleCLCD::stats(uint64_t now)
+@@ -364,6 +398,7 @@ AppleCLCD::swap(const uint8_t *rec)
+ {
+ 	IOLockLock(fLock);
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++	fPendingFence = sweet_fb_gpu_surfaces() ? gauguin_gpu_last_fence() : 0;
+ 	fDirty = true;
+ 	IOLockUnlock(fLock);
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+@@ -375,12 +410,7 @@ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
+-	static int gpu_surfaces = -1;
+-	if (gpu_surfaces < 0) {
+-		uint32_t mtl = 0;
+-		PE_parse_boot_argn("sweetmtl", &mtl, sizeof(mtl));
+-		gpu_surfaces = mtl == 2;
+-	}
++	bool gpu_surfaces = sweet_fb_gpu_surfaces();
+ 
+ 
+ 	if (!fConsolePaused) {
