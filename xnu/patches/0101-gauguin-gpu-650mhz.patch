@@ -1,0 +1,102 @@
+diff --git a/bsd/dev/gauguin_gpu.c b/bsd/dev/gauguin_gpu.c
+index ce305bb..7b65aad 100644
+--- a/bsd/dev/gauguin_gpu.c
++++ b/bsd/dev/gauguin_gpu.c
+@@ -933,9 +933,20 @@ gmu_hfi(void)
+ 	}
+ 	(void)hfi_send(5, msg, 1);      /* TEST */
+ 
+-	/* DCVS: 253 MHz, then OOB GPU_SET (GX on, GPU registers reachable). */
++	/*
++	 * DCVS vote (msm's legacy a6xx_gmu_set_freq), then OOB GPU_SET (GX on,
++	 * GPU registers reachable). Level 1 (253 MHz) made Metal's frames slow;
++	 * boot-arg sweetgpufreq=1..7 picks gpu_khz[] (default 5, 650 MHz). The
++	 * GMU sets the GX voltage from the perf table's ARC votes.
++	 */
++	uint32_t lvl = 5;
++	PE_parse_boot_argn("sweetgpufreq", &lvl, sizeof(lvl));
++	if (lvl < 1 || lvl >= NGPU) {
++		lvl = 5;
++	}
++	LOG("DCVS: level %u, %u MHz\n", lvl, gpu_khz[lvl] / 1000);
+ 	wr(GR(GMU_DCVS_ACK), 0);
+-	wr(GR(GMU_DCVS_PERF), (3u << 28) | 1);
++	wr(GR(GMU_DCVS_PERF), (3u << 28) | lvl);
+ 	wr(GR(GMU_DCVS_BW), 0xff);
+ 	(void)oob("dcvs_set", 23, 31, 31, 1);
+ 	if (oob("gpu_set", 16, 24, 24, 0)) {
+@@ -1364,6 +1375,7 @@ void gauguin_gpu_window_free(uint64_t base);
+ int gauguin_gpu_map_at(uint64_t iova, const uint64_t *pages, uint32_t npages);
+ void gauguin_gpu_unmap_at(uint64_t iova, uint64_t len);
+ uint32_t gauguin_gpu_submit(const uint64_t *iova, const uint32_t *dwords, unsigned n, bool *busy);
++uint32_t gauguin_gpu_last_fence(void);
+ int gauguin_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns);
+ uint64_t gauguin_gpu_timestamp(void);
+ uint64_t gauguin_gpu_faults(void);
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index c4678f0..0c58126 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -124,7 +124,9 @@ public:
+ 	bool          fDirty;
+ 	uint32_t      fPendingFence;  /* sweetmtl=2: GPU work queued when fPending was swapped */
+ 	bool          fDeferred;      /* a copy waits for fPendingFence: retry every tick */
+-	uint32_t      fDeferTicks;    /* ticks waited so far: after 30 (0.5 s) copy anyway */
++	uint32_t      fDeferTicks;    /* ticks waited so far: after 6 (0.1 s) copy anyway */
++	uint32_t      fStatWaits;     /* vsync ticks a copy waited for the GPU, this window */
++	uint32_t      fStatLate;      /* copies made before the GPU finished (waited 0.1 s) */
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;
+@@ -264,7 +266,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		return;
+ 	}
+ 	bool flush = fb->fDirty && (fb->fDeferred || (count % fb->fFlushTicks) == 0);
+-	if (flush && fb->fPendingFence != 0 && fb->fDeferTicks < 30 &&
++	bool late = false;
++	if (flush && fb->fPendingFence != 0 && gauguin_gpu_wait_fence_ns(fb->fPendingFence, 0) != 0) {
++		late = fb->fDeferTicks >= 6;
++	}
++	if (flush && fb->fPendingFence != 0 && !late &&
+ 	    gauguin_gpu_wait_fence_ns(fb->fPendingFence, 0) != 0) {
+ 		/*
+ 		 * The GPU has not finished the frame yet (Metal commits it, then
+@@ -273,11 +279,13 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		 */
+ 		fb->fDeferred = true;
+ 		fb->fDeferTicks++;
++		fb->fStatWaits++;
+ 		flush = false;
+ 	}
+ 	if (flush) {
+ 		fb->fDeferred = false;
+ 		fb->fDeferTicks = 0;
++		fb->fStatLate += late;
+ 	}
+ 	uint8_t *rec = NULL;
+ 	if (flush) {
+@@ -339,19 +347,21 @@ AppleCLCD::stats(uint64_t now)
+ 	uint64_t ms = win_ns / 1000000;
+ 	uint64_t swaps = sweet_fb_swap_count - fStatSwaps0;
+ 	uint64_t vsyncs = fVsyncCount - fStatVsync0;
+-	char line[200];
++	char line[240];
+ 	snprintf(line, sizeof(line),
+-	    "swaps %llu.%llu/s presents %llu.%llu/s vsync %llu.%llu/s copy avg %llu us max %llu us cpus 0x%x",
++	    "swaps %llu.%llu/s presents %llu.%llu/s vsync %llu.%llu/s copy avg %llu us max %llu us cpus 0x%x gpu waits %u late %u",
+ 	    swaps * 1000 / ms, (swaps * 10000 / ms) % 10,
+ 	    (uint64_t)fStatPresents * 1000 / ms, ((uint64_t)fStatPresents * 10000 / ms) % 10,
+ 	    vsyncs * 1000 / ms, (vsyncs * 10000 / ms) % 10,
+-	    avg_ns / 1000, max_ns / 1000, fStatCpus);
++	    avg_ns / 1000, max_ns / 1000, fStatCpus, fStatWaits, fStatLate);
+ 	IOLog("SWEET FB: stats %s\n", line);
+ 	setProperty("sweet-fb-stats", line);
+ 	fStatT0 = now;
+ 	fStatVsync0 = fVsyncCount;
+ 	fStatSwaps0 = sweet_fb_swap_count;
+ 	fStatPresents = 0;
++	fStatWaits = 0;
++	fStatLate = 0;
+ 	fStatCopyAbs = 0;
+ 	fStatCopyMax = 0;
+ 	fStatCpus = 0;
