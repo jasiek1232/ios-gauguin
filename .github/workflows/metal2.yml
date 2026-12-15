@@ -96,6 +96,11 @@ jobs:
             git -C m2v apply --whitespace=nowarn "$PWD/$p"
             echo "applied $p"
           done
+          for p in tools/metal2/frontend-patches/*.patch; do
+            [ -f "$p" ] || continue
+            patch -p1 -d src --forward < "$p"
+            echo "applied $p"
+          done
           echo "metal2vulkan $M2V_COMMIT + ios-flame $FLAME_COMMIT phone/metal2 (+ its patches)" >> out/SOURCES.txt
 
       - name: Bridge (Rust staticlib)

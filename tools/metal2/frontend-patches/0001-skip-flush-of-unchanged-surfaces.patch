@@ -1,0 +1,62 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -256,19 +256,42 @@
+ // owners keep the mapping live through this phase. Maintain each exact CPU
+ // range once; no address identity or decision is carried into another phase
+ // or command, and distinct/partially overlapping ranges retain their calls.
++// gauguin: a surface whose seed has not changed since its last flush has no CPU
++// writes to clean (every CPU writer unlocks it without kIOSurfaceLockReadOnly,
++// which bumps the seed). backboardd's two 11 MB display buffers are written by
++// the GPU only, and were cleaned twice a frame (~0.75 ms each). Every 64th use
++// still flushes, in case something writes without locking.
++struct FlushedSurface { uint32_t seed; uint32_t uses; size_t size; };
++static std::mutex gFlushedLock;
++static std::unordered_map<uintptr_t,FlushedSurface> gFlushed;
++static std::atomic<uint64_t> gSurfaceFlushSkipped{0};
++static bool flushAll() {
++ static const bool all=[]{const char *v=getenv("SWEET_FLUSH_ALL");return v&&*v&&*v!='0';}();
++ return all;
++}
+ static void flushSurfaces(NSMutableSet *surfaces) {
+  if(!surfaces.count)return;
+- std::vector<std::pair<uintptr_t,size_t>> ranges;
++ struct Range { uintptr_t base; size_t size; uint32_t seed; };
++ std::vector<Range> ranges;
+  ranges.reserve(surfaces.count);
+  for(NBTexture *texture in surfaces)if(texture.surface)
+-  ranges.emplace_back(reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddress(texture.surface)),IOSurfaceGetAllocSize(texture.surface));
+- std::sort(ranges.begin(),ranges.end());
+- const auto last=std::unique(ranges.begin(),ranges.end());
++  ranges.push_back({reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddress(texture.surface)),IOSurfaceGetAllocSize(texture.surface),IOSurfaceGetSeed(texture.surface)});
++ std::sort(ranges.begin(),ranges.end(),[](const Range &a,const Range &b){return a.base!=b.base?a.base<b.base:a.size<b.size;});
++ const auto last=std::unique(ranges.begin(),ranges.end(),[](const Range &a,const Range &b){return a.base==b.base&&a.size==b.size;});
+  gSurfaceFlushDuplicates+=(uint64_t)(ranges.end()-last);
+  for(auto it=ranges.begin();it!=last;++it) {
++  if(!flushAll()){
++   std::lock_guard<std::mutex> hold(gFlushedLock);
++   auto known=gFlushed.find(it->base);
++   if(known!=gFlushed.end()&&known->second.seed==it->seed&&known->second.size==it->size&&++known->second.uses<64){
++    gSurfaceFlushSkipped++;continue;
++   }
++   if(gFlushed.size()>4096)gFlushed.clear();
++   gFlushed[it->base]={it->seed,0,it->size};
++  }
+   const uint64_t began=nowUs();
+-  sys_dcache_flush(reinterpret_cast<void *>(it->first),it->second);
+-  gSurfaceFlushBytes+=it->second;gTimeSurfaceFlush.add(began);
++  sys_dcache_flush(reinterpret_cast<void *>(it->base),it->size);
++  gSurfaceFlushBytes+=it->size;gTimeSurfaceFlush.add(began);
+  }
+ }
+ static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface) {
+@@ -1717,8 +1740,8 @@
+  row("J completed wait n=%llu total=%llums max=%llums",(unsigned long long)gTimeWaitCompleted.count.load(),ms(gTimeWaitCompleted.total.load()),ms(gTimeWaitCompleted.slowest.load()));
+  row("J resource wait n=%llu total=%llums max=%llums",(unsigned long long)gTimeResourceWait.count.load(),ms(gTimeResourceWait.total.load()),ms(gTimeResourceWait.slowest.load()));
+  row("J resource checks=%llu skipped=%llu",(unsigned long long)gResourceChecks.load(),(unsigned long long)gResourceSkipped.load());
+- row("J surface cache n=%llu bytes=%llu dup=%llu us=%llu max=%llu",(unsigned long long)gTimeSurfaceFlush.count.load(),
+-  (unsigned long long)gSurfaceFlushBytes.load(),(unsigned long long)gSurfaceFlushDuplicates.load(),
++ row("J surface cache n=%llu bytes=%llu dup=%llu skip=%llu us=%llu max=%llu",(unsigned long long)gTimeSurfaceFlush.count.load(),
++  (unsigned long long)gSurfaceFlushBytes.load(),(unsigned long long)gSurfaceFlushDuplicates.load(),(unsigned long long)gSurfaceFlushSkipped.load(),
+   (unsigned long long)gTimeSurfaceFlush.total.load(),(unsigned long long)gTimeSurfaceFlush.slowest.load());
+  // The runtime's VkPipeline makings (the creation log, METAL2VULKAN_LOG_PIPELINES; they happen at draws, not at the state's creation) and
+  // its shader cache: where the driver's compile time goes.
