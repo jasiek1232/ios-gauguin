@@ -277,6 +277,12 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      bundle's SweetMetal2 only, keeping the phone's Turnip; the previous bundle is `/var/local/SweetMetal2.bundle.mtl108`.
      Biggest remaining lever is the frame's pixel count: Reduce Transparency (Settings > Accessibility > Display &
      Text Size) removes the blur passes.
+   - **Result (mtl109 / mtl109safe, 2026-12-16):** level 7 (850 MHz) leaves the GPU core unclocked: CP0 reads 0 MHz
+     although the GMU acks the vote, Turnip's device creation fails (VK_ERROR_INITIALIZATION_FAILED), backboardd
+     draws on the CPU; 0110 puts the default back to level 5. At 650 MHz (`sweetgpufreq=5`): vsync 60.0/s (was
+     ~57), frontend skips ~98% of surface cleans (2037 skipped, 39 done). While swiping: 20-30 swaps/s, GPU busy
+     72-96% of each 5 s window, 15-26 ms GPU per submit, present waits 15-40 ms: the GPU itself is the limit;
+     60 fps needs ~3x less GPU time per frame (fewer pixels: blur passes) or a working higher clock.
 18. **Next:** UBWC hang (would cut GPU memory traffic); CPU side of a frame (CoreAnimation + translation, now the
    limit); widgets (chronod / RenderBox not on Metal); GPU recovery and CP_PROTECT; display power, battery; later
    DVFS/thermal policy (the GPU clock and DDR vote are fixed at maximum-ish levels).

@@ -1,0 +1,24 @@
+diff --git a/bsd/dev/gauguin_gpu.c b/bsd/dev/gauguin_gpu.c
+index ce317a0..401609e 100644
+--- a/bsd/dev/gauguin_gpu.c
++++ b/bsd/dev/gauguin_gpu.c
+@@ -950,14 +950,15 @@ gmu_hfi(void)
+ 	/*
+ 	 * DCVS vote (msm's legacy a6xx_gmu_set_freq), then OOB GPU_SET (GX on,
+ 	 * GPU registers reachable). Level 1 (253 MHz) made Metal's frames slow;
+-	 * boot-arg sweetgpufreq=1..7 picks gpu_khz[] (default 7, 850 MHz, the top
+-	 * level of the stock speed-bin 0 table; 5 = 650 MHz ran stable). The
++	 * boot-arg sweetgpufreq=1..7 picks gpu_khz[] (default 5, 650 MHz). Level 7
++	 * (850 MHz) left the GPU core unclocked (CP0 0 MHz, Turnip device -3) though
++	 * the GMU acked the vote. The
+ 	 * GMU sets the GX voltage from the perf table's ARC votes.
+ 	 */
+-	uint32_t lvl = 7;
++	uint32_t lvl = 5;
+ 	PE_parse_boot_argn("sweetgpufreq", &lvl, sizeof(lvl));
+ 	if (lvl < 1 || lvl >= NGPU) {
+-		lvl = 7;
++		lvl = 5;
+ 	}
+ 	LOG("DCVS: level %u, %u MHz\n", lvl, gpu_khz[lvl] / 1000);
+ 	wr(GR(GMU_DCVS_ACK), 0);
