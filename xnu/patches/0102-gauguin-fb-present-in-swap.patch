@@ -1,0 +1,94 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 0c58126..4c17864 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -122,6 +122,7 @@ public:
+ 	bool          fConsolePaused;
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
+ 	bool          fDirty;
++	IOLock       *fPresentLock;   /* one panel copy at a time (swap thread, vsync timer) */
+ 	uint32_t      fPendingFence;  /* sweetmtl=2: GPU work queued when fPending was swapped */
+ 	bool          fDeferred;      /* a copy waits for fPendingFence: retry every tick */
+ 	uint32_t      fDeferTicks;    /* ticks waited so far: after 6 (0.1 s) copy anyway */
+@@ -200,11 +201,12 @@ AppleCLCD::start(IOService *provider)
+ 	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
+ 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
+ 	fLock = IOLockAlloc();
++	fPresentLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+ 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
+ 	fWorkLoop = IOWorkLoop::workLoop();
+-	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
++	if (fLock == NULL || fPresentLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+ 		IOLog("SWEET FB: setup failed\n");
+ 		OSSafeReleaseNULL(fSurface);    /* stays published: also held by the table */
+ 		OSSafeReleaseNULL(fWorkLoop);
+@@ -297,9 +299,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	}
+ 	IOLockUnlock(fb->fLock);
+ 	if (rec != NULL) {
++		IOLockLock(fb->fPresentLock);
+ 		uint64_t t0 = mach_absolute_time();
+ 		fb->present(rec);
+ 		uint64_t dt = mach_absolute_time() - t0;
++		IOLockUnlock(fb->fPresentLock);
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 		fb->fStatPresents++;
+ 		fb->fStatCopyAbs += dt;
+@@ -406,11 +410,50 @@ static uint32_t sweet_fb_swaps_logged;
+ void
+ AppleCLCD::swap(const uint8_t *rec)
+ {
+-	IOLockLock(fLock);
+-	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+-	fPendingFence = sweet_fb_gpu_surfaces() ? gauguin_gpu_last_fence() : 0;
+-	fDirty = true;
+-	IOLockUnlock(fLock);
++	if (sweet_fb_gpu_surfaces()) {
++		/*
++		 * sweetmtl=2: show the frame before the swap returns. Our IOSurface
++		 * use counts are not kept, so CoreAnimation takes the buffer back
++		 * for its next frame as soon as it has swapped it; a copy at a
++		 * later vsync tick could catch it cleared and half redrawn (layers
++		 * gone for a frame). Wait for the GPU to finish the frame (at most
++		 * 100 ms), then copy it here, on backboardd's thread.
++		 */
++		uint32_t fence = gauguin_gpu_last_fence();
++		IOLockLock(fLock);
++		bool off = fPowerOff;
++		if (off) {
++			memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++			fPendingFence = fence;
++			fDirty = true;
++		}
++		IOLockUnlock(fLock);
++		if (!off) {
++			if (fence != 0 && gauguin_gpu_wait_fence_ns(fence, 0) != 0) {
++				fStatWaits++;
++				if (gauguin_gpu_wait_fence_ns(fence, 100ULL * NSEC_PER_MSEC) != 0) {
++					fStatLate++;
++				}
++			}
++			IOLockLock(fPresentLock);
++			uint64_t t0 = mach_absolute_time();
++			present(rec);
++			uint64_t dt = mach_absolute_time() - t0;
++			IOLockUnlock(fPresentLock);
++			fStatPresents++;
++			fStatCopyAbs += dt;
++			if (dt > fStatCopyMax) {
++				fStatCopyMax = dt;
++			}
++			fStatCpus |= 1u << (cpu_number() & 31);
++		}
++	} else {
++		IOLockLock(fLock);
++		memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++		fPendingFence = 0;
++		fDirty = true;
++		IOLockUnlock(fLock);
++	}
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+ 		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
+ 	}
