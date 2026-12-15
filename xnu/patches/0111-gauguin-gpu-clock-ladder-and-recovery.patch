@@ -1,0 +1,367 @@
+diff --git a/bsd/dev/gauguin_gpu.c b/bsd/dev/gauguin_gpu.c
+index 401609e..274fb33 100644
+--- a/bsd/dev/gauguin_gpu.c
++++ b/bsd/dev/gauguin_gpu.c
+@@ -339,7 +339,9 @@ cmddb_entry(uint32_t id0, uint32_t id1, uint64_t *aux, uint32_t *auxlen)
+ 	return 0;
+ }
+ 
+-static uint32_t dcvs_level, dcvs_ret;   /* the DCVS vote at bring-up, GMU_DCVS_RETURN after it */
++static uint32_t dcvs_level, dcvs_ret;
++static uint32_t dcvs_target = 5;
++#define DCVS_BOOT       5u   /* the DCVS vote at bring-up, GMU_DCVS_RETURN after it */
+ static int dcvs_rc;                     /* its OOB: 0 acked */
+ static uint32_t bw_level;               /* DDR bandwidth level voted (0: vote failed) */
+ 
+@@ -950,17 +952,25 @@ gmu_hfi(void)
+ 	/*
+ 	 * DCVS vote (msm's legacy a6xx_gmu_set_freq), then OOB GPU_SET (GX on,
+ 	 * GPU registers reachable). Level 1 (253 MHz) made Metal's frames slow;
+-	 * boot-arg sweetgpufreq=1..7 picks gpu_khz[] (default 5, 650 MHz). Level 7
+-	 * (850 MHz) left the GPU core unclocked (CP0 0 MHz, Turnip device -3) though
+-	 * the GMU acked the vote. The
++	 * boot-arg sweetgpufreq=1..7 picks the target level (default 7, 850 MHz).
++	 * Voting 7 before GX on failed the bring-up (mtl109: CP never ran) though
++	 * the GMU acked it, so bring-up runs at 5 and the ladder steps up. The
+ 	 * GMU sets the GX voltage from the perf table's ARC votes.
+ 	 */
+-	uint32_t lvl = 5;
++	uint32_t lvl = 7;
+ 	PE_parse_boot_argn("sweetgpufreq", &lvl, sizeof(lvl));
+ 	if (lvl < 1 || lvl >= NGPU) {
+-		lvl = 5;
++		lvl = 7;
+ 	}
+-	LOG("DCVS: level %u, %u MHz\n", lvl, gpu_khz[lvl] / 1000);
++	/*
++	 * Power up at most at level 5: the target, if higher, is tried by
++	 * clock_ladder() once the CP runs (how msm raises it, at runtime).
++	 */
++	dcvs_target = lvl;
++	if (lvl > DCVS_BOOT) {
++		lvl = DCVS_BOOT;
++	}
++	LOG("DCVS: level %u, %u MHz (target %u)\n", lvl, gpu_khz[lvl] / 1000, dcvs_target);
+ 	wr(GR(GMU_DCVS_ACK), 0);
+ 	wr(GR(GMU_DCVS_PERF), (3u << 28) | lvl);
+ 	wr(GR(GMU_DCVS_BW), 0xff);
+@@ -1163,10 +1173,12 @@ gpu_stream(void)
+ 	return 0;
+ }
+ 
++static bool zap_done;
++
+ static int
+-cp_start(void)
++cp_start(bool restart)
+ {
+-	if (gpu_stream()) {
++	if (!restart && gpu_stream()) {
+ 		return -1;
+ 	}
+ 	wr(GR(R_SECVID_TSB_CNTL), 0);
+@@ -1239,14 +1251,23 @@ cp_start(void)
+ 	if (cp_kick("me_init")) {
+ 		return -1;
+ 	}
+-	int z = zap_load();
+-	if (z) {
+-		return -1;
++	if (!zap_done) {
++		if (zap_load()) {
++			return -1;
++		}
++		zap_done = true;
++	} else {
++		/* qcom_scm_set_remote_state(SCM_GPU_ZAP_SHADER_RESUME, 0): msm's reload path */
++		int64_t zr = scm_call(1, 0x0a, 2, 0, 0, 0, NULL);
++		LOG("zap resume rc %lld\n", (long long)zr);
+ 	}
+ 	pkt7(CP_SET_SECURE_MODE, 1);
+ 	out(0);
+ 	if (cp_kick("secure off")) {
+-		return -1;
++		if (!restart) {
++			return -1;
++		}
++		wr(GR(R_SECVID_TRUST_CNTL), 0);
+ 	}
+ 	LOG("zap loaded, secure mode off (trust 0x%x)\n", rd(GR(R_SECVID_TRUST_CNTL)));
+ 
+@@ -1277,13 +1298,217 @@ cp_start(void)
+ 	LOG("CP test after %d ms: rbbm 0x%x int0 0x%x hwfault 0x%x cpint 0x%x protect 0x%x cbfsr 0x%x\n",
+ 	    ms, rd(GR(R_RBBM_STATUS)), rd(GR(R_RBBM_INT_0_STATUS)), rd(GR(R_CP_HW_FAULT)),
+ 	    rd(GR(R_CP_INT_STATUS)), rd(GR(R_CP_PROTECT_STATUS)), rd(SMMU_CB(gmu_cb) + CB_FSR));
+-	wr(CP_FENCE_PA, 0);
+-	fence_next = 0;
++	if (!restart) {
++		wr(CP_FENCE_PA, 0);
++		fence_next = 0;
++	}
+ 	LOG("CP test: mem 0x%x scratch2 0x%x -> %s\n", m, s,
+ 	    (!k && m == 0xc0dec0de && s == 0x5eed5eed) ? "OK" : "FAILED");
+ 	return (!k && m == 0xc0dec0de && s == 0x5eed5eed) ? 0 : -1;
+ }
+ 
++/* ---- clock ladder and hang recovery ---- */
++
++static LCK_GRP_DECLARE(gauguin_gpu_grp, "gauguin_gpu");
++static LCK_MTX_DECLARE(gauguin_gpu_lock, &gauguin_gpu_grp);
++static LCK_MTX_DECLARE(gauguin_pool_lock, &gauguin_gpu_grp);
++static uint32_t fence_done_value(void);
++
++static uint32_t recoveries;
++static char ladder_log[192];
++static size_t ladder_at;
++
++#define LADDER(...) do { \
++	if (ladder_at + 40 < sizeof(ladder_log)) { \
++	        int n_ = snprintf(ladder_log + ladder_at, sizeof(ladder_log) - ladder_at, __VA_ARGS__); \
++	        if (n_ > 0) { \
++	                ladder_at += (size_t)n_; \
++	        } \
++	} \
++} while (0)
++
++uint32_t gauguin_gpu_recoveries(void);
++const char *gauguin_gpu_ladder(void);
++
++/* msm's legacy a6xx_gmu_set_freq: 0 if the GMU took the level. */
++static int
++dcvs_vote(uint32_t lvl)
++{
++	wr(GR(GMU_DCVS_ACK), 0);
++	wr(GR(GMU_DCVS_PERF), (3u << 28) | lvl);
++	wr(GR(GMU_DCVS_BW), 0xff);
++	dcvs_level = lvl;
++	dcvs_rc = oob("dcvs_set", 23, 31, 31, 1);
++	dcvs_ret = rd(GR(0x1cbff));     /* GMU_DCVS_RETURN */
++	return (dcvs_rc || dcvs_ret) ? -1 : 0;
++}
++
++static uint64_t
++rd_pair(uint32_t lo_reg)
++{
++	uint32_t hi = rd(GR(lo_reg + 1)), lo = rd(GR(lo_reg)), hi2 = rd(GR(lo_reg + 1));
++	if (hi2 != hi) {
++		lo = rd(GR(lo_reg));
++	}
++	return (uint64_t)hi2 << 32 | lo;
++}
++
++/* GPU core clock now: CP perfcounter 0 against the always-on counter over 20 ms. */
++static uint32_t
++probe_khz(void)
++{
++	uint64_t c0 = rd_pair(0x400), t0 = rd_pair(0x980);
++	spin_ms(20);
++	uint64_t c1 = rd_pair(0x400), t1 = rd_pair(0x980);
++	return t1 > t0 ? (uint32_t)((c1 - c0) * 19200ULL / (t1 - t0)) : 0;
++}
++
++/* The CP executes: a memory write and a register write through the ring land within 200 ms. */
++static int
++cp_alive(void)
++{
++	wr(CP_TEST_PA, 0);
++	wr(GR(R_CP_SCRATCH(2)), 0);
++	pkt7(CP_MEM_WRITE, 3);
++	out((uint32_t)GVA(CP_TEST_PA));
++	out((uint32_t)(GVA(CP_TEST_PA) >> 32));
++	out(0xc0dec0de);
++	pkt4(R_CP_SCRATCH(2), 1);
++	out(0x5eed5eed);
++	pkt7(CP_WAIT_FOR_IDLE, 0);
++	wr(GR(R_CP_RB_WPTR), ring_w);
++	for (int ms = 0; ms < 200; ms++) {
++		if (rd(CP_TEST_PA) == 0xc0dec0de && rd(GR(R_CP_SCRATCH(2))) == 0x5eed5eed) {
++			return 0;
++		}
++		spin_ms(1);
++	}
++	return -1;
++}
++
++/*
++ * Soft reset (RBBM_SW_RESET_CMD; GMU and SMMU untouched) and a CP restart
++ * without the one-time steps (stream SMR, zap load: resumed instead). Every
++ * queued fence is then marked done: the frames in flight are lost, the
++ * clients (CoreAnimation through Turnip) carry on. Caller holds the submit lock
++ * or runs before gpu_ready.
++ */
++static int
++gpu_restart(const char *why)
++{
++	LOG("RECOVER (%s): rptr %u wptr %u done %u next %u rbbm 0x%x hwfault 0x%x cpint 0x%x ib1 0x%x%08x\n", why,
++	    rd(GR(R_CP_RB_RPTR)), ring_w, fence_done_value(), fence_next, rd(GR(R_RBBM_STATUS)),
++	    rd(GR(R_CP_HW_FAULT)), rd(GR(R_CP_INT_STATUS)), rd(GR(0x929)), rd(GR(0x928)));
++	wr(GR(R_CP_SQE_CNTL), 3);                               /* halt SQE (msm a6xx_recover) */
++	wr(GR(0x43), 1);                                        /* RBBM_SW_RESET_CMD */
++	(void)rd(GR(0x43));
++	spin_ms(1);
++	wr(GR(0x43), 0);
++	spin_ms(5);
++	int rc = cp_start(true);
++	wr(CP_FENCE_PA, fence_next);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	recoveries++;
++	LOG("RECOVER %u: %s, rbbm 0x%x\n", recoveries, rc ? "FAILED" : "CP running", rd(GR(R_RBBM_STATUS)));
++	return rc;
++}
++
++/*
++ * Try levels from the target down to DCVS_BOOT+1: a level counts once the GMU
++ * acks it, the CP executes and the core clock measures >= 85% of it. A
++ * failed level goes back to DCVS_BOOT (and restarts the CP if it stopped).
++ * Logged again every minute with the FB stats (gauguin_gpu_ladder).
++ */
++static int
++clock_ladder(uint32_t target)
++{
++	for (uint32_t l = target; l > DCVS_BOOT; l--) {
++		int v = dcvs_vote(l);
++		spin_ms(2);
++		int alive = cp_alive();
++		uint32_t khz = probe_khz();
++		LADDER("L%u %u MHz vote %d cp %d; ", l, khz / 1000, v, alive);
++		if (!v && !alive && khz >= gpu_khz[l] / 100 * 85) {
++			LOG("clock ladder: %s-> level %u\n", ladder_log, l);
++			return 0;
++		}
++		(void)dcvs_vote(DCVS_BOOT);
++		spin_ms(2);
++		if (cp_alive()) {
++			LADDER("dead after L%u, restart; ", l);
++			if (gpu_restart("clock ladder") || cp_alive()) {
++				LOG("clock ladder: %sCP lost\n", ladder_log);
++				return -1;
++			}
++		}
++	}
++	LADDER("-> L%u %u MHz", DCVS_BOOT, probe_khz() / 1000);
++	LOG("clock ladder: %s\n", ladder_log);
++	return 0;
++}
++
++/*
++ * Watchdog: fences queued but none retired for sweetgpuhang ms (default
++ * 2000, 0 = off) is a hang (UBWC, LRZ); gpu_restart() under the submit lock.
++ */
++static unsigned hang_ms = 2000;
++
++static void
++gpu_watchdog(void *arg __unused, wait_result_t wr_ __unused)
++{
++	uint32_t last = 0;
++	unsigned stuck = 0;
++	for (;;) {
++		sleep_ms(250);
++		if (!gpu_ready) {
++			continue;
++		}
++		uint32_t done = fence_done_value(), queued = *(volatile uint32_t *)&fence_next;
++		if ((int32_t)(done - queued) >= 0 || done != last) {
++			last = done;
++			stuck = 0;
++			continue;
++		}
++		stuck += 250;
++		if (stuck < hang_ms) {
++			continue;
++		}
++		lck_mtx_lock(&gauguin_gpu_lock);
++		done = fence_done_value();
++		if (done == last && (int32_t)(done - fence_next) < 0) {
++			if (gpu_restart("hang")) {
++				gpu_ready = false;
++				LOG("GPU lost: no more submits\n");
++			}
++		}
++		last = fence_done_value();
++		stuck = 0;
++		lck_mtx_unlock(&gauguin_gpu_lock);
++	}
++}
++
++static void
++start_watchdog(void)
++{
++	thread_t t;
++	PE_parse_boot_argn("sweetgpuhang", &hang_ms, sizeof(hang_ms));
++	if (hang_ms != 0 && kernel_thread_start(gpu_watchdog, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++}
++
++uint32_t
++gauguin_gpu_recoveries(void)
++{
++	return recoveries;
++}
++
++const char *
++gauguin_gpu_ladder(void)
++{
++	return ladder_log;
++}
++
+ /* ---- bring-up thread ---- */
+ 
+ static unsigned gpu_delay_s;
+@@ -1309,11 +1534,16 @@ gpu_thread(void *arg __unused, wait_result_t wr_ __unused)
+ 	}
+ 	if (!rc) {
+ 		stage = "cp";
+-		rc = cp_start();
++		rc = cp_start(false);
++	}
++	if (!rc && dcvs_target > DCVS_BOOT) {
++		stage = "clock";
++		rc = clock_ladder(dcvs_target);
+ 	}
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+ 	if (!rc) {
+ 		gpu_ready = true;
++		start_watchdog();
+ 		LOG("bring-up done in %llu ms: Adreno 619 CP running\n", (unsigned long long)(ns / 1000000));
+ 	} else {
+ 		LOG("bring-up FAILED at %s after %llu ms\n", stage, (unsigned long long)(ns / 1000000));
+@@ -1404,9 +1634,6 @@ int gauguin_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns);
+ uint64_t gauguin_gpu_timestamp(void);
+ uint64_t gauguin_gpu_faults(void);
+ 
+-static LCK_GRP_DECLARE(gauguin_gpu_grp, "gauguin_gpu");
+-static LCK_MTX_DECLARE(gauguin_gpu_lock, &gauguin_gpu_grp);
+-static LCK_MTX_DECLARE(gauguin_pool_lock, &gauguin_gpu_grp);
+ 
+ static uint32_t win_used;
+ static uint32_t upt_next;               /* arena tables handed out */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 6d5c0b9..77658c9 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -49,6 +49,8 @@ static bool sweet_fb_gpu_surfaces(void);
+ static void sweet_fb_rec_use(const uint8_t *rec, int delta);
+ extern "C" uint32_t gauguin_gpu_clock_khz(uint32_t *level, int *rc, uint32_t *ret);
+ extern "C" uint64_t gauguin_gpu_busy_us(uint32_t *submits);
++extern "C" uint32_t gauguin_gpu_recoveries(void);
++extern "C" const char *gauguin_gpu_ladder(void);
+ extern "C" int gauguin_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns);
+ 
+ 
+@@ -491,9 +493,13 @@ AppleCLCD::stats(uint64_t now)
+ 		uint32_t nsub = 0;
+ 		uint64_t busy = gauguin_gpu_busy_us(&nsub);
+ 		IOLog("SWEET FB: gpu clock %u MHz (cycles/s over 5 s), dcvs level %u oob %d return 0x%x, ddr bw level %u; "
+-		    "gpu busy %llu ms of %llu (%llu%%), %u submits, %llu us each\n",
++		    "gpu busy %llu ms of %llu (%llu%%), %u submits, %llu us each, %u recoveries\n",
+ 		    khz / 1000, lvl & 0xff, rc, ret, lvl >> 8, busy / 1000, ms, ms ? busy / 10 / ms : 0, nsub,
+-		    nsub ? busy / nsub : 0);
++		    nsub ? busy / nsub : 0, gauguin_gpu_recoveries());
++		static uint32_t ladder_every;
++		if (ladder_every++ % 12 == 0 && gauguin_gpu_ladder()[0]) {
++			IOLog("SWEET FB: gpu clock ladder: %s\n", gauguin_gpu_ladder());
++		}
+ 	}
+ 	setProperty("sweet-fb-stats", line);
+ 	fStatT0 = now;
