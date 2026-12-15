@@ -1,0 +1,105 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 04a9b66..1e6ee1a 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -46,6 +46,7 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
+ extern "C" uint32_t gauguin_gpu_last_fence(void);
+ static bool sweet_fb_gpu_surfaces(void);
++static void sweet_fb_rec_use(const uint8_t *rec, int delta);
+ extern "C" uint32_t gauguin_gpu_clock_khz(uint32_t *level, int *rc, uint32_t *ret);
+ extern "C" int gauguin_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns);
+ 
+@@ -420,6 +421,7 @@ AppleCLCD::presentWorker(void)
+ 		fDirty = false;
+ 		IOLockUnlock(fLock);
+ 		presentNow(rec, fence);
++		sweet_fb_rec_use(rec, -1);      /* copied: CoreAnimation may draw into it again */
+ 	}
+ }
+ 
+@@ -507,6 +509,20 @@ get32(const uint8_t *p, uint32_t off)
+ 	return v;
+ }
+ 
++/* Use count +delta on every surface a swap record shows. */
++static void
++sweet_fb_rec_use(const uint8_t *rec, int delta)
++{
++	uint32_t mask = get32(rec, 0x104);
++	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
++		uint32_t id = get32(rec, 0x54 + 4 * layer);
++		if ((mask & (1u << layer)) && id != 0) {
++			sweet_surface_use(id, delta);
++		}
++	}
++}
++
++
+ static uint32_t sweet_fb_swaps_logged;
+ 
+ /* Copy each enabled layer's surface into the panel memory (no scaling). */
+@@ -527,7 +543,11 @@ AppleCLCD::swap(const uint8_t *rec)
+ 		 * shown.
+ 		 */
+ 		uint32_t fence = gauguin_gpu_last_fence();
++		sweet_fb_rec_use(rec, 1);       /* in use until the present thread has copied it */
+ 		IOLockLock(fLock);
++		if (fDirty) {
++			sweet_fb_rec_use(fPending, -1); /* replaced before it was shown */
++		}
+ 		memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 		fPendingFence = fence;
+ 		fDirty = true;
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 7f90c56..52d1cff 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -65,6 +65,7 @@ enum {
+ #define SWEET_SURFACE_ROW_ALIGN         64
+ #define SWEET_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
+ #define SWEET_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
++#define SWEET_SURFACE_STATE_USE         0x18    /* u64: kernel use count (IOSurfaceClientIsInUse reads it) */
+ #define kIOSurfaceLockReadOnly          0x1
+ 
+ static IOLock       *sweet_surface_lock;
+@@ -861,6 +862,20 @@ IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, v
+ 	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
+ }
+ 
++void
++sweet_surface_use(uint32_t id, int delta)
++{
++	SweetSurface *s = sweet_surface_copy(id);
++	if (s == NULL) {
++		return;
++	}
++	volatile SInt64 *use = (volatile SInt64 *)((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_USE);
++	if (OSAddAtomic64(delta, use) + delta < 0) {
++		OSAddAtomic64(-delta, use);     /* unbalanced release: stay at 0 */
++	}
++	s->release();
++}
++
+ static IOExternalTrap sweet_surface_traps[] = {
+ 	[kSweetSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+ 	[kSweetSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUseCount },
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index fbcdfac..b631368 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -50,6 +50,14 @@ public:
+ /* Retained surface for an id, or NULL. */
+ SweetSurface *sweet_surface_copy(uint32_t id);
+ 
++/*
++ * The kernel's use count of a surface (the display holding it): +1 / -1.
++ * IOSurface.framework's IOSurfaceIsInUse reports the u64 at +0x18 of the
++ * shared state page, so CoreAnimation does not draw into a surface the
++ * display has not copied yet.
++ */
++void sweet_surface_use(uint32_t id, int delta);
++
+ /*
+  * Publish physical memory (the panel framebuffer) as a surface. Returns a
+  * retained surface that stays in the id table until released by the caller
