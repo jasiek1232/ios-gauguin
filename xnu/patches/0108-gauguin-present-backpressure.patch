@@ -1,0 +1,51 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 1e6ee1a..3e52abe 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -367,14 +367,17 @@ AppleCLCD::presentThread(void *arg, __unused wait_result_t wr)
+ 	((AppleCLCD *)arg)->presentWorker();
+ }
+ 
+-/* Wait for the frame's GPU work (at most 100 ms), then copy it to the panel. */
++/*
++ * Wait for the frame's GPU work, then copy it to the panel. Up to 1 s: a
++ * copy before the GPU is done shows the frame half drawn ("late").
++ */
+ void
+ AppleCLCD::presentNow(const uint8_t *rec, uint32_t fence)
+ {
+ 	if (fence != 0 && gauguin_gpu_wait_fence_ns(fence, 0) != 0) {
+ 		uint64_t w0 = mach_absolute_time();
+ 		fStatWaits++;
+-		if (gauguin_gpu_wait_fence_ns(fence, 100ULL * NSEC_PER_MSEC) != 0) {
++		if (gauguin_gpu_wait_fence_ns(fence, NSEC_PER_SEC) != 0) {
+ 			fStatLate++;
+ 		}
+ 		uint64_t w = mach_absolute_time() - w0;
+@@ -419,6 +422,7 @@ AppleCLCD::presentWorker(void)
+ 		memcpy(rec, fPending, SWEET_FB_SWAP_REC_SIZE);
+ 		uint32_t fence = fPendingFence;
+ 		fDirty = false;
++		IOLockWakeup(fLock, &fDirty, false);    /* a swap waiting for room */
+ 		IOLockUnlock(fLock);
+ 		presentNow(rec, fence);
+ 		sweet_fb_rec_use(rec, -1);      /* copied: CoreAnimation may draw into it again */
+@@ -545,6 +549,18 @@ AppleCLCD::swap(const uint8_t *rec)
+ 		uint32_t fence = gauguin_gpu_last_fence();
+ 		sweet_fb_rec_use(rec, 1);       /* in use until the present thread has copied it */
+ 		IOLockLock(fLock);
++		/*
++		 * Backpressure: one frame may wait for the present thread. While
++		 * an earlier one still waits, the GPU is behind; queueing more
++		 * only adds latency and work that is thrown away. At most 1 s.
++		 */
++		uint64_t deadline;
++		clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
++		while (fDirty && !fPowerOff) {
++			if (IOLockSleepDeadline(fLock, &fDirty, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
++				break;
++			}
++		}
+ 		if (fDirty) {
+ 			sweet_fb_rec_use(fPending, -1); /* replaced before it was shown */
+ 		}
