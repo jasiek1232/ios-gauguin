@@ -240,5 +240,30 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      round trip; 1 MB fill+copy right (1.6 ms); a compute shader compiled on the phone (5.5 ms) writes 65536 right
      values; a 256x256 triangle draw with the pipeline compiled on the phone renders right (red centre, blue clear).
      No fence timeouts or SMMU faults in the kernel log.
-17. **Next:** metal2vulkan (IOAcceleratorES / Metal plugin, as flame's SweetMetal2); GPU recovery and CP_PROTECT;
-   display power, battery; later DVFS/thermal policy.
+17. **Metal on the GPU: backboardd through metal2vulkan (2026-12-15, patches 0098-0108).** Workflow `metal2`
+   builds `SweetMetal2.bundle` (flame's phone/metal2 + metal2vulkan 720ef1ce, fetched by commit, sha256-checked)
+   against the latest `turnip` artifact; it goes to `/System/Library/Extensions`, Turnip to `/var/local/lib`.
+   Boot-arg `sweetmtl=2` publishes `GauguinAccelerator` (IOAcceleratorES, MetalPluginName SweetMetal2, 0098), so
+   Metal.framework loads the bundle: Metal -> NativeBridgeMetalFrontend -> metal2vulkan -> Turnip -> GauguinGPU.
+   Only backboardd gets a device unless `/var/local/mtl2-clients` lists more. Phone files: `/var/local/mtl2.log`
+   (666), `/var/local/m2v-cache` (777), `/var/local/mtl2-tu-debug` (TU_DEBUG, now `nolrz,noubwc,sysmem`),
+   `/var/local/mtl2-env`, `/var/local/mtl2-telemetry` (touch: frontend counters every 10 s, per-buffer render
+   passes / draws / commit-to-complete). `sweetgpu=5` brings the GPU up early enough for backboardd's first open.
+   - **Display path (SweetFramebuffer):** 0099 cleans the CPU cache of a GPU-written surface before the panel copy;
+     0106 a present thread copies the newest swapped frame once its GPU fence lands (the swap does not wait);
+     0107 IOSurface use count: iOS 16.7 `IOSurfaceClientIsInUse` reads the u64 at +0x18 of the surface's shared
+     state page (+0xc is the seed), so the display holds +1 from swap until copied, else CoreAnimation draws into
+     a buffer not yet shown (layers vanish for a frame); 0108 backpressure: a swap waits while a frame is still
+     queued (backboardd one frame ahead), and the copy waits up to 1 s for the GPU (a capped wait copied frames
+     half drawn). `sweetfbsync=1` = copy inside the swap call (0102, slow but simplest).
+   - **GPU clock / bandwidth:** 0101 DCVS vote level 5 (650 MHz, `sweetgpufreq=1..7`; level 1 was 253 MHz); 0104
+     measures it (perfcounter vs always-on: 649-650 MHz) and logs it every 5 s with the FB stats; 0105 DDR vote
+     level 12 (`sweetgpubw=1..12`): level 6 left frames memory-bound (50-100 ms GPU, panel copy 7-10 ms ->
+     5-40 ms, 3 ms). 0106 also skips empty IBs (Turnip sysmem passes) instead of refusing the submit, which made
+     Turnip report DeviceLost and froze the screen.
+   - **Result (mtl108, sysmem):** home screen, apps and animations on the GPU, no glitches, 21-23 frames/s while
+     swiping (7-12 with the copy in the swap call), no GPU hang with `nolrz,noubwc`. UBWC hangs the GPU (CP, VBIF,
+     CCU, LRZ, UCHE busy, no fault; registers match msm), LRZ hung once in three boots: both off for now.
+18. **Next:** UBWC hang (would cut GPU memory traffic); CPU side of a frame (CoreAnimation + translation, now the
+   limit); widgets (chronod / RenderBox not on Metal); GPU recovery and CP_PROTECT; display power, battery; later
+   DVFS/thermal policy (the GPU clock and DDR vote are fixed at maximum-ish levels).
