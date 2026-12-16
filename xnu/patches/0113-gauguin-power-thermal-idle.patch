@@ -1,0 +1,526 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 33b16c4..707606c 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -110,6 +110,7 @@ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/gauguin_touch.c			standard
+ bsd/dev/gauguin_gpu.c			standard
++bsd/dev/gauguin_power.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+diff --git a/bsd/dev/gauguin_gpu.c b/bsd/dev/gauguin_gpu.c
+index 274fb33..b7aa3d9 100644
+--- a/bsd/dev/gauguin_gpu.c
++++ b/bsd/dev/gauguin_gpu.c
+@@ -341,7 +341,14 @@ cmddb_entry(uint32_t id0, uint32_t id1, uint64_t *aux, uint32_t *auxlen)
+ 
+ static uint32_t dcvs_level, dcvs_ret;
+ static uint32_t dcvs_target = 5;
+-#define DCVS_BOOT       5u   /* the DCVS vote at bring-up, GMU_DCVS_RETURN after it */
++#define DCVS_BOOT       5u
++/* idle governor (gauguin_gpu_power_tick, bsd/dev/gauguin_power.c) */
++static uint32_t gov_max = DCVS_BOOT;    /* highest level that works (clock ladder) */
++static uint32_t gov_cap = 7;            /* thermal cap */
++static bool gov_low;                    /* parked at level 1 and the idle DDR vote */
++static unsigned gov_on = 1;             /* sweetgpugov=0: fixed clocks, thermal cap only */
++static uint32_t gov_idle_bw = 3;        /* sweetgpuidlebw */
++static uint64_t gov_last_submit;   /* the DCVS vote at bring-up, GMU_DCVS_RETURN after it */
+ static int dcvs_rc;                     /* its OOB: 0 acked */
+ static uint32_t bw_level;               /* DDR bandwidth level voted (0: vote failed) */
+ 
+@@ -368,15 +375,15 @@ static const uint32_t ddr[13][3] = {
+  * memory-bound, 50-100 ms of GPU time, and the panel copy at 7-10 ms), active-only through
+  * one idle active TCS of the apps RSC.
+  */
++static uint32_t bw_busy = 12;           /* the vote while the GPU works (sweetgpubw) */
++
+ static int
+-bus_vote(void)
++bus_vote_level(uint32_t bw, bool quiet)
+ {
+ 	uint32_t addr[3] = { cmddb_entry(0x0030434d, 0, NULL, NULL),     /* MC0 */
+ 		             cmddb_entry(0x00304853, 0, NULL, NULL),     /* SH0 */
+ 		             cmddb_entry(0x00564341, 0, NULL, NULL) };   /* ACV */
+-	uint32_t bw = 12;
+-	PE_parse_boot_argn("sweetgpubw", &bw, sizeof(bw));
+-	if (bw < 1 || bw > 12) {
++	if (bw > 12) {
+ 		bw = 12;
+ 	}
+ 	const uint32_t *data = ddr[bw];
+@@ -416,11 +423,23 @@ bus_vote(void)
+ 	wr(tb + 0x1c, 0);
+ 	wr(tb + 0x10, 0);
+ 	bw_level = to ? 0 : bw;
+-	LOG("bw vote level %u MC0/SH0/ACV via TCS%d: %s, memnoc 0x%x\n", bw, t, to ? "TIMEOUT" : "done",
+-	    rd(GCC + GCC_GPU_MEMNOC_GFX));
++	if (!quiet || to) {
++		LOG("bw vote level %u MC0/SH0/ACV via TCS%d: %s, memnoc 0x%x\n", bw, t, to ? "TIMEOUT" : "done",
++		    rd(GCC + GCC_GPU_MEMNOC_GFX));
++	}
+ 	return to;
+ }
+ 
++static int
++bus_vote(void)
++{
++	PE_parse_boot_argn("sweetgpubw", &bw_busy, sizeof(bw_busy));
++	if (bw_busy < 1 || bw_busy > 12) {
++		bw_busy = 12;
++	}
++	return bus_vote_level(bw_busy, false);
++}
++
+ static int
+ power_cx(void)
+ {
+@@ -1313,6 +1332,7 @@ static LCK_GRP_DECLARE(gauguin_gpu_grp, "gauguin_gpu");
+ static LCK_MTX_DECLARE(gauguin_gpu_lock, &gauguin_gpu_grp);
+ static LCK_MTX_DECLARE(gauguin_pool_lock, &gauguin_gpu_grp);
+ static uint32_t fence_done_value(void);
++static bool fence_done(uint32_t fence);
+ 
+ static uint32_t recoveries;
+ static char ladder_log[192];
+@@ -1329,6 +1349,8 @@ static size_t ladder_at;
+ 
+ uint32_t gauguin_gpu_recoveries(void);
+ const char *gauguin_gpu_ladder(void);
++int gauguin_gpu_power_tick(uint32_t cap_level, uint32_t *level, uint32_t *bw);
++extern void gauguin_power_wake(void);
+ 
+ /* msm's legacy a6xx_gmu_set_freq: 0 if the GMU took the level. */
+ static int
+@@ -1430,6 +1452,7 @@ clock_ladder(uint32_t target)
+ 		LADDER("L%u %u MHz vote %d cp %d; ", l, khz / 1000, v, alive);
+ 		if (!v && !alive && khz >= gpu_khz[l] / 100 * 85) {
+ 			LOG("clock ladder: %s-> level %u\n", ladder_log, l);
++			gov_max = l;
+ 			return 0;
+ 		}
+ 		(void)dcvs_vote(DCVS_BOOT);
+@@ -1497,6 +1520,57 @@ start_watchdog(void)
+ 	}
+ }
+ 
++/* The level the GPU should run at while it works: the ladder's, under the thermal cap. */
++static uint32_t
++gov_level(void)
++{
++	uint32_t l = gov_max < gov_cap ? gov_max : gov_cap;
++	return l ? l : 1;
++}
++
++/* Caller holds the submit lock. */
++static void
++gov_apply(bool low)
++{
++	uint32_t want = low ? 1 : gov_level(), bw = low ? gov_idle_bw : bw_busy;
++	if (want != dcvs_level) {
++		(void)dcvs_vote(want);
++	}
++	if (bw != bw_level) {
++		(void)bus_vote_level(bw, true);
++	}
++	gov_low = low;
++}
++
++/*
++ * From the power thread, every 50 ms: the thermal cap (a DCVS level), idle
++ * parking after 100 ms without work. 1 while the GPU works; *level and *bw
++ * report the current votes.
++ */
++int
++gauguin_gpu_power_tick(uint32_t cap_level, uint32_t *level, uint32_t *bw)
++{
++	uint64_t idle_abs;
++	*level = dcvs_level;
++	*bw = bw_level;
++	if (!gpu_ready) {
++		return 0;
++	}
++	nanoseconds_to_absolutetime(100000000ULL, &idle_abs);
++	lck_mtx_lock(&gauguin_gpu_lock);
++	gov_cap = cap_level;
++	bool idle = fence_done(fence_next) && mach_absolute_time() - gov_last_submit > idle_abs;
++	if (gov_on) {
++		gov_apply(idle);
++	} else if (dcvs_level != gov_level()) {
++		(void)dcvs_vote(gov_level());
++	}
++	*level = dcvs_level;
++	*bw = bw_level;
++	lck_mtx_unlock(&gauguin_gpu_lock);
++	return !gov_low;
++}
++
+ uint32_t
+ gauguin_gpu_recoveries(void)
+ {
+@@ -1536,10 +1610,16 @@ gpu_thread(void *arg __unused, wait_result_t wr_ __unused)
+ 		stage = "cp";
+ 		rc = cp_start(false);
+ 	}
++	gov_max = dcvs_target < DCVS_BOOT ? dcvs_target : DCVS_BOOT;
+ 	if (!rc && dcvs_target > DCVS_BOOT) {
+ 		stage = "clock";
+ 		rc = clock_ladder(dcvs_target);
+ 	}
++	PE_parse_boot_argn("sweetgpugov", &gov_on, sizeof(gov_on));
++	PE_parse_boot_argn("sweetgpuidlebw", &gov_idle_bw, sizeof(gov_idle_bw));
++	if (gov_idle_bw < 1 || gov_idle_bw > 12) {
++		gov_idle_bw = 3;
++	}
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+ 	if (!rc) {
+ 		gpu_ready = true;
+@@ -1878,6 +1958,11 @@ gauguin_gpu_submit(const uint64_t *iova, const uint32_t *dwords, unsigned nib, b
+ 		return 0;
+ 	}
+ 	lck_mtx_lock(&gauguin_gpu_lock);
++	gov_last_submit = mach_absolute_time();
++	if (gov_low) {
++		gov_apply(false);       /* back from idle before the work goes in */
++		gauguin_power_wake();   /* CPUs up too */
++	}
+ 	fence = fence_next + 1;
+ 	uint64_t ts0 = GVA(TS_PA(fence, 0)), ts1 = GVA(TS_PA(fence, 1));
+ 	dw[n++] = pkt7_hdr(CP_REG_TO_MEM, 3);                  /* start: CP_ALWAYS_ON_COUNTER, 64-bit */
+diff --git a/bsd/dev/gauguin_power.c b/bsd/dev/gauguin_power.c
+new file mode 100644
+index 0000000..635391d
+--- /dev/null
++++ b/bsd/dev/gauguin_power.c
+@@ -0,0 +1,310 @@
++/*
++ * gauguin (SM7225): temperature, thermal limits and idle clocks.
++ *
++ * One thread, every 50 ms (sooner when the GPU wakes from idle):
++ *  - reads the TSENS v2 temperature sensors (stock DT: tsens0 TM 0xc263000,
++ *    tsens1 TM 0xc265000; TM_Sn_STATUS at +0xa0 + 4n, bits 11:0 = last
++ *    temperature in 0.1 C, signed; bit 21 = valid);
++ *  - turns the hottest of the CPU, CPUSS, GPU and DDR sensors into a stage
++ *    0-4 (from sweettherm, default 68 C, every 8 C, 4 C hysteresis), each
++ *    stage a lower cap for the GPU level and both CPU clusters;
++ *  - GPU: gauguin_gpu_power_tick() drops to level 1 and a low DDR vote after
++ *    100 ms without work, and back to its level (the clock ladder's, under
++ *    the thermal cap) at the next submit;
++ *  - CPUs (cpufreq-hw PERF_STATE, as SweetCPU.cpp): the top LUT index while
++ *    the GPU draws or a CPU is busy (>= 60% of a window), else an index near
++ *    1.1 GHz once the screen has been still for 1 s; always under the cap.
++ *    sweetcpugov=0 leaves the clocks as SweetCPU set them.
++ * Logged every 5 s: "SWEET POWER: ...".
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <mach/mach_types.h>
++#include <mach/processor_info.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t processor_info(processor_t, processor_flavor_t, host_t *, processor_info_t,
++    mach_msg_type_number_t *);
++extern processor_t cpu_to_processor(int);
++extern int gauguin_gpu_power_tick(uint32_t cap_level, uint32_t *level, uint32_t *bw);
++
++void gauguin_power_init(void);
++void gauguin_power_wake(void);
++
++#define LOG(...)                printf("SWEET POWER: " __VA_ARGS__)
++
++#define TSENS0_TM               0x0c263000ULL
++#define TSENS1_TM               0x0c265000ULL
++#define TM_STATUS(n)            (0xa0 + 4 * (n))
++
++#define CPUFREQ_MAP_PA          0x18320000ULL
++#define CPUFREQ_MAP_SIZE        0x8000
++#define CPUFREQ_DOMAIN0         0x3000          /* A55 x6, cpus 0-5 */
++#define CPUFREQ_DOMAIN1         0x5800          /* A77 x2, cpus 6-7 */
++#define CPUFREQ_LUT             0x110
++#define CPUFREQ_LUT_STRIDE      32
++#define CPUFREQ_LUT_ROWS        40
++#define CPUFREQ_PERF_STATE      0x920
++
++#define NCPU                    8
++#define TICK_MS                 50
++
++static vm_offset_t ts0, ts1, cf;
++static uint32_t lut_mhz[2][CPUFREQ_LUT_ROWS], lut_n[2];
++static uint32_t cur_idx[2] = { 0xffffffffu, 0xffffffffu };
++static unsigned therm_base = 68;
++static unsigned cpu_gov = 1;
++static int stage;
++static int power_event;
++
++/* GPU level and CPU caps (MHz: d0, d1) per thermal stage */
++static const uint32_t stage_gpu[5] = { 7, 5, 4, 3, 1 };
++static const uint32_t stage_cpu[5][2] = {
++	{ 9999, 9999 }, { 9999, 1900 }, { 1500, 1500 }, { 1100, 1100 }, { 700, 700 },
++};
++
++/* 0.1 C, or INT32_MIN if the sensor is not valid. */
++static int32_t
++tsens(vm_offset_t tm, unsigned n)
++{
++	uint32_t v = *(volatile uint32_t *)(tm + TM_STATUS(n));
++	if (!(v & (1u << 21))) {
++		return INT32_MIN;
++	}
++	int32_t t = (int32_t)(v & 0xfff);
++	if (t & 0x800) {
++		t -= 0x1000;
++	}
++	return (t < -400 || t > 1500) ? INT32_MIN : t;
++}
++
++static void
++lut_read(unsigned d, vm_offset_t base)
++{
++	uint32_t prev = 0;
++	lut_n[d] = 0;
++	for (uint32_t i = 0; i < CPUFREQ_LUT_ROWS; i++) {
++		uint32_t v = *(volatile uint32_t *)(base + CPUFREQ_LUT + i * CPUFREQ_LUT_STRIDE);
++		uint32_t mhz = ((v >> 30) & 3) ? (v & 0xff) * 192 / 10 : 300;
++		if (i > 0 && mhz == prev) {
++			break;
++		}
++		lut_mhz[d][i] = mhz;
++		lut_n[d] = i + 1;
++		prev = mhz;
++	}
++}
++
++/* Highest LUT index with a clock <= mhz (at least index 0). */
++static uint32_t
++lut_at_most(unsigned d, uint32_t mhz)
++{
++	uint32_t best = 0;
++	for (uint32_t i = 0; i < lut_n[d]; i++) {
++		if (lut_mhz[d][i] <= mhz) {
++			best = i;
++		}
++	}
++	return best;
++}
++
++/* Write only on a change, read back: SweetCPU (sweetcpufreq=1) may set its own index at boot. */
++static void
++cpu_set(unsigned d, uint32_t idx)
++{
++	volatile uint32_t *r = (volatile uint32_t *)(cf + (d ? CPUFREQ_DOMAIN1 : CPUFREQ_DOMAIN0) + CPUFREQ_PERF_STATE);
++	if (*r != idx) {
++		*r = idx;
++		__asm__ volatile ("dsb sy" ::: "memory");
++	}
++	cur_idx[d] = idx;
++}
++
++/* tenths of a degree for the log, -99.9 for a missing sensor */
++static int32_t
++tlog(int32_t t)
++{
++	return t == INT32_MIN ? -999 : t;
++}
++
++/* Busy share (0-100) of each CPU since the last call; 0 where the accounting did not move. */
++static void
++cpu_util(uint32_t util[NCPU])
++{
++	static natural_t last[NCPU][CPU_STATE_MAX];
++	for (int i = 0; i < NCPU; i++) {
++		processor_cpu_load_info_data_t info;
++		mach_msg_type_number_t count = PROCESSOR_CPU_LOAD_INFO_COUNT;
++		host_t host;
++		util[i] = 0;
++		processor_t p = cpu_to_processor(i);
++		if (p == PROCESSOR_NULL ||
++		    processor_info(p, PROCESSOR_CPU_LOAD_INFO, &host, (processor_info_t)&info, &count) != KERN_SUCCESS) {
++			continue;
++		}
++		uint32_t busy = 0, total = 0;
++		for (int s = 0; s < CPU_STATE_MAX; s++) {
++			uint32_t dlt = info.cpu_ticks[s] - last[i][s];
++			total += dlt;
++			if (s != CPU_STATE_IDLE) {
++				busy += dlt;
++			}
++			last[i][s] = info.cpu_ticks[s];
++		}
++		util[i] = total ? busy * 100 / total : 0;
++	}
++}
++
++void
++gauguin_power_wake(void)
++{
++	thread_wakeup(&power_event);
++}
++
++static void
++power_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	uint64_t last_log = 0, still_since = mach_absolute_time(), sec, now;
++	int32_t tmax_seen = INT32_MIN;
++	uint32_t util[NCPU], umax[2] = { 0, 0 };
++	nanoseconds_to_absolutetime(1000000000ULL, &sec);
++	for (;;) {
++		/* temperatures: CPU s1-s12, CPUSS s7-s8, GPU s13-s14 (tsens0); DDR s3 (tsens1) */
++		int32_t tcpu = INT32_MIN, tgpu = INT32_MIN, tddr = ts1 ? tsens(ts1, 3) : INT32_MIN;
++		for (unsigned n = 1; n <= 12; n++) {
++			int32_t t = tsens(ts0, n);
++			tcpu = t > tcpu ? t : tcpu;
++		}
++		for (unsigned n = 13; n <= 14; n++) {
++			int32_t t = tsens(ts0, n);
++			tgpu = t > tgpu ? t : tgpu;
++		}
++		int32_t tmax = tcpu > tgpu ? tcpu : tgpu;
++		tmax = tddr > tmax ? tddr : tmax;
++		if (tmax > tmax_seen) {
++			tmax_seen = tmax;
++		}
++
++		/* thermal stage, 8 C apart from therm_base, 4 C hysteresis */
++		if (tmax != INT32_MIN) {
++			int up = (int)therm_base * 10 + stage * 80;     /* next stage starts here */
++			int down = (int)therm_base * 10 + (stage - 1) * 80 - 40;
++			if (stage < 4 && tmax >= up) {
++				stage++;
++			} else if (stage > 0 && tmax < down) {
++				stage--;
++			}
++		}
++
++		/* GPU: idle clocks and the thermal cap */
++		uint32_t glvl = 0, gbw = 0;
++		int gpu_active = gauguin_gpu_power_tick(stage_gpu[stage], &glvl, &gbw);
++		now = mach_absolute_time();
++		if (gpu_active) {
++			still_since = now;
++		}
++
++		/* CPUs */
++		cpu_util(util);
++		umax[0] = umax[1] = 0;
++		for (int i = 0; i < NCPU; i++) {
++			unsigned d = i >= 6;
++			umax[d] = util[i] > umax[d] ? util[i] : umax[d];
++		}
++		if (cf && cpu_gov) {
++			for (unsigned d = 0; d < 2; d++) {
++				if (!lut_n[d]) {
++					continue;
++				}
++				uint32_t top = lut_n[d] - 1, cap = lut_at_most(d, stage_cpu[stage][d]);
++				uint32_t want = (gpu_active || umax[d] >= 60 || now - still_since < sec) ? top : lut_at_most(d, 1100);
++				cpu_set(d, want < cap ? want : cap);
++			}
++		}
++
++		if (now - last_log >= 5 * sec) {
++			last_log = now;
++			tcpu = tlog(tcpu);
++			tgpu = tlog(tgpu);
++			tddr = tlog(tddr);
++			int32_t tseen = tlog(tmax_seen);
++			LOG("cpu %d.%d C gpu %d.%d C ddr %d.%d C (max seen %d.%d), stage %d; cpu d0 %u d1 %u MHz (busy %u/%u%%); "
++			    "gpu level %u %s, ddr bw %u\n",
++			    tcpu / 10, (tcpu < 0 ? -tcpu : tcpu) % 10, tgpu / 10, (tgpu < 0 ? -tgpu : tgpu) % 10,
++			    tddr / 10, (tddr < 0 ? -tddr : tddr) % 10, tseen / 10, (tseen < 0 ? -tseen : tseen) % 10,
++			    stage, cur_idx[0] < lut_n[0] ? lut_mhz[0][cur_idx[0]] : 0,
++			    cur_idx[1] < lut_n[1] ? lut_mhz[1][cur_idx[1]] : 0, umax[0], umax[1], glvl,
++			    gpu_active ? "active" : "idle", gbw);
++		}
++		assert_wait_timeout((event_t)&power_event, THREAD_UNINT, TICK_MS, 1000 * NSEC_PER_USEC);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++/* Root "compatible" lists xiaomi,gauguin (this kernel also runs on sweet). */
++static bool
++is_gauguin(void)
++{
++	DTEntry root;
++	void const *prop;
++	unsigned int size;
++	if (SecureDTLookupEntry(NULL, "/", &root) != kSuccess ||
++	    SecureDTGetProperty(root, "compatible", &prop, &size) != kSuccess) {
++		return false;
++	}
++	const char *c = (const char *)prop;
++	for (unsigned int i = 0; i < size; i += (unsigned int)strnlen(c + i, size - i) + 1) {
++		if (strncmp(c + i, "xiaomi,gauguin", size - i) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++void
++gauguin_power_init(void)
++{
++	thread_t thread;
++	unsigned on = 1;
++	if (!is_gauguin()) {
++		return;
++	}
++	PE_parse_boot_argn("sweetpower", &on, sizeof(on));
++	if (!on) {
++		LOG("off (sweetpower=0)\n");
++		return;
++	}
++	PE_parse_boot_argn("sweettherm", &therm_base, sizeof(therm_base));
++	if (therm_base < 40 || therm_base > 100) {
++		therm_base = 68;
++	}
++	PE_parse_boot_argn("sweetcpugov", &cpu_gov, sizeof(cpu_gov));
++	ts0 = ml_io_map((vm_offset_t)TSENS0_TM, 0x1000);
++	ts1 = ml_io_map((vm_offset_t)TSENS1_TM, 0x1000);
++	cf = ml_io_map((vm_offset_t)CPUFREQ_MAP_PA, CPUFREQ_MAP_SIZE);
++	if (!ts0) {
++		LOG("cannot map TSENS\n");
++		return;
++	}
++	if (cf) {
++		lut_read(0, cf + CPUFREQ_DOMAIN0);
++		lut_read(1, cf + CPUFREQ_DOMAIN1);
++	}
++	LOG("tsens0 s1 0x%x s13 0x%x, tsens1 s3 0x%x; lut d0 %u..%u MHz (%u), d1 %u..%u MHz (%u); "
++	    "throttle from %u C, cpu governor %s\n",
++	    *(volatile uint32_t *)(ts0 + TM_STATUS(1)), *(volatile uint32_t *)(ts0 + TM_STATUS(13)),
++	    ts1 ? *(volatile uint32_t *)(ts1 + TM_STATUS(3)) : 0, lut_mhz[0][0], lut_n[0] ? lut_mhz[0][lut_n[0] - 1] : 0,
++	    lut_n[0], lut_mhz[1][0], lut_n[1] ? lut_mhz[1][lut_n[1] - 1] : 0, lut_n[1], therm_base,
++	    cpu_gov ? "on" : "off");
++	if (kernel_thread_start(power_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 361a1e2..f321497 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -54,6 +54,7 @@ extern void sweet_keys_init(void);
+ extern void sweet_touch_init(void);
+ extern void sweet_usb_probe(void);
+ extern void gauguin_gpu_init(void);
++extern void gauguin_power_init(void);
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -662,6 +663,7 @@ sweet_ufs_init(void)
+ 	sweet_touch_init();
+ 	sweet_usb_probe();
+ 	gauguin_gpu_init();       /* Adreno 619 (ADT /gauguin-gpu, sweetgpu=N): bsd/dev/gauguin_gpu.c */
++	gauguin_power_init();     /* temperatures, thermal limits, idle clocks: bsd/dev/gauguin_power.c */
+ 	return 0;
+ }
+ 
