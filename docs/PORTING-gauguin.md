@@ -283,6 +283,21 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      ~57), frontend skips ~98% of surface cleans (2037 skipped, 39 done). While swiping: 20-30 swaps/s, GPU busy
      72-96% of each 5 s window, 15-26 ms GPU per submit, present waits 15-40 ms: the GPU itself is the limit;
      60 fps needs ~3x less GPU time per frame (fewer pixels: blur passes) or a working higher clock.
+   - **0111-0112 and one unattended benchmark boot (mtl112bench, 2026-12-16):** bring-up at level 5, then
+     `clock_ladder()` tries the target (`sweetgpufreq`, default 7) downwards with a CP test and a clock
+     measurement: L7 = GMU acks, core clock stops (0 MHz, CP stalls; it recovers at L5); **L6 (800 MHz) passes**
+     and is what the GPU runs at now. Hang watchdog (`sweetgpuhang`, 2 s; SQE halt, RBBM_SW_RESET, CP restart
+     with zap resume, queued fences completed): never triggered. `sweetswipe=60` (0112) plays 8 home-screen
+     swipes per minute through the touch path; `/var/local/mtl2-tu-debug` was switched between them
+     (backboardd restarts). GPU cost per pixel (frontend K lines, ctc/kpx, 800 MHz, relative to
+     `nolrz,noubwc,sysmem` = 1.00, two runs 7.9/7.6): GMEM `nolrz,noubwc` 1.15, LRZ `noubwc,sysmem` 0.85,
+     **UBWC `nolrz,sysmem` 0.75 (two runs)**, UBWC+LRZ `sysmem` 0.78, GMEM variants with UBWC worse than
+     sysmem. No GPU hang in ~45 min with UBWC (with or without LRZ): the earlier UBWC hang did not come back.
+     The phone keeps `nolrz,sysmem`. Raw swaps/s per burst swing 13-37 with what the swipes land on (lock
+     screen, home page, widgets page: blur), so per-pixel cost is the comparison. 800 MHz did not cut frame
+     time in proportion: memory-bound (all GPU mappings are 4K pages, non-cacheable; Turnip aligns iovas to
+     16K, so 64K contiguous-hint mappings need a Turnip change). Images: `mtl112` (everyday), `mtl112bench`
+     (+ sweetswipe=60), `mtl112safe` (sweetgpufreq=5, no ladder).
 18. **Next:** UBWC hang (would cut GPU memory traffic); CPU side of a frame (CoreAnimation + translation, now the
    limit); widgets (chronod / RenderBox not on Metal); GPU recovery and CP_PROTECT; display power, battery; later
    DVFS/thermal policy (the GPU clock and DDR vote are fixed at maximum-ish levels).
