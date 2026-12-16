@@ -308,6 +308,13 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      top while the GPU draws (and 1 s after) or a CPU is >= 60% busy, else ~1.1 GHz. Log: `SWEET POWER:` every
      5 s. Off switches: `sweetpower=0`, `sweetgpugov=0`, `sweetcpugov=0`. Images `mtl113`, `mtl113bench`,
      `mtl113safe` (sweetpower=0 sweetgpufreq=5).
+   - **mtl113 result (2026-12-16):** TSENS reads sane values; GPU parks at level 1 / DDR 3 when idle and returns
+     to 800 MHz on the next submit, dozens of switches, 0 recoveries. The remaining idle heat was not clocks:
+     `vmd` (Visual Voicemail; no modem here) spins a core at ~92% from boot, plus ~32% in launchd, keeping the
+     A77s at 2.2 GHz. Paused it: idle 50-55 C -> 36-37 C, A77s at 1.0 GHz; a swipe peaks ~58 C and is back
+     under 40 C in 5 s. Throttling (68 C) not reached since boot. Kept off across reboots by adding
+     `com.apple.voicemail.vmd` = true to `/private/var/db/com.apple.xpc.launchd/disabled.plist` (no launchctl on
+     the image; original saved as `disabled.plist.before-vmd` on the phone).
 18. **Next:** UBWC hang (would cut GPU memory traffic); CPU side of a frame (CoreAnimation + translation, now the
    limit); widgets (chronod / RenderBox not on Metal); GPU recovery and CP_PROTECT; display power, battery; later
    DVFS/thermal policy (the GPU clock and DDR vote are fixed at maximum-ish levels).
