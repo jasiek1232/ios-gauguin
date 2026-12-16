@@ -298,6 +298,16 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      time in proportion: memory-bound (all GPU mappings are 4K pages, non-cacheable; Turnip aligns iovas to
      16K, so 64K contiguous-hint mappings need a Turnip change). Images: `mtl112` (everyday), `mtl112bench`
      (+ sweetswipe=60), `mtl112safe` (sweetgpufreq=5, no ladder).
+   - **Heat (2026-12-16) and 0113 `gauguin_power.c` (untested):** after the benchmark boot the board area was very
+     hot: CPUs pinned at the top LUT index (`sweetcpufreq=1`), GPU at 800 MHz and DDR vote 12 even when idle, no
+     temperature reading or throttling (stock trips are junction limits, 110-125 C; Android's skin control is a
+     userspace daemon). 0113 adds one 50 ms thread: TSENS v2 (stock DT `tsens24xx`: tsens0 TM 0xc263000, cpu
+     s1-s12, gpu s13-s14; tsens1 TM 0xc265000, ddr s3), stages from `sweettherm` (68 C) every 8 C with 4 C
+     hysteresis capping GPU level 7/5/4/3/1 and CPUs none/A77 1.9/1.5/1.1/0.7 GHz; GPU parks at level 1 and DDR
+     vote `sweetgpuidlebw` (3) after 100 ms without work, the next submit restores it before queueing; CPUs at the
+     top while the GPU draws (and 1 s after) or a CPU is >= 60% busy, else ~1.1 GHz. Log: `SWEET POWER:` every
+     5 s. Off switches: `sweetpower=0`, `sweetgpugov=0`, `sweetcpugov=0`. Images `mtl113`, `mtl113bench`,
+     `mtl113safe` (sweetpower=0 sweetgpufreq=5).
 18. **Next:** UBWC hang (would cut GPU memory traffic); CPU side of a frame (CoreAnimation + translation, now the
    limit); widgets (chronod / RenderBox not on Metal); GPU recovery and CP_PROTECT; display power, battery; later
    DVFS/thermal policy (the GPU clock and DDR vote are fixed at maximum-ish levels).
