@@ -315,6 +315,14 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      under 40 C in 5 s. Throttling (68 C) not reached since boot. Kept off across reboots by adding
      `com.apple.voicemail.vmd` = true to `/private/var/db/com.apple.xpc.launchd/disabled.plist` (no launchctl on
      the image; original saved as `disabled.plist.before-vmd` on the phone).
+   - **Reflash after a wipe (2026-12-18):** userdata flashed from `backup/userdata-hfs-ssh.img` (7 Dec, has SSH;
+     fsck.hfsplus -fy on a copy, img2simg, `fastboot flash -S 512M userdata`, 25 chunks, ABL hangs after, user
+     re-enters fastboot by hand). Then over SSH: new dropbear host key (replace the known_hosts entry); toybox
+     links again (`./toybox ln -s`, 129); `SweetMetal2.bundle` (m2-109, sha256 checked) to
+     /System/Library/Extensions and its Turnip to /var/local/lib; /var/local/mtl2.log (666), m2v-cache (777),
+     mtl2-telemetry, mtl2-tu-debug; vmd in disabled.plist. The phone's earlier Turnip is lost, and the m2-109
+     Turnip refuses UBWC imports (`VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT`, 0 submits, black
+     screen), so mtl2-tu-debug is `nolrz,noubwc,sysmem` until that Turnip is fixed (UBWC was -25% per pixel).
 18. **Next:** UBWC hang (would cut GPU memory traffic); CPU side of a frame (CoreAnimation + translation, now the
    limit); widgets (chronod / RenderBox not on Metal); GPU recovery and CP_PROTECT; display power, battery; later
    DVFS/thermal policy (the GPU clock and DDR vote are fixed at maximum-ish levels).
