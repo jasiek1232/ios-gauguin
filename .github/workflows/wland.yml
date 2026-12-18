@@ -40,16 +40,18 @@ jobs:
           mkdir -p ../out
           echo "ios-flame $FLAME_COMMIT https://github.com/NWylynko/ios-flame (phone/wifi, MIT)" > ../out/SOURCES.txt
           cp LICENSE ../out/LICENSE.ios-flame 2>/dev/null || true
-          cd phone/wifi
-          for p in ../../../tools/wifi/*.patch; do
-            echo "apply $(basename "$p")"; git apply "$p"
-            echo "patch $(basename "$p") $(shasum -a 256 "$p" | cut -d' ' -f1)" >> ../../../out/SOURCES.txt
+          # patch paths are relative to phone/wifi; git apply from a subfolder would skip them silently
+          for p in ../tools/wifi/*.patch; do
+            echo "apply $(basename "$p")"; git apply --verbose --directory=phone/wifi "$p"
+            echo "patch $(basename "$p") $(shasum -a 256 "$p" | cut -d' ' -f1)" >> ../out/SOURCES.txt
           done
+          test -f phone/wifi/soc.h && grep -q SOC_SMEM_BASE phone/wifi/smem.h -e 0x80900000
+          git status --short phone/wifi | tee -a ../out/SOURCES.txt
 
       - name: Build
         run: |
           set -o pipefail
-          rm -f ../out/wland
+          rm -f out/wland
           SDK=$(xcrun -sdk iphoneos --show-sdk-path)
           CC=$(xcrun -sdk iphoneos -f clang)
           cd src/phone/wifi
