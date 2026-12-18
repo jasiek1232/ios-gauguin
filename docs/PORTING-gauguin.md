@@ -354,3 +354,12 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
    - Workflow gotchas: the self-hosted runner keeps src/ and out/ between runs; `git apply` inside phone/wifi
      skipped every path silently (the first three builds were unpatched Pixel 4 code; it failed at the SMEM
      check before touching hardware). Now applied from the root with --directory and checked.
+   - **Second run (2026-12-18): Wi-Fi firmware in mission mode.** `wlan-power` (5 rails ok; rfclka2 absent in
+     cmd-db, non-fatal), `smp2p-init`, `boot` (cx/mss level 6, PAS init/mem-setup/auth all 0, 86.8 MB segments,
+     modem ready in 100 ms), then `WLAND_NO_RADIO=1 wland net 90`: GLINK + IPCRTR up, rmtfs served modemst1/2,
+     tftp served wlanmdsp.mbn from /readonly/firmware/image, WLFW at 0:69: MSA ready, chip 0x4320 (WCN3990)
+     fw WLAN.HL.3.3.1.c11-00019, board id 0 so bdwlan.bin (26328 bytes) sent, cal ok, FW READY, mission mode.
+     Log: wl-net-mission.log (scratchpad, not in git).
+   - Apps SMMU read still stalls. Stock DT: apps-smmu `qcom,skip-init`, bus vote gemnoc (0xa1) ->
+     qhs_imem_cfg (0x273), i.e. BCMs SN10 + CN0. The kernel refused BCM votes (EINVAL): xnu 0115 takes
+     flame 0120's BCM support. Next: vote CN0/SN10, retry `peek 0x15000000`.
