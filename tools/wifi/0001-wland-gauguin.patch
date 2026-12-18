@@ -1,0 +1,274 @@
+diff --git a/glink.c b/glink.c
+index f2e49ab..afee324 100644
+--- a/glink.c
++++ b/glink.c
+@@ -3,12 +3,11 @@
+ #include "glink.h"
+ #include "pmem.h"
+ #include "smem.h"
++#include "soc.h"
+ 
+ #define DESC_ITEM	478
+ #define FIFO_TX_ITEM	479	/* ours: apps -> modem */
+ #define FIFO_RX_ITEM	480	/* the modem's */
+-#define APCS_IPC	0x17c0000cull
+-#define IPC_GLINK	12
+ 
+ static uint64_t desc, tx_fifo, rx_fifo;
+ static uint32_t tx_len, rx_len;
+@@ -74,7 +73,7 @@ int glink_send(uint16_t cmd, uint16_t p1, uint32_t p2, const void *data, size_t
+ 	head = tx_write(head, buf, padded);
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	wr32(TX_HEAD, head);
+-	wr32(APCS_IPC, 1u << IPC_GLINK);
++	ipcc_send(IPCC_MPSS, IPCC_SIG_GLINK);
+ 	return 0;
+ }
+ 
+diff --git a/link.c b/link.c
+index 8257a9a..a719758 100644
+--- a/link.c
++++ b/link.c
+@@ -9,6 +9,7 @@
+ #include "glink.h"
+ #include "link.h"
+ #include "pmem.h"
++#include "soc.h"
+ 
+ #define LCID		1
+ #define N_INTENTS	8
+@@ -209,7 +210,7 @@ static int rx_one(void)
+ 		break;
+ 	}
+ 	case GLINK_CMD_READ_NOTIF:
+-		wr32(0x17c0000cull, 1u << 12);
++		ipcc_send(IPCC_MPSS, IPCC_SIG_GLINK);	/* gauguin IPCC (flame: APCS IPC bit 12) */
+ 		break;
+ 	case GLINK_CMD_SIGNALS:
+ 		LOG("glink: < SIGNALS %#x\n", p2);
+diff --git a/radio.c b/radio.c
+index a456c05..97056ad 100644
+--- a/radio.c
++++ b/radio.c
+@@ -31,8 +31,9 @@ const uint8_t radio_mac[6] = { 0x02, 0x50, 0x49, 0x58, 0x45, 0x4c };	/* what WLF
+ 
+ /* ---------------------------------------------------------------- host memory */
+ 
+-#define POOL_PA		0xE0000000ull
+-#define POOL_SIZE	0x01000000ull
++#include "soc.h"
++#define POOL_PA		SOC_POOL_PA
++#define POOL_SIZE	SOC_POOL_SIZE
+ static uint64_t pool_next = POOL_PA;
+ 
+ static void pool_zero(uint64_t pa, uint64_t len)
+@@ -69,8 +70,8 @@ static void mem_wr(uint64_t pa, const void *buf, uint32_t len)
+ 
+ #define SMMU_PA		0x15000000ull
+ #define SMMU_SIZE	0x00100000u
+-#define WLAN_SID	0x640
+-#define WLAN_SID_MASK	0x1
++#define WLAN_SID	SOC_WLAN_SID
++#define WLAN_SID_MASK	SOC_WLAN_SID_MASK
+ #define CB_CBAR		0x0001f000u	/* S1 translation, S2 bypass, as ABL's banks */
+ #define CB_CBA2R	0x00000001u	/* AArch64 */
+ #define CB_SCTLR	0x000000e0u	/* CFCFG | CFIE | CFRE, M = 0: no translation */
+diff --git a/rmtfs.c b/rmtfs.c
+index d57ea2e..17e5112 100644
+--- a/rmtfs.c
++++ b/rmtfs.c
+@@ -19,7 +19,8 @@
+ #include "scm.h"
+ 
+ #define RMTFS_DIR	"/var/local/fw/rmtfs"
+-#define BUF_SIZE	0x200000u
++#include "soc.h"
++#define BUF_SIZE	0x280000u	/* gauguin qcom,rmtfs_sharedmem size (flame 0x200000) */
+ #define SECTOR		512
+ 
+ enum { RMTFS_OPEN = 1, RMTFS_CLOSE, RMTFS_RW_IOVEC, RMTFS_ALLOC_BUFF, RMTFS_GET_DEV_ERROR, RMTFS_FORCE_SYNC_IND };
+@@ -64,10 +65,8 @@ int rmtfs_init(void)
+ 		buf_pa = fpa;
+ 		printf("rmtfs: buffer %llx from this boot's first run\n", (unsigned long long)buf_pa);
+ 	} else {
+-		uint64_t a = pm_alloc(BUF_SIZE + 0x2000, 0x1000);
+-		if (!a)
+-			return -1;
+-		buf_pa = a + 0x1000;
++		/* gauguin: XNU is in the high bank, so a pm_alloc buffer is above 4 GB; use low RAM XNU leaves alone */
++		buf_pa = SOC_RMTFS_PA;
+ 		static const uint32_t src[] = { VMID_HLOS }, dst[] = { VMID_HLOS, VMID_MSS_MSA };
+ 		if (hyp_assign(buf_pa, BUF_SIZE, src, 1, dst, 2))
+ 			return -1;
+diff --git a/smem.h b/smem.h
+index e711f43..2dd770c 100644
+--- a/smem.h
++++ b/smem.h
+@@ -3,7 +3,7 @@
+ #define SMEM_H
+ #include <stdint.h>
+ 
+-#define SMEM_BASE	0x86000000ull	/* smem_mem, sm8150 */
++#define SMEM_BASE	0x80900000ull	/* smem_region, gauguin (sm8150 0x86000000) */
+ #define SMEM_SIZE	0x200000ull
+ #define SMEM_HOST_APPS	0
+ #define SMEM_HOST_MODEM	1
+diff --git a/soc.h b/soc.h
+new file mode 100644
+index 0000000..f829ea9
+--- /dev/null
++++ b/soc.h
+@@ -0,0 +1,39 @@
++/*
++ * gauguin (Xiaomi Mi 10T Lite, SM7225 "lagoon", WCN3990) constants, from the
++ * phone's own device tree. flame (SM8150) values in the comments.
++ */
++#ifndef SOC_H
++#define SOC_H
++#include <stdint.h>
++#include "pmem.h"
++
++#define SOC_SMEM_BASE	0x80900000ull	/* smem_region (flame 0x86000000) */
++#define SOC_SMEM_SIZE	0x200000ull
++#define SOC_MPSS_PA	0x8b800000ull	/* pil_modem_mem (flame 0x8dc00000) */
++#define SOC_MPSS_SIZE	0x0f800000ull	/* (flame 0x0b400000) */
++#define SOC_MSA_PA	0x8b500000ull	/* wlan_fw_region, qcom,wlan-msa-fixed-region (flame 0x8bc00000) */
++#define SOC_MSA_SIZE	0x200000u	/* (flame 0x100000) */
++#define SOC_WLAN_SID	0x20		/* icnss iommus = <&apps_smmu 0x20 0x1> (flame 0x640) */
++#define SOC_WLAN_SID_MASK 0x1
++/* low RAM XNU does not manage (XNU is in the 4 GB high bank; GPU 0xd0000000+, USB 0xfdc39000):
++ * 0xc8000000-0xc9000000 radio rings, 0xc9000000-0xc9202000 rmtfs (flame 0xe0000000, rmtfs pm_alloc) */
++#define SOC_POOL_PA	0xc8000000ull
++#define SOC_POOL_SIZE	0x01000000ull
++#define SOC_RMTFS_PA	0xc9001000ull
++
++/*
++ * Doorbells: lagoon has the IPCC (qcom,ipcc@408000), not flame's APCS IPC
++ * bits. Linux qcom-ipcc: SEND_ID at +0x0c = client << 16 | signal.
++ * Clients/signals from the DT: AOP QMP <0 0>, modem GLINK <2 0>, modem SMP2P <2 2>.
++ */
++#define SOC_IPCC	0x00408000ull
++#define IPCC_SEND_ID	0x0c
++#define IPCC_AOP	0u
++#define IPCC_MPSS	2u
++#define IPCC_SIG_GLINK	0u
++#define IPCC_SIG_SMP2P	2u
++static inline void ipcc_send(unsigned client, unsigned signal)
++{
++	wr32(SOC_IPCC + IPCC_SEND_ID, (client << 16) | signal);
++}
++#endif
+diff --git a/wland.c b/wland.c
+index bc0ca21..c35e554 100644
+--- a/wland.c
++++ b/wland.c
+@@ -128,7 +128,9 @@ static int qmp_send(const char *msg);
+ static int wlan_power(void)
+ {
+ 	static const struct { const char *res; uint32_t mv; } ldo[] = {
+-		{ "ldoa1", 752 }, { "ldoa7", 1800 }, { "ldoc2", 1304 }, { "ldoc11", 3104 },
++		/* gauguin icnss supplies: vdd-cx-mx l4a (0.352-0.801 V), 1.8-xo l7a, 1.3-rfa l2e
++		 * (config 1.224-1.304 V), 3.3-ch0 l10e and 3.3-ch1 l11e (config 3.0-3.312 V) */
++		{ "ldoa4", 800 }, { "ldoa7", 1800 }, { "ldoe2", 1304 }, { "ldoe10", 3304 }, { "ldoe11", 3304 },
+ 	};
+ 	for (unsigned i = 0; i < sizeof(ldo) / sizeof(ldo[0]); i++) {
+ 		uint32_t off[3] = { 0, 8, 4 }, val[3] = { ldo[i].mv, 7, 1 };
+@@ -141,10 +143,10 @@ static int wlan_power(void)
+ 	uint32_t off[1] = { 4 }, val[1] = { 1 };
+ 	int rc = pm_rpmh("rfclka2", 1, off, val);
+ 	printf("wlan power: rfclka2 on -> %d\n", rc);
+-	if (rc)
+-		return -1;
+-	/* mainline sm8150 wifi: clocks "cxo_ref_clk_pin", "qdss" = <&aoss_qmp>: the QDSS clock is an AOSS message */
+-	return qmp_send("{class: clock, res: qdss, val: 1}") ? -1 : 0;
++	/* gauguin: the stock DT names no WLAN clocks; both are tries, not requirements */
++	rc = qmp_send("{class: clock, res: qdss, val: 1}");
++	printf("wlan power: qdss clock (QMP) -> %d\n", rc);
++	return 0;
+ }
+ 
+ /* SMP2P item: magic "$SMP", version/features, local/remote pid, total/valid entries, flags, entries[16+4] */
+@@ -172,15 +174,19 @@ static void smp2p_show(const char *what, unsigned item)
+ 
+ /* ---- SMP2P outbound (Linux qcom_smp2p_alloc_outbound_item) and the APCS doorbell ---- */
+ 
+-#define APCS_IPC	0x17c0000cull	/* apss_shared + 12: write BIT(n) */
+-#define IPC_MODEM_SMP2P	14
+-#define IPC_MODEM_GLINK	12
++#include "soc.h"
++/* gauguin: IPCC doorbells (soc.h), not APCS IPC bits */
++#define IPC_MODEM_SMP2P	1
++#define IPC_AOSS_Q	2
+ #define SMP2P_OUT	428
+ #define SMP2P_IN	435
+ 
+-static void kick(unsigned bit)
++static void kick(unsigned which)
+ {
+-	wr32(APCS_IPC, 1u << bit);
++	if (which == IPC_MODEM_SMP2P)
++		ipcc_send(IPCC_MPSS, IPCC_SIG_SMP2P);
++	else
++		ipcc_send(IPCC_AOP, 0);
+ }
+ 
+ static void wr_name(uint64_t pa, const char *name)
+@@ -294,7 +300,7 @@ static int smp2p_init(void)
+ /* ---- AOSS QMP (Linux qcom_aoss.c): messages to the always-on processor ---- */
+ 
+ #define QMP_RAM		0x0c300000ull
+-#define IPC_AOSS	0
++#define IPC_AOSS	IPC_AOSS_Q
+ #define QMP_UP		0x0000ffffu
+ 
+ static int wait_eq(uint64_t pa, uint32_t want, int ms)
+@@ -356,8 +362,8 @@ static int qmp_send(const char *msg)
+ /* ---- modem boot: TrustZone PAS (Linux qcom_q6v5_pas + qcom_mdt_loader) ---- */
+ 
+ #define PAS_MODEM	4
+-#define MPSS_PA		0x8dc00000ull	/* flame modem_region */
+-#define MPSS_SIZE	0x0b400000ull
++#define MPSS_PA		SOC_MPSS_PA
++#define MPSS_SIZE	SOC_MPSS_SIZE
+ #define FW_DIR		"/var/local/fw/modem"
+ #define SCM_PIL(cmd)	(0x42000000ull | (2u << 8) | (cmd))
+ 
+diff --git a/wlfw.c b/wlfw.c
+index b32ba97..e82bfa8 100644
+--- a/wlfw.c
++++ b/wlfw.c
+@@ -31,10 +31,11 @@
+ #define FW_INIT_DONE_IND 0x38
+ 
+ #define CLIENT_ID	0x4b4e454c	/* ath10k's */
+-#define MSA_PA		0x8bc00000ull	/* pil_wlan_fw_region */
+-#define MSA_SIZE	0x100000u	/* qcom,wlan-msa-memory */
+-#define BDF_PATH	"/var/local/fw/modem/bdwlan-flame.bin"
+-#define BDF_PATH2	"/var/local/fw/modem/bdwlan-flame-PROTO1.1.bin"
++#include "soc.h"
++#define MSA_PA		SOC_MSA_PA
++#define MSA_SIZE	SOC_MSA_SIZE
++/* gauguin: the modem partition's board files, named as cnss does: bdwlan.bNN for board id NN, else bdwlan.bin */
++#define BDF_DIR		"/var/local/fw/modem/"
+ 
+ static uint32_t srv_node, srv_port;
+ static int srv_up, started;
+@@ -312,8 +313,16 @@ int wlfw_start(void)
+ 		for (int t = 0; t < 5000 && !msa_ready; t++)
+ 			link_poll(1);
+ 		/* which request shape this firmware takes is not known yet: try them in turn */
+-		static const struct { const char *path; int file_id, type; unsigned seg; } v[] = {
+-			{ BDF_PATH, 0, -1, 6144 },
++		static char by_id[64];
++		if (wlfw.board_id == 0xff || wlfw.board_id == 0)
++			snprintf(by_id, sizeof(by_id), BDF_DIR "bdwlan.bin");
++		else if (wlfw.board_id < 0xff)
++			snprintf(by_id, sizeof(by_id), BDF_DIR "bdwlan.b%02x", wlfw.board_id);
++		else
++			snprintf(by_id, sizeof(by_id), BDF_DIR "bdwlan.%03x", wlfw.board_id & 0xfff);
++		const struct { const char *path; int file_id, type; unsigned seg; } v[] = {
++			{ by_id, 0, -1, 6144 },
++			{ BDF_DIR "bdwlan.bin", 0, -1, 6144 },
+ 		};
+ 		int ok = 0;
+ 		for (unsigned i = 0; i < sizeof(v) / sizeof(v[0]) && !ok; i++) {

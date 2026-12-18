@@ -1,0 +1,61 @@
+name: wland
+
+# wland, the Wi-Fi daemon that runs in iOS (modem boot, GLINK/QRTR, rmtfs,
+# TFTP, WLFW, the WCN3990 radio, WPA2, DHCP), from ios-flame (MIT,
+# github.com/NWylynko/ios-flame phone/wifi) at a pinned commit, with
+# gauguin's constants and doorbells (tools/wifi/*.patch). Built for arm64
+# iOS 16 with the iPhoneOS SDK and ad-hoc signed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      flame_commit:
+        description: commit of https://github.com/NWylynko/ios-flame
+        default: 745c4341af86089efb0df851fa8a27fb8face624
+  push:
+    branches: [gauguin]
+    paths:
+      - ".github/workflows/wland.yml"
+      - "tools/wifi/**"
+
+env:
+  FLAME_COMMIT: ${{ inputs.flame_commit || '745c4341af86089efb0df851fa8a27fb8face624' }}
+
+jobs:
+  build:
+    # repo variable MAC_RUNNER = ["self-hosted","gauguin-mac"] (tools/mac-runner-setup.sh); unset = GitHub's macos-15
+    runs-on: ${{ fromJSON(vars.MAC_RUNNER || '"macos-15"') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Source (pinned commit)
+        run: |
+          git init -q src && cd src
+          git remote add origin https://github.com/NWylynko/ios-flame.git
+          git fetch -q --depth 1 origin "$FLAME_COMMIT"
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$FLAME_COMMIT"
+          mkdir -p ../out
+          echo "ios-flame $FLAME_COMMIT https://github.com/NWylynko/ios-flame (phone/wifi, MIT)" > ../out/SOURCES.txt
+          cp LICENSE ../out/LICENSE.ios-flame 2>/dev/null || true
+          cd phone/wifi
+          for p in ../../../tools/wifi/*.patch; do
+            echo "apply $(basename "$p")"; git apply "$p"
+            echo "patch $(basename "$p") $(shasum -a 256 "$p" | cut -d' ' -f1)" >> ../../../out/SOURCES.txt
+          done
+
+      - name: Build
+        run: |
+          SDK=$(xcrun -sdk iphoneos --show-sdk-path)
+          CC=$(xcrun -sdk iphoneos -f clang)
+          cd src/phone/wifi
+          "$CC" -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 -O2 -Wall -Wextra -Wno-unused-parameter \
+            -o ../../../out/wland wland.c smem.c pmem.c glink.c link.c qmi.c rmtfs.c pdmapper.c tftp.c scm.c \
+            wlfw.c radio.c ipnet.c bridge.c 2>&1 | tee ../../../out/build.log
+          codesign -f -s - ../../../out/wland
+          cd ../../../out && shasum -a 256 wland > SHA256SUMS && cat SHA256SUMS && ls -la
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wland
+          path: out/
