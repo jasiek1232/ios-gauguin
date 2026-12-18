@@ -45,7 +45,7 @@ jobs:
             echo "apply $(basename "$p")"; git apply --verbose --directory=phone/wifi "$p"
             echo "patch $(basename "$p") $(shasum -a 256 "$p" | cut -d' ' -f1)" >> ../out/SOURCES.txt
           done
-          test -f phone/wifi/soc.h && grep -q SOC_SMEM_BASE phone/wifi/smem.h -e 0x80900000
+          test -f phone/wifi/soc.h && grep -q 0x80900000 phone/wifi/smem.h
           git status --short phone/wifi | tee -a ../out/SOURCES.txt
 
       - name: Build
