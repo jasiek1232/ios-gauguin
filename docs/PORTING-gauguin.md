@@ -363,3 +363,10 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
    - Apps SMMU read still stalls. Stock DT: apps-smmu `qcom,skip-init`, bus vote gemnoc (0xa1) ->
      qhs_imem_cfg (0x273), i.e. BCMs SN10 + CN0. The kernel refused BCM votes (EINVAL): xnu 0115 takes
      flame 0120's BCM support. Next: vote CN0/SN10, retry `peek 0x15000000`.
+   - **wifi115:** BCM votes CN0/SN10 accepted (0), `peek 0x15000000` still stalls, so not a bus vote. Mainline
+     sm6350 apps_smmu has no clocks/power-domains/interconnects, Linux reads it from EL1. The stall freezes a
+     whole core: threads queued on it hang too (an ssh `chmod` sat in state U), so reboot soon after one.
+     /dev/pmem reads use `ldr w, [x, x, lsl #2]` (hyp-emulatable), but writes compile to post-index
+     `str w, [x], #4` (ISV=0, a hypervisor cannot emulate it): fix before writing any trapped region.
+     Next test: `WLAND_SMMU_ASSUME=1` skips the SMMU and trusts the boot-time setup (UFS 0x80 and USB 0x540
+     DMA already work through it).
