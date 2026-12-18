@@ -30,6 +30,8 @@ jobs:
 
       - name: Source (pinned commit)
         run: |
+          # the self-hosted runner keeps its workspace: start from nothing
+          rm -rf src out
           git init -q src && cd src
           git remote add origin https://github.com/NWylynko/ios-flame.git
           git fetch -q --depth 1 origin "$FLAME_COMMIT"
@@ -46,6 +48,8 @@ jobs:
 
       - name: Build
         run: |
+          set -o pipefail
+          rm -f ../out/wland
           SDK=$(xcrun -sdk iphoneos --show-sdk-path)
           CC=$(xcrun -sdk iphoneos -f clang)
           cd src/phone/wifi
