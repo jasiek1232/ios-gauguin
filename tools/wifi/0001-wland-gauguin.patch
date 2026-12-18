@@ -159,7 +159,7 @@ index 0000000..f829ea9
 +}
 +#endif
 diff --git a/wland.c b/wland.c
-index bc0ca21..c35e554 100644
+index bc0ca21..f4873e1 100644
 --- a/wland.c
 +++ b/wland.c
 @@ -128,7 +128,9 @@ static int qmp_send(const char *msg);
@@ -233,6 +233,25 @@ index bc0ca21..c35e554 100644
  #define FW_DIR		"/var/local/fw/modem"
  #define SCM_PIL(cmd)	(0x42000000ull | (2u << 8) | (cmd))
  
+@@ -751,6 +757,18 @@ int main(int argc, char **argv)
+ 	}
+ 	setvbuf(stdout, NULL, _IONBF, 0);	/* a stalled bus access must not swallow the output */
+ 	pm_init();
++	/* gauguin bring-up: wland peek PA [WORDS] (32-bit reads, 4-byte aligned; only what you name) */
++	if (!strcmp(argv[1], "peek") && argc > 2) {
++		uint64_t pa = strtoull(argv[2], NULL, 0) & ~3ull;
++		unsigned n = argc > 3 ? (unsigned)strtoul(argv[3], NULL, 0) : 4;
++		for (unsigned i = 0; i < n && i < 1024; i++) {
++			if (i % 4 == 0)
++				printf("%s%010llx:", i ? "\n" : "", (unsigned long long)(pa + 4ull * i));
++			printf(" %08x", rd32(pa + 4ull * i));
++		}
++		printf("\n");
++		return 0;
++	}
+ 	if (smem_init())
+ 		return 1;
+ 	const char *c = argv[1];
 diff --git a/wlfw.c b/wlfw.c
 index b32ba97..e82bfa8 100644
 --- a/wlfw.c
