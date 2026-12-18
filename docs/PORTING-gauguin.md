@@ -343,3 +343,14 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
    - Firmware (phone only, never git): the modem partition's modem.mdt/.bNN, wlanmdsp.mbn, modemuw.jsn,
      modemr.jsn, bdwlan.* -> /var/local/fw/modem; backup/modemst1, modemst2, fsg, fsc -> /var/local/fw/rmtfs.
      The modem partition is read once from OrangeFox recovery (`fastboot boot recovery/recovery.img`, adb dd).
+   - **First run (2026-12-18, wifi114):** kernel 0114 `/dev/pmem` works: SMEM `$TOC` at 0x80aff000, 5 partitions
+     (apps-modem hosts 0-1 at 0x809fb000, empty before the modem boots), cmd-db at 0x80860000. Firmware from the
+     modem partition (FAT16, 4 KiB sectors; 324 files in /image, board files bdwlan.bNN/.1NN/.bin) is in
+     /var/local/fw/modem; modem, dsp and bluetooth partitions copied to backup/ (sha256 matched on the phone).
+     `wland up` then blocked on its first access, the apps SMMU (0x15000000 sCR0/ID0): state R, no CPU time,
+     and it holds the pmem lock, so only a reboot clears it. flame reads that SMMU fine on sm8150; on lagoon it
+     stalls (owner: the hypervisor, or an unvoted bus/clock - open). Next: `wland boot` (power, SMP2P, modem
+     PAS boot, no SMMU access) to test the modem side on its own.
+   - Workflow gotchas: the self-hosted runner keeps src/ and out/ between runs; `git apply` inside phone/wifi
+     skipped every path silently (the first three builds were unpatched Pixel 4 code; it failed at the SMEM
+     check before touching hardware). Now applied from the root with --directory and checked.
