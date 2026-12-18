@@ -326,3 +326,20 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
 18. **Next:** UBWC hang (would cut GPU memory traffic); CPU side of a frame (CoreAnimation + translation, now the
    limit); widgets (chronod / RenderBox not on Metal); GPU recovery and CP_PROTECT; display power, battery; later
    DVFS/thermal policy (the GPU clock and DDR vote are fixed at maximum-ish levels).
+18. **Wi-Fi, step 1 (2026-12-18, untested): ios-flame's wland on gauguin.** ios-flame (Pixel 4, same WCN3990, MIT)
+   runs Wi-Fi from userland (`phone/wifi`: modem PAS boot, SMP2P, GLINK/QRTR, rmtfs, TFTP, pd-mapper, WLFW, ath10k
+   snoc radio, WPA2-PSK, DHCP) and later shows it in Settings (their 0123: en0 + Apple80211 for wifid). Ported:
+   - Kernel 0114: their `/dev/pmem` (sweet_pmem.c from 0094 + 0102: physical memory, SCM, RPMh votes) and
+     sweet_rpmh.c update; sweet_rpmh starts at ACTIVE TCS1 because gauguin_gpu.c votes DDR on TCS0 itself.
+   - wland: workflow `wland` builds phone/wifi at 745c4341 + `tools/wifi/0001-wland-gauguin.patch` (soc.h).
+     gauguin vs flame, all from the stock DT: SMEM 0x80900000 (0x86000000); modem 0x8b800000 +0xf800000
+     (0x8dc00000 +0xb400000); MSA 0x8b500000 +0x200000 (0x8bc00000 +0x100000); WLAN SMMU stream 0x20/0x1 (0x640);
+     doorbells through the IPCC (0x408000, SEND_ID +0xc = client<<16|signal: AOP 0/0, modem GLINK 2/0, SMP2P 2/2)
+     instead of APCS IPC bits 0/12/14; supplies ldoa4 0.8 V, ldoa7 1.8 V, ldoe2 1.304 V, ldoe10/ldoe11 3.304 V
+     (flame ldoa1/a7/c2/c11); rfclka2 and the QDSS QMP clock tried but not required; radio rings 0xc8000000 +16 MB
+     and rmtfs 0xc9001000 +0x280000 in low RAM XNU does not manage (XNU is in the high bank); board file
+     `bdwlan.bNN` by board id, else `bdwlan.bin`. Same on both: Wi-Fi block 0x18800000, apps SMMU 0x15000000,
+     QMP 0xc300000, cmd-db, TCSR mutex 0x1f40000 lock 3, SMP2P items 435/428, PAS id 4.
+   - Firmware (phone only, never git): the modem partition's modem.mdt/.bNN, wlanmdsp.mbn, modemuw.jsn,
+     modemr.jsn, bdwlan.* -> /var/local/fw/modem; backup/modemst1, modemst2, fsg, fsc -> /var/local/fw/rmtfs.
+     The modem partition is read once from OrangeFox recovery (`fastboot boot recovery/recovery.img`, adb dd).
