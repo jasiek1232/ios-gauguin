@@ -59,7 +59,15 @@ jobs:
             -o ../../../out/wland wland.c smem.c pmem.c glink.c link.c qmi.c rmtfs.c pdmapper.c tftp.c scm.c \
             wlfw.c radio.c ipnet.c bridge.c 2>&1 | tee ../../../out/build.log
           codesign -f -s - ../../../out/wland
-          cd ../../../out && shasum -a 256 wland > SHA256SUMS && cat SHA256SUMS && ls -la
+          # netsvc (publishes wland's DHCP lease to configd) and nettest (DNS, TCP, HTTPS), same pinned commit
+          cd ../tools
+          "$CC" -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 -O2 -Wall -fobjc-arc \
+            -framework Foundation -framework SystemConfiguration -o ../../../out/netsvc netsvc.m 2>&1 | tee -a ../../../out/build.log
+          codesign -f -s - --entitlements netsvc-ents.plist ../../../out/netsvc
+          "$CC" -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 -O2 -Wall -fobjc-arc \
+            -framework Foundation -o ../../../out/nettest nettest.m 2>&1 | tee -a ../../../out/build.log
+          codesign -f -s - ../../../out/nettest
+          cd ../../../out && shasum -a 256 wland netsvc nettest > SHA256SUMS && cat SHA256SUMS && ls -la
 
       - uses: actions/upload-artifact@v4
         with:
