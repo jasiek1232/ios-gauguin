@@ -383,3 +383,9 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      the CE writes it to 0xc80xxxxx through apps-SMMU stream 0x20, which nothing has set up. So the radio
      needs that stream programmed (stock: icnss `iommus = <&apps_smmu 0x20 0x1>`, IOVA pool 0xa0000000+256M,
      `smmu_iova_ipa` 0xb0000000), and EL1 reads of the apps SMMU stall. That is the blocker now.
+   - **Which part of the apps SMMU stalls (wifi115, 2026-12-19):** TCU 0x15182000 reads (0s), anoc_1 TBU
+     0x15185000 reads (0x80102000), context bank 0 at 0x15080000 reads (SCTLR 0xe0, ACTLR 3: ABL's setup),
+     GR1 0x15001000 stalls, GR0 stalls. So only the global spaces are cut off, the pattern of a hypervisor
+     that maps the context banks to the OS and traps GR0/GR1. Linux reads GR0 with `ldr w, [x]`; 0115's
+     /dev/pmem reads with `ldr w, [x, x, lsl #2]`. 0116 uses the Linux form and has not been tried on GR0:
+     next test.
