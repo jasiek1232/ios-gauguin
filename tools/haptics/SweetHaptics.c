@@ -39,19 +39,26 @@
 #define kRate		48000.0
 #define kZeroPeriod	4800u		/* frames between zero time stamps (100 ms) */
 #define kDevName	"Actuator"
-#define kDevUID		"VirtualAudioDevice_Actuator"	/* looked up by AQHapticOutputNode (kAudioHardwarePropertyDeviceForUID) */
+/*
+ * Physical device UID. VirtualAudio.plugin's DeviceFactory picks the device
+ * class by UID ("Actuator" -> Device_Actuator_Aspen) and builds the
+ * VirtualAudioDevice_Actuator VAD that the haptic engine looks up on top of it.
+ * A "VirtualAudioDevice_*" UID here is skipped as one of VirtualAudio's own.
+ */
+#define kDevUID		"Actuator"
 #define kModelUID	"SweetHaptics"
 /*
  * Second device: a silent default output. On an iPhone the haptic engine
  * (HapticSynth, RunMode 3) also builds an audio SynthOutput, which throws
  * "Failed to default output Node" when there is no default output; this port
- * has no speaker driver yet, so this device takes the default-output UID and
- * discards what it is given.
+ * has no speaker driver yet, so this device discards what it is given. With
+ * VirtualAudio.plugin loaded the default VAD exists anyway (on its null
+ * device); this UID is one VirtualAudio does not know, to see what it does.
  */
 #define kSpk		4
 #define kSpkStream	5
 #define kSpkName	"Speaker (silent)"
-#define kSpkUID		"VirtualAudioDevice_Default"
+#define kSpkUID		"SweetHaptics_Silent"
 #define kManufacturer	"Sweet"
 
 static AudioServerPlugInHostRef gHost;
