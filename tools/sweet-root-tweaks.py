@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """Apply the SWEET bring-up changes to an iOS root made by tools/mkiosroot.sh.
 
-  sudo sweet-root-tweaks.py MOUNTED_ROOT
+  sudo sweet-root-tweaks.py [--keep-virtualaudio] MOUNTED_ROOT
+
+--keep-virtualaudio leaves /Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin in
+place. gauguin needs it: the SweetHaptics driver's "Actuator" device is
+adopted by VirtualAudio, which builds the VAD the haptic engine plays to
+(docs/HAPTICS-design.md). sweet, without an audio driver, still needs it off.
 
 MOUNTED_ROOT is the HFS+ image mounted read-write (Linux: run
 `fsck.hfsplus -fy` on the image, then `mount -t hfsplus -o loop,force`).
@@ -107,10 +112,15 @@ def activation(root):
     print('data ark', d)
 
 
-def audio(root):
+def audio(root, keep_virtualaudio=False):
     src = os.path.join(root, 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin')
     dst_dir = os.path.join(root, 'Library/Audio/Plug-Ins/HAL.disabled')
-    if os.path.exists(src):
+    if keep_virtualaudio:
+        old = os.path.join(dst_dir, 'VirtualAudio.plugin')
+        if os.path.exists(old) and not os.path.exists(src):
+            shutil.move(old, os.path.dirname(src))
+            print('VirtualAudio.plugin restored')
+    elif os.path.exists(src):
         os.makedirs(dst_dir, exist_ok=True)
         shutil.move(src, dst_dir)
         print('VirtualAudio.plugin disabled')
@@ -123,13 +133,16 @@ def audio(root):
 
 
 def main():
-    if len(sys.argv) != 2 or not os.path.isdir(os.path.join(sys.argv[1], 'System/Library/xpc')):
+    args = sys.argv[1:]
+    keep_va = '--keep-virtualaudio' in args
+    args = [a for a in args if a != '--keep-virtualaudio']
+    if len(args) != 1 or not os.path.isdir(os.path.join(args[0], 'System/Library/xpc')):
         sys.exit(__doc__)
-    root = sys.argv[1]
+    root = args[0]
     launchd(root)
     containers(root)
     activation(root)
-    audio(root)
+    audio(root, keep_va)
     merge_pref(root, 'com.apple.migration', {
         'LastSystemVersion': BUILD,
         'DMUserDataDisposition': {'SyntheticDidUpgrade': False, 'buildVersion': BUILD}})

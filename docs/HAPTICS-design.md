@@ -206,3 +206,11 @@ Phone state: `/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin` restored (as on s
 SweetHaptics with UIDs Actuator / SweetHaptics_Silent; previous build in
 `/var/local/SweetHaptics.driver.v4`. `tools/sweet-root-tweaks.py` still disables VirtualAudio for
 new root images; that should change for gauguin once haptics are confirmed.
+
+**Confirmed: a Settings → Sounds → Ringtone → Haptics pattern buzzes the motor (user-tested, same
+boot).** The full stock path works: CoreHaptics → AVHapticServer (mediaserverd) → HapticSynth →
+'vzzz' VAD (VirtualAudio, `d22_actuator_general`) → SweetHaptics `Actuator` → `/dev/vibpcm` → AW8624.
+For new root images: `sudo tools/sweet-root-tweaks.py --keep-virtualaudio MOUNTED_ROOT` (default
+still disables it, for sweet). Left to do: gain/feel tuning, whether the silent speaker device is still
+needed, the "Could not get CMSession" client error, and making sweetvib=1 plus the haptics ADT the
+gauguin default.
