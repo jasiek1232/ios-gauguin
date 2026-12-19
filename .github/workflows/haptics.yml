@@ -1,6 +1,6 @@
 name: haptics
 
-# SweetHaptics.driver (AudioServerPlugIn for the AW8624 motor) and haltest,
+# SweetHaptics.driver (AudioServerPlugIn for the AW8624 motor), haltest and oslogdump,
 # from tools/haptics. Built for arm64 iOS 16 with the iPhoneOS SDK and
 # ad-hoc signed. The plug-in API header (CoreAudio/AudioServerPlugIn.h) is
 # in the macOS SDK only; it is copied from there at build time, not kept in
@@ -40,8 +40,10 @@ jobs:
           codesign -f -s - "$B"
           "$CC" $FLAGS -framework CoreFoundation -o out/haltest tools/haptics/haltest.c 2>&1 | tee -a out/build.log
           codesign -f -s - out/haltest
+          "$CC" $FLAGS -fobjc-arc -framework Foundation -framework OSLog -o out/oslogdump tools/haptics/oslogdump.m 2>&1 | tee -a out/build.log
+          codesign -f -s - --entitlements tools/haptics/oslogdump-ents.plist out/oslogdump
           nm -gU "$B/SweetHaptics" | grep SweetHaptics_Create
-          cd out && find SweetHaptics.driver haltest -type f | sort | xargs shasum -a 256 > SHA256SUMS && cat SHA256SUMS
+          cd out && find SweetHaptics.driver haltest oslogdump -type f | sort | xargs shasum -a 256 > SHA256SUMS && cat SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
