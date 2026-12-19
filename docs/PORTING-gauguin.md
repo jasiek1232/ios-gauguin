@@ -401,3 +401,11 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      No resets in 150 s. Needs kernel 0116 (plain MMIO loads/stores in /dev/pmem). Network names are not
      recorded here (neighbours'). Next: join (the user writes /var/local/wlan.conf, ssid=/psk=, on the
      phone only), then ipnet/DHCP, then Settings integration (flame 0123/0124 + ADT wlan node).
+   - **Internet over Wi-Fi (wifi116, 2026-12-19).** With the user's /var/local/wlan.conf (written by the user
+     on the phone, mode 600): scan, join (auth 0, assoc 0, WPA2 4-way handshake), DHCP lease on utun3,
+     `/var/local/bin/netsvc` publishes it to configd. flame's `nettest`: DNS 57 ms, TCP :80 56 ms, HTTPS 200
+     from Apple's success page. Wi-Fi tx counter 6 -> 695 across the test, so it went over the radio.
+     Reconnect works: a drop (SIGUSR1 = "drop the link", not stats) rescanned, rejoined in 8 s, renewed.
+     netsvc/nettest now come from the wland workflow (same pinned flame commit). Run as:
+     `wland smmu; wland up 0` after each boot, on kernel 0116. Next: start it at boot (launchd), then
+     Settings -> Wi-Fi (flame 0123/0124: en0 + Apple80211 for wifid, ADT wlan node).
