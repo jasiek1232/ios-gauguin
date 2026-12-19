@@ -469,3 +469,16 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      GLB_STATE 0x6 (CONT) while on, SYSST 0x10, motor stopped ~22 ms after GO off.
    - iOS's own haptics are rendered as audio to a Taptic Engine output (AudioToolbox system sound renderer,
      AppleHapticsSupport / AppleSPUHapticsAudioDriver in the cache), so wiring iOS to /dev/vib is audio work.
+   - **How iOS 16 vibrates (research, 2026-12-19, strings in the phone's dyld cache):**
+     - "Has a vibrator" is a MobileGestalt answer from the device tree: an IOService named `vibrator` or
+       `audio-actuator*` (libMobileGestalt, next to `maggie-arc`). The ADT has neither, and mediaserverd's
+       system sound server says "Device will not vibe as vibrator is not initialized (or not available)".
+     - Playing: SystemSoundServer (mediaserverd) -> vibe engine (HapticSynth AU, libVibeSynthEngine) renders
+       `*_Haptic.caf` / vibe patterns into the audio graph's haptic output (`kMEStreamType_HapticOutput`,
+       AQHapticOutputNode); CoreHaptics/AVHapticServer use the same path.
+     - The HAL gets devices from kernel `IOAudio2Device` drivers (Apple's private user-client protocol,
+       HALS_IOA2UCDevice) or from AudioServerPlugIn bundles in /System/Library/Audio/Plug-Ins/HAL (documented
+       API; the phone has e.g. AppleUSBAudio.driver). A plug-in whose output stream feeds the AW8624's RTP
+       (sample streaming) mode is the practical route.
+     - Not yet known: how the routing layer picks the haptic output device/stream. Next experiment: ADT node
+       `vibrator` + `sweetiolog=mediaserverd` (patch 0049 IOKit trace) to see what mediaserverd looks up.
