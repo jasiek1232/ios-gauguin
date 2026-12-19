@@ -1,0 +1,23 @@
+diff --git a/bsd/dev/sweet_pmem.c b/bsd/dev/sweet_pmem.c
+index deee04d..a1114a9 100644
+--- a/bsd/dev/sweet_pmem.c
++++ b/bsd/dev/sweet_pmem.c
+@@ -145,13 +145,16 @@ pm_rw(struct uio *uio, bool write)
+ 		if (write) {
+ 			err = uiomove((caddr_t)pm_bounce, (int)n, uio);
+ 			__asm__ volatile ("dmb oshst" ::: "memory");
++			/* single-register str without writeback: a trapped access stays emulatable (ESR ISV=1) */
+ 			for (unsigned i = 0; !err && i < n / 4; i++) {
+-				r[i] = pm_bounce[i];
++				__asm__ volatile ("str %w0, [%1]" :: "r"(pm_bounce[i]), "r"(&r[i]) : "memory");
+ 			}
+ 			__asm__ volatile ("dsb osh" ::: "memory");
+ 		} else {
+ 			for (unsigned i = 0; i < n / 4; i++) {
+-				pm_bounce[i] = r[i];
++				uint32_t v;
++				__asm__ volatile ("ldr %w0, [%1]" : "=r"(v) : "r"(&r[i]) : "memory");
++				pm_bounce[i] = v;
+ 			}
+ 			__asm__ volatile ("dmb oshld" ::: "memory");
+ 			err = uiomove((caddr_t)pm_bounce, (int)n, uio);

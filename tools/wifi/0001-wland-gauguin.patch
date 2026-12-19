@@ -47,7 +47,7 @@ index 8257a9a..a719758 100644
  	case GLINK_CMD_SIGNALS:
  		LOG("glink: < SIGNALS %#x\n", p2);
 diff --git a/radio.c b/radio.c
-index a456c05..405c7d8 100644
+index a456c05..11ea302 100644
 --- a/radio.c
 +++ b/radio.c
 @@ -31,8 +31,9 @@ const uint8_t radio_mac[6] = { 0x02, 0x50, 0x49, 0x58, 0x45, 0x4c };	/* what WLF
@@ -86,6 +86,16 @@ index a456c05..405c7d8 100644
  static int sid_match(uint32_t smr, uint32_t sid, uint32_t mask)
  {
  	uint32_t id = smr & 0x7fff, m = (smr >> 16) & 0x7fff;
+@@ -247,6 +255,9 @@ static int ce_start(void)
+ 		}
+ 	}
+ 	LOG("ce: host memory %llx..%llx", (unsigned long long)POOL_PA, (unsigned long long)pool_next);
++	/* gauguin bring-up: one read first, so a protected block shows as a hang, not as a reset on the write */
++	LOG("ce: probe CE wrapper %llx -> %08x", (unsigned long long)(CE_PA + WRAP_RRI_LO), rd32(CE_PA + WRAP_RRI_LO));
++	LOG("ce: probe CE0 CTRL1 -> %08x", ce_rd(0, CTRL1));
+ 	/* the CE writes its read indices to rri[ce] (source [15:0], destination [31:16]) */
+ 	wr32(CE_PA + WRAP_RRI_LO, (uint32_t)rri_pa);
+ 	wr32(CE_PA + WRAP_RRI_HI, (uint32_t)(rri_pa >> 32) & ADDR_HI_MASK);
 diff --git a/radio.h b/radio.h
 index cc05ddc..f41208f 100644
 --- a/radio.h
