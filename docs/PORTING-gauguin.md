@@ -389,3 +389,9 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      that maps the context banks to the OS and traps GR0/GR1. Linux reads GR0 with `ldr w, [x]`; 0115's
      /dev/pmem reads with `ldr w, [x, x, lsl #2]`. 0116 uses the Linux form and has not been tried on GR0:
      next test.
+   - **Radio up (wifi116, 2026-12-19):** with 0116's plain `ldr w, [x]` the apps SMMU global space reads
+     (ID0 4c017e47: 71 SMRs; ID1 6000003f: 63 CBs, 4 KiB pages x 128; sCR0 00220406). The hypervisor
+     emulates GR0/GR1 but stalls on 0114/0115's register-offset load. `wland smmu`: WLAN 0x20/0x1 -> CB4 via
+     SMR5 (S1 bypass, as ABL's banks). Then `wland up`: CE DMA works, HTC READY, HTT/WMI services, WMI READY
+     (fw MAC 02:50:49:58:45:4c), 3 passive scans ran, phone stayed up. HTT sends failed (my a5a5 index
+     pattern made CE4 look full), 0 frames heard. 0116's earlier freeze in the modem stage did not recur.
