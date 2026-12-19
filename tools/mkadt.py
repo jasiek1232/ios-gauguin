@@ -118,6 +118,7 @@ def build(seed=None, qemu=False, highmem=False):
 
     chosen = node('chosen', [
         ph(),
+    ] + (MAC_ADDRESSES if DEVICE == 'gauguin' else []) + [
         ('dram-base', u64(phys_base)),
         ('dram-size', u64(mem_size)),
         ('random-seed', seed),
@@ -218,7 +219,7 @@ def build(seed=None, qemu=False, highmem=False):
             ('compatible', cstr('sweet,display')),
             ('canvas-width', u32(1125)),
             ('canvas-height', u32(2436)),
-        ])])
+        ])] + wlan_node(ph))
 
     fbcon = node('sweet-fbcon', [
         ph(),
@@ -275,6 +276,25 @@ def build(seed=None, qemu=False, highmem=False):
 
 
 TOUCH_FW = None     # --touch-fw FILE
+
+
+def wlan_node(ph):
+    """gauguin: launchd starts wifid only when the device tree has a "wlan" node
+    (com.apple.wifid _LimitLoadToDeviceTree = wlan, marconi-wifi); the kernel's en0 + Apple80211
+    (bsd/dev/flame_wlan.c, xnu 0117 from ios-flame 0123) answer it."""
+    if DEVICE != 'gauguin':
+        return []
+    return [node('wlan', [ph(), ('device_type', cstr('wlan')), ('compatible', cstr('flame,wcn3990'))])]
+
+
+# MobileGestalt's WiFi/Bluetooth/Ethernet addresses in /chosen (gauguin, as ios-flame): without them each
+# WifiAddress answer waits 5 s for an IONetworkController. Locally administered, not the phone's;
+# wifi0 is the address wland gives the WCN3990 firmware.
+MAC_ADDRESSES = [
+    ('mac-address-wifi0', bytes([0x02, 0x50, 0x49, 0x58, 0x45, 0x4c])),
+    ('mac-address-bluetooth0', bytes([0x02, 0x50, 0x49, 0x58, 0x45, 0x4d])),
+    ('mac-address-ethernet0', bytes([0x02, 0x50, 0x49, 0x58, 0x45, 0x4e])),
+]
 
 
 def touch_fw_node(ph):
