@@ -1,0 +1,104 @@
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 163fce1..240c8ce 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2652,6 +2652,49 @@ sweet_iolog_dict(const char *name, const char *what, OSObject *dict, const char
+ 	IOLog("IOK %s: %s %.240s -> %s\n", name, what, text, result);
+ 	OSSafeReleaseNULL(ser);
+ }
++/*
++ * Property reads by the traced processes from registry entries whose name is in
++ * boot-arg sweetioprop (comma separated, default "haptics,audio,vibrator,product"):
++ * "IOK name: prop ENTRY.KEY (how) -> present|absent". Shares the 400-line budget.
++ */
++static char sweet_ioprop_names[96];
++static int sweet_ioprop_parsed;
++
++static void
++sweet_ioprop(IORegistryEntry *entry, const char *key, const char *how)
++{
++	char sname[32];
++	if (entry == NULL || key == NULL) {
++		return;
++	}
++	if (!sweet_ioprop_parsed) {
++		if (!PE_parse_boot_argn("sweetioprop", sweet_ioprop_names, sizeof(sweet_ioprop_names))) {
++			strlcpy(sweet_ioprop_names, "haptics,audio,vibrator,product", sizeof(sweet_ioprop_names));
++		}
++		sweet_ioprop_parsed = 1;
++	}
++	const char *ename = entry->getName();
++	if (ename == NULL) {
++		return;
++	}
++	size_t n = strlen(ename);
++	bool want = false;
++	for (const char *t = sweet_ioprop_names; *t && !want;) {
++		const char *end = strchr(t, ',');
++		size_t tl = end ? (size_t)(end - t) : strlen(t);
++		want = (tl == n && n > 0 && strncmp(t, ename, n) == 0);
++		if (!end) {
++			break;
++		}
++		t = end + 1;
++	}
++	if (!want || !sweet_iolog(sname, sizeof(sname))) {
++		return;
++	}
++	OSObject *o = entry->copyProperty(key);
++	IOLog("IOK %s: prop %s.%.64s (%s) -> %s\n", sname, ename, key, how, o ? "present" : "absent");
++	OSSafeReleaseNULL(o);
++}
+ #endif
+ 
+ kern_return_t
+@@ -3651,6 +3694,9 @@ is_io_registry_entry_get_property_bytes(
+ 
+ 	CHECK( IORegistryEntry, registry_entry, entry );
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_ioprop(entry, property_name, "bytes");
++#endif
+ #if CONFIG_MACF
+ 	if (0 != mac_iokit_check_get_property(kauth_cred_get(), entry, property_name)) {
+ 		return kIOReturnNotPermitted;
+@@ -3719,6 +3765,9 @@ is_io_registry_entry_get_property(
+ 
+ 	CHECK( IORegistryEntry, registry_entry, entry );
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_ioprop(entry, property_name, "prop");
++#endif
+ #if CONFIG_MACF
+ 	if (0 != mac_iokit_check_get_property(kauth_cred_get(), entry, property_name)) {
+ 		return kIOReturnNotPermitted;
+@@ -3766,6 +3815,9 @@ is_io_registry_entry_get_property_recursively(
+ 
+ 	CHECK( IORegistryEntry, registry_entry, entry );
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_ioprop(entry, property_name, "recursive");
++#endif
+ #if CONFIG_MACF
+ 	if (0 != mac_iokit_check_get_property(kauth_cred_get(), entry, property_name)) {
+ 		return kIOReturnNotPermitted;
+@@ -3858,6 +3910,9 @@ is_io_registry_entry_get_properties_bin_buf(
+ 	void                 * editRef = NULL;
+ 
+ 	CHECK(IORegistryEntry, registry_entry, entry);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_ioprop(entry, "*", "all");
++#endif
+ 
+ #if CONFIG_MACF
+ 	GetPropertiesEditorRef ref;
+@@ -3956,6 +4011,9 @@ is_io_registry_entry_get_property_bin_buf(
+ 
+ 	CHECK( IORegistryEntry, registry_entry, entry );
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_ioprop(entry, property_name, "bin");
++#endif
+ #if CONFIG_MACF
+ 	if (0 != mac_iokit_check_get_property(kauth_cred_get(), entry, property_name)) {
+ 		return kIOReturnNotPermitted;
