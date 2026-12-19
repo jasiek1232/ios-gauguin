@@ -41,13 +41,26 @@
 #define kDevName	"Actuator"
 #define kDevUID		"VirtualAudioDevice_Actuator"	/* looked up by AQHapticOutputNode (kAudioHardwarePropertyDeviceForUID) */
 #define kModelUID	"SweetHaptics"
+/*
+ * Second device: a silent default output. On an iPhone the haptic engine
+ * (HapticSynth, RunMode 3) also builds an audio SynthOutput, which throws
+ * "Failed to default output Node" when there is no default output; this port
+ * has no speaker driver yet, so this device takes the default-output UID and
+ * discards what it is given.
+ */
+#define kSpk		4
+#define kSpkStream	5
+#define kSpkName	"Speaker (silent)"
+#define kSpkUID		"VirtualAudioDevice_Default"
 #define kManufacturer	"Sweet"
 
 static AudioServerPlugInHostRef gHost;
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_uint gRefs = 1;
-static unsigned gIORunning;
-static uint64_t gAnchorHost, gNumberTimeStamps;
+static unsigned gIORunning[2];			/* [0] Actuator, [1] Speaker */
+static uint64_t gAnchorHost[2], gNumberTimeStamps[2];
+static unsigned long gSpkFrames;
+#define DIX(dev)	((dev) == kSpk ? 1 : 0)
 static double gTicksPerFrame;
 static int gPCM = -1;
 static float gCarry;
@@ -351,16 +364,16 @@ SH_AbortDeviceConfigurationChange(AudioServerPlugInDriverRef d, AudioObjectID de
 /* ---- properties ---- */
 
 static AudioStreamBasicDescription
-sh_format(void)
+sh_format(UInt32 ch)
 {
 	AudioStreamBasicDescription f = {0};
 	f.mSampleRate = kRate;
 	f.mFormatID = kAudioFormatLinearPCM;
 	f.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagsNativeEndian;
-	f.mBytesPerPacket = 4;
+	f.mBytesPerPacket = 4 * ch;
 	f.mFramesPerPacket = 1;
-	f.mBytesPerFrame = 4;
-	f.mChannelsPerFrame = 1;
+	f.mBytesPerFrame = 4 * ch;
+	f.mChannelsPerFrame = ch;
 	f.mBitsPerChannel = 32;
 	return f;
 }
@@ -394,12 +407,17 @@ sh_prop(AudioObjectID obj, const AudioObjectPropertyAddress *a, UInt32 qsize, co
 		case kAudioObjectPropertyOwner: v.u = kAudioObjectUnknown; n = 4; break;
 		case kAudioObjectPropertyManufacturer: str = CFSTR(kManufacturer); break;
 		case kAudioObjectPropertyOwnedObjects:
-		case kAudioPlugInPropertyDeviceList: v.ids[0] = kDevice; n = 4; break;
+		case kAudioPlugInPropertyDeviceList: v.ids[0] = kDevice; v.ids[1] = kSpk; n = 8; break;
 		case kAudioPlugInPropertyBoxList: n = 0; if (outsize) { *outsize = 0; } return 0;
 		case kAudioPlugInPropertyResourceBundle: str = CFSTR(""); break;
 		case kAudioPlugInPropertyTranslateUIDToDevice: {
 			CFStringRef uid = (qsize == sizeof(CFStringRef) && qdata) ? *(const CFStringRef *)qdata : NULL;
-			v.u = (uid && CFStringCompare(uid, CFSTR(kDevUID), 0) == kCFCompareEqualTo) ? kDevice : kAudioObjectUnknown;
+			v.u = kAudioObjectUnknown;
+			if (uid && CFStringCompare(uid, CFSTR(kDevUID), 0) == kCFCompareEqualTo) {
+				v.u = kDevice;
+			} else if (uid && CFStringCompare(uid, CFSTR(kSpkUID), 0) == kCFCompareEqualTo) {
+				v.u = kSpk;
+			}
 			n = 4;
 			break;
 		}
@@ -407,28 +425,31 @@ sh_prop(AudioObjectID obj, const AudioObjectPropertyAddress *a, UInt32 qsize, co
 		}
 		break;
 	case kDevice:
+	case kSpk: {
+		int spk = obj == kSpk;
+		AudioObjectID stm = spk ? kSpkStream : kStream;
 		switch (a->mSelector) {
 		case kAudioObjectPropertyBaseClass: v.u = kAudioObjectClassID; n = 4; break;
 		case kAudioObjectPropertyClass: v.u = kAudioDeviceClassID; n = 4; break;
 		case kAudioObjectPropertyOwner: v.u = kPlugIn; n = 4; break;
-		case kAudioObjectPropertyName: str = CFSTR(kDevName); break;
+		case kAudioObjectPropertyName: str = spk ? CFSTR(kSpkName) : CFSTR(kDevName); break;
 		case kAudioObjectPropertyManufacturer: str = CFSTR(kManufacturer); break;
 		case kAudioObjectPropertyOwnedObjects:
 			if (a->mScope == kAudioObjectPropertyScopeInput) { n = 0; if (outsize) { *outsize = 0; } return 0; }
-			v.ids[0] = kStream; n = 4; break;
+			v.ids[0] = stm; n = 4; break;
 		case kAudioDevicePropertyStreams:
 			if (a->mScope == kAudioObjectPropertyScopeInput) { if (outsize) { *outsize = 0; } return 0; }
-			v.ids[0] = kStream; n = 4; break;
+			v.ids[0] = stm; n = 4; break;
 		case kAudioObjectPropertyControlList: if (outsize) { *outsize = 0; } return 0;
-		case kAudioDevicePropertyDeviceUID: str = CFSTR(kDevUID); break;
+		case kAudioDevicePropertyDeviceUID: str = spk ? CFSTR(kSpkUID) : CFSTR(kDevUID); break;
 		case kAudioDevicePropertyModelUID: str = CFSTR(kModelUID); break;
 		case kAudioDevicePropertyTransportType: v.u = kAudioDeviceTransportTypeBuiltIn; n = 4; break;
-		case kAudioDevicePropertyRelatedDevices: v.ids[0] = kDevice; n = 4; break;
+		case kAudioDevicePropertyRelatedDevices: v.ids[0] = obj; n = 4; break;
 		case kAudioDevicePropertyClockDomain: v.u = 0; n = 4; break;
 		case kAudioDevicePropertyDeviceIsAlive: v.u = 1; n = 4; break;
-		case kAudioDevicePropertyDeviceIsRunning: v.u = gIORunning > 0; n = 4; break;
-		case kAudioDevicePropertyDeviceCanBeDefaultDevice: v.u = 0; n = 4; break;
-		case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: v.u = 0; n = 4; break;
+		case kAudioDevicePropertyDeviceIsRunning: v.u = gIORunning[DIX(obj)] > 0; n = 4; break;
+		case kAudioDevicePropertyDeviceCanBeDefaultDevice: v.u = spk; n = 4; break;
+		case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: v.u = spk; n = 4; break;
 		case kAudioDevicePropertyLatency: v.u = 0; n = 4; break;
 		case kAudioDevicePropertySafetyOffset: v.u = 0; n = 4; break;
 		case kAudioDevicePropertyNominalSampleRate: v.f = kRate; n = 8; break;
@@ -436,33 +457,38 @@ sh_prop(AudioObjectID obj, const AudioObjectPropertyAddress *a, UInt32 qsize, co
 			v.range.mMinimum = v.range.mMaximum = kRate; n = sizeof(AudioValueRange); break;
 		case kAudioDevicePropertyIsHidden: v.u = 0; n = 4; break;
 		case kAudioDevicePropertyZeroTimeStampPeriod: v.u = kZeroPeriod; n = 4; break;
-		case kAudioDevicePropertyPreferredChannelsForStereo: v.chans[0] = 1; v.chans[1] = 1; n = 8; break;
+		case kAudioDevicePropertyPreferredChannelsForStereo: v.chans[0] = 1; v.chans[1] = spk ? 2 : 1; n = 8; break;
 		default: return kAudioHardwareUnknownPropertyError;
 		}
 		break;
+	}
 	case kStream:
+	case kSpkStream: {
+		int spk = obj == kSpkStream;
+		UInt32 ch = spk ? 2 : 1;
 		switch (a->mSelector) {
 		case kAudioObjectPropertyBaseClass: v.u = kAudioObjectClassID; n = 4; break;
 		case kAudioObjectPropertyClass: v.u = kAudioStreamClassID; n = 4; break;
-		case kAudioObjectPropertyOwner: v.u = kDevice; n = 4; break;
+		case kAudioObjectPropertyOwner: v.u = spk ? kSpk : kDevice; n = 4; break;
 		case kAudioObjectPropertyOwnedObjects: if (outsize) { *outsize = 0; } return 0;
-		case kAudioObjectPropertyName: str = CFSTR(kDevName); break;
+		case kAudioObjectPropertyName: str = spk ? CFSTR(kSpkName) : CFSTR(kDevName); break;
 		case kAudioStreamPropertyIsActive: v.u = 1; n = 4; break;
 		case kAudioStreamPropertyDirection: v.u = 0; n = 4; break;	/* 0 = output */
 		case kAudioStreamPropertyTerminalType: v.u = kAudioStreamTerminalTypeSpeaker; n = 4; break;
 		case kAudioStreamPropertyStartingChannel: v.u = 1; n = 4; break;
 		case kAudioStreamPropertyLatency: v.u = 0; n = 4; break;
 		case kAudioStreamPropertyVirtualFormat:
-		case kAudioStreamPropertyPhysicalFormat: v.asbd = sh_format(); n = sizeof(v.asbd); break;
+		case kAudioStreamPropertyPhysicalFormat: v.asbd = sh_format(ch); n = sizeof(v.asbd); break;
 		case kAudioStreamPropertyAvailableVirtualFormats:
 		case kAudioStreamPropertyAvailablePhysicalFormats:
-			v.ranged.mFormat = sh_format();
+			v.ranged.mFormat = sh_format(ch);
 			v.ranged.mSampleRateRange.mMinimum = v.ranged.mSampleRateRange.mMaximum = kRate;
 			n = sizeof(v.ranged);
 			break;
 		default: return kAudioHardwareUnknownPropertyError;
 		}
 		break;
+	}
 	default:
 		return kAudioHardwareBadObjectError;
 	}
@@ -546,49 +572,58 @@ SH_SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, c
 static OSStatus
 SH_StartIO(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client)
 {
-	(void)d; (void)dev;
+	(void)d;
+	int x = DIX(dev);
 	pthread_mutex_lock(&gLock);
-	if (gIORunning++ == 0) {
-		gAnchorHost = mach_absolute_time();
-		gNumberTimeStamps = 0;
-		gHaveCarry = 0;
-		if (gPCM < 0) {
-			gPCM = open("/dev/vibpcm", O_WRONLY | O_NONBLOCK);
+	if (gIORunning[x]++ == 0) {
+		gAnchorHost[x] = mach_absolute_time();
+		gNumberTimeStamps[x] = 0;
+		if (!x) {
+			gHaveCarry = 0;
+			if (gPCM < 0) {
+				gPCM = open("/dev/vibpcm", O_WRONLY | O_NONBLOCK);
+			}
 		}
 	}
-	unsigned running = gIORunning;
+	unsigned running = gIORunning[x];
 	int fd = gPCM;
 	pthread_mutex_unlock(&gLock);
-	vlog("StartIO client %u (running %u), /dev/vibpcm fd %d", client, running, fd);
+	vlog("StartIO dev %u client %u (running %u), /dev/vibpcm fd %d", dev, client, running, fd);
 	return 0;
 }
 
 static OSStatus
 SH_StopIO(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client)
 {
-	(void)d; (void)dev;
+	(void)d;
+	int x = DIX(dev);
 	pthread_mutex_lock(&gLock);
-	if (gIORunning > 0) {
-		gIORunning--;
+	if (gIORunning[x] > 0) {
+		gIORunning[x]--;
 	}
-	unsigned running = gIORunning;
+	unsigned running = gIORunning[x];
 	pthread_mutex_unlock(&gLock);
-	vlog("StopIO client %u (running %u), %lu frames out, %lu dropped", client, running, gFramesOut, gDropped);
+	if (x) {
+		vlog("StopIO dev %u client %u (running %u), %lu speaker frames discarded", dev, client, running, gSpkFrames);
+	} else {
+		vlog("StopIO dev %u client %u (running %u), %lu frames out, %lu dropped", dev, client, running, gFramesOut, gDropped);
+	}
 	return 0;
 }
 
 static OSStatus
 SH_GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client, Float64 *sample, UInt64 *host, UInt64 *seed)
 {
-	(void)d; (void)dev; (void)client;
+	(void)d; (void)client;
+	int x = DIX(dev);
 	double ticksPerPeriod = gTicksPerFrame * kZeroPeriod;
 	uint64_t now = mach_absolute_time();
-	uint64_t next = gAnchorHost + (uint64_t)((double)(gNumberTimeStamps + 1) * ticksPerPeriod);
+	uint64_t next = gAnchorHost[x] + (uint64_t)((double)(gNumberTimeStamps[x] + 1) * ticksPerPeriod);
 	if (next <= now) {
-		gNumberTimeStamps++;
+		gNumberTimeStamps[x]++;
 	}
-	*sample = (Float64)(gNumberTimeStamps * kZeroPeriod);
-	*host = gAnchorHost + (uint64_t)((double)gNumberTimeStamps * ticksPerPeriod);
+	*sample = (Float64)(gNumberTimeStamps[x] * kZeroPeriod);
+	*host = gAnchorHost[x] + (uint64_t)((double)gNumberTimeStamps[x] * ticksPerPeriod);
 	*seed = 1;
 	return 0;
 }
@@ -615,7 +650,16 @@ static OSStatus
 SH_DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjectID stream, UInt32 client, UInt32 op,
     UInt32 frames, const AudioServerPlugInIOCycleInfo *info, void *main, void *secondary)
 {
-	(void)d; (void)dev; (void)stream; (void)client; (void)info; (void)secondary;
+	(void)d; (void)stream; (void)client; (void)info; (void)secondary;
+	if (dev == kSpk) {
+		if (op == kAudioServerPlugInIOOperationWriteMix) {
+			if (gSpkFrames == 0) {
+				vlog("first speaker WriteMix, %u frames (discarded)", frames);
+			}
+			gSpkFrames += frames;
+		}
+		return 0;
+	}
 	if (op != kAudioServerPlugInIOOperationWriteMix || !main || gPCM < 0) {
 		return 0;
 	}
