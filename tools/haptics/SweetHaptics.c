@@ -31,6 +31,7 @@
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <dlfcn.h>
 
 #define kPlugIn		kAudioObjectPlugInObject	/* 1 */
 #define kDevice		2
@@ -190,6 +191,69 @@ SH_Release(void *drv)
 	return r;
 }
 
+/*
+ * Self-check from inside mediaserverd, about 20 s after load (the haptic
+ * server starts about 9 s after the HAL): is the HapticSynth AudioUnit
+ * (aumu/hsyn/appl) visible and can it be opened here, and does the HAL find
+ * devices by the UIDs the haptic code asks for. Results go to /dev/vib.
+ */
+typedef struct {
+	OSType type, subtype, manufacturer;
+	UInt32 flags, mask;
+} SHCompDesc;
+
+static void *
+sh_diag(void *arg)
+{
+	(void)arg;
+	sleep(20);
+	void *at = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_NOW);
+	void *(*find)(void *, const SHCompDesc *) = at ? (void *(*)(void *, const SHCompDesc *))dlsym(at, "AudioComponentFindNext") : NULL;
+	OSStatus (*getdesc)(void *, SHCompDesc *) = at ? (OSStatus (*)(void *, SHCompDesc *))dlsym(at, "AudioComponentGetDescription") : NULL;
+	OSStatus (*inew)(void *, void **) = at ? (OSStatus (*)(void *, void **))dlsym(at, "AudioComponentInstanceNew") : NULL;
+	OSStatus (*idisp)(void *) = at ? (OSStatus (*)(void *))dlsym(at, "AudioComponentInstanceDispose") : NULL;
+	if (!find || !getdesc || !inew || !idisp) {
+		vlog("diag: AudioToolbox symbols missing");
+	} else {
+		SHCompDesc d = { 'aumu', 'hsyn', 'appl', 0, 0 };
+		void *c = find(NULL, &d);
+		if (!c) {
+			vlog("diag: HapticSynth aumu/hsyn/appl NOT visible in mediaserverd");
+		} else {
+			SHCompDesc g;
+			getdesc(c, &g);
+			void *inst = NULL;
+			OSStatus e = inew(c, &inst);
+			vlog("diag: HapticSynth visible (flags 0x%x), InstanceNew -> %d", (unsigned)g.flags, (int)e);
+			if (inst) {
+				idisp(inst);
+			}
+		}
+	}
+	OSStatus (*gd)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *, void *) =
+	    (OSStatus (*)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *, void *))dlsym(RTLD_DEFAULT, "AudioObjectGetPropertyData");
+	const char *uids[] = { "VirtualAudioDevice_Actuator", "VirtualAudioDevice_Default", kDevUID };
+	for (int i = 0; gd && i < 3; i++) {
+		CFStringRef u = CFStringCreateWithCString(NULL, uids[i], kCFStringEncodingUTF8);
+		AudioObjectPropertyAddress a = { 'uidd', 'glob', 0 };
+		AudioObjectID dev = 0;
+		UInt32 sz = sizeof dev;
+		OSStatus e = gd(1, &a, sizeof u, &u, &sz, &dev);
+		UInt32 alive = 0;
+		if (!e && dev) {
+			AudioObjectPropertyAddress la = { 'livn', 'glob', 0 };
+			sz = sizeof alive;
+			gd(dev, &la, 0, NULL, &sz, &alive);
+		}
+		vlog("diag: HAL uidd %s -> err %d dev %u alive %u", uids[i], (int)e, (unsigned)dev, (unsigned)alive);
+		CFRelease(u);
+	}
+	if (!gd) {
+		vlog("diag: AudioObjectGetPropertyData not found");
+	}
+	return NULL;
+}
+
 static OSStatus
 SH_Initialize(AudioServerPlugInDriverRef drv, AudioServerPlugInHostRef host)
 {
@@ -199,6 +263,10 @@ SH_Initialize(AudioServerPlugInDriverRef drv, AudioServerPlugInHostRef host)
 	mach_timebase_info(&tb);
 	gTicksPerFrame = (1e9 * tb.denom / tb.numer) / kRate;
 	vlog("Initialize (pid %d, uid %d), ticks/frame %.3f", getpid(), getuid(), gTicksPerFrame);
+	pthread_t t;
+	if (pthread_create(&t, NULL, sh_diag, NULL) == 0) {
+		pthread_detach(t);
+	}
 	return 0;
 }
 
