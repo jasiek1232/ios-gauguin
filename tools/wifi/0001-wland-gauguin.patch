@@ -47,7 +47,7 @@ index 8257a9a..a719758 100644
  	case GLINK_CMD_SIGNALS:
  		LOG("glink: < SIGNALS %#x\n", p2);
 diff --git a/radio.c b/radio.c
-index a456c05..fc0c8b9 100644
+index a456c05..e67aea8 100644
 --- a/radio.c
 +++ b/radio.c
 @@ -31,8 +31,9 @@ const uint8_t radio_mac[6] = { 0x02, 0x50, 0x49, 0x58, 0x45, 0x4c };	/* what WLF
@@ -95,8 +95,8 @@ index a456c05..fc0c8b9 100644
 +	LOG("ce: probe CE0 CTRL1 -> %08x", ce_rd(0, CTRL1));
  	/* the CE writes its read indices to rri[ce] (source [15:0], destination [31:16]) */
 +	/* gauguin bring-up: one step at a time, so the streamed log shows a write apart from the DMA it starts */
-+	for (uint32_t c = 0; c < CE_COUNT; c++)	/* a pattern the CE's index DMA would overwrite */
-+		wr32(rri_pa + 4ull * c, 0xa5a5a5a5);
++	for (uint32_t c = 0; c < CE_COUNT; c++)	/* ce_send reads the source index from here: start at 0 */
++		wr32(rri_pa + 4ull * c, 0);
  	wr32(CE_PA + WRAP_RRI_LO, (uint32_t)rri_pa);
 +	delay_ms(500);
 +	LOG("ce: step 1 RRI_LO written -> %08x", rd32(CE_PA + WRAP_RRI_LO));
