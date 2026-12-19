@@ -232,20 +232,54 @@ sh_diag(void *arg)
 	}
 	OSStatus (*gd)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *, void *) =
 	    (OSStatus (*)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *, void *))dlsym(RTLD_DEFAULT, "AudioObjectGetPropertyData");
-	const char *uids[] = { "VirtualAudioDevice_Actuator", "VirtualAudioDevice_Default", kDevUID };
-	for (int i = 0; gd && i < 3; i++) {
+	OSStatus (*gs)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *) =
+	    (OSStatus (*)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *))dlsym(RTLD_DEFAULT, "AudioObjectGetPropertyDataSize");
+	if (gd && gs) {
+		AudioObjectPropertyAddress da = { 'dev#', 'glob', 0 };
+		UInt32 sz = 0;
+		OSStatus e = gs(1, &da, 0, NULL, &sz);
+		AudioObjectID devs[32];
+		UInt32 n = 0;
+		if (!e && sz) {
+			if (sz > sizeof devs) {
+				sz = sizeof devs;
+			}
+			e = gd(1, &da, 0, NULL, &sz, devs);
+			n = e ? 0 : sz / sizeof(AudioObjectID);
+		}
+		vlog("diag: HAL dev# -> err %d, %u devices", (int)e, (unsigned)n);
+		for (UInt32 i = 0; i < n; i++) {
+			AudioObjectPropertyAddress ua = { 'uid ', 'glob', 0 };
+			CFStringRef u = NULL;
+			char buf[96] = "?";
+			UInt32 usz = sizeof u;
+			if (gd(devs[i], &ua, 0, NULL, &usz, &u) == 0 && u) {
+				CFStringGetCString(u, buf, sizeof buf, kCFStringEncodingUTF8);
+				CFRelease(u);
+			}
+			vlog("diag:   device %u uid %s", (unsigned)devs[i], buf);
+		}
+	}
+	const char *uids[] = { "VirtualAudioDevice_Actuator", "VirtualAudioDevice_Default" };
+	for (int i = 0; gd && i < 2; i++) {
 		CFStringRef u = CFStringCreateWithCString(NULL, uids[i], kCFStringEncodingUTF8);
-		AudioObjectPropertyAddress a = { 'uidd', 'glob', 0 };
 		AudioObjectID dev = 0;
-		UInt32 sz = sizeof dev;
-		OSStatus e = gd(1, &a, sizeof u, &u, &sz, &dev);
+		struct {
+			const void *in;
+			UInt32 insz;
+			void *out;
+			UInt32 outsz;
+		} tr = { &u, sizeof u, &dev, sizeof dev };
+		AudioObjectPropertyAddress a = { 'duid', 'glob', 0 };
+		UInt32 sz = sizeof tr;
+		OSStatus e = gd(1, &a, 0, NULL, &sz, &tr);
 		UInt32 alive = 0;
 		if (!e && dev) {
 			AudioObjectPropertyAddress la = { 'livn', 'glob', 0 };
 			sz = sizeof alive;
 			gd(dev, &la, 0, NULL, &sz, &alive);
 		}
-		vlog("diag: HAL uidd %s -> err %d dev %u alive %u", uids[i], (int)e, (unsigned)dev, (unsigned)alive);
+		vlog("diag: HAL duid %s -> err %d dev %u alive %u", uids[i], (int)e, (unsigned)dev, (unsigned)alive);
 		CFRelease(u);
 	}
 	if (!gd) {
