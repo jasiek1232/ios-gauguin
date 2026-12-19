@@ -417,3 +417,11 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      wland (already built with flame's bridge.c) uses /dev/wlan when it exists: no utun/ipnet, iOS runs DHCP
      on en0. configd's preferences.plist on the phone holds host names only (as flame's did): flame moved it
      aside so configd made a Wi-Fi service for en0. Not done yet (needs the user's OK). Untested.
+   - **wifi117 first boot (2026-12-19):** launchd starts wifid (the ADT wlan node), /dev/wlan exists, wland
+     opens it ("en0 and wifid"), sends HELLO after scan 1, the kernel makes en0, wland joins via wlan.conf
+     ("bridge: link up"), background scans feed wifid (52 networks). The user confirmed Settings -> Wi-Fi
+     lists networks. en0 had no IPv4: configd's preferences.plist (192 bytes, host names only) had no
+     network services. With the user's OK: copied to /var/local/sc-preferences.plist.bak, renamed to
+     preferences.plist.pre-wifi, configd restarted -> new 810-byte default preferences with a Wi-Fi service
+     for en0 (NetworkInterfaces.plist already named en0 "Wi-Fi"). DHCP on en0 not yet seen: wland was tied
+     to the ssh session and stopped with it; the next boot tests it. Run wland detached (nohup/launchd).
