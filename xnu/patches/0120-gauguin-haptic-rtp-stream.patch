@@ -1,0 +1,483 @@
+diff --git a/bsd/dev/gauguin_haptic.c b/bsd/dev/gauguin_haptic.c
+index f39867f..ee35927 100644
+--- a/bsd/dev/gauguin_haptic.c
++++ b/bsd/dev/gauguin_haptic.c
+@@ -3,11 +3,19 @@
+  * address 0x5a on QUPv3 wrap1 SE4 (qupv3_se10_i2c, 0x990000, gpio4 SDA /
+  * gpio5 SCL, 400 kHz), reset on gpio49. GENI I2C in polled FIFO mode.
+  *
+- * /dev/vib: write a number of milliseconds ("200\n") to buzz that long
+- * (1..3000) in the chip's continuous (CONT) mode, which drives the motor at
+- * its resonance by back-EMF tracking: no waveform RAM, so no vendor firmware.
+- * Boot-args: sweetvib=1 turns the driver on (off by default);
+- * sweetvibtest=N buzzes N ms once the chip is up.
++ * /dev/vib takes text commands:
++ *   "200"          buzz 200 ms (1..3000) in the chip's continuous (CONT) mode,
++ *                  which drives the motor at resonance by back-EMF tracking
++ *   "sine MS [HZ]" stream a sine (default 205 Hz) for MS ms through RTP mode
++ *   "log TEXT"     print "VIBLOG: TEXT" on the console (for user-space code)
++ *   "stats"        print streaming counters
++ * /dev/vibpcm streams raw signed 8-bit samples at 24 kHz in RTP (real-time
++ * playback) mode: write() queues them in a 8 KiB ring that a kernel thread
++ * feeds into the chip FIFO. With O_NONBLOCK a write takes what fits (EAGAIN
++ * when full); otherwise it waits for room. No waveform RAM, so no vendor
++ * firmware. Boot-args: sweetvib=1 turns the driver on (off by default);
++ * sweetvibtest=N buzzes N ms once the chip is up; sweetvibgain=G sets the
++ * RTP gain (DATDBG, default 0x80 = full scale).
+  *
+  * Register layout reimplemented from Linux (GPL): clk/qcom/gcc-sm6350.c,
+  * pinctrl/qcom/pinctrl-sm6350.c, i2c/busses/i2c-qcom-geni.c,
+@@ -22,8 +30,10 @@
+ #include <sys/errno.h>
+ #include <sys/proc.h>
+ #include <sys/uio.h>
++#include <sys/vnode.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/clock.h>
++#include <mach/mach_time.h>
+ #include <kern/locks.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+@@ -62,6 +72,7 @@ void gauguin_haptic_init(void);
+ #define SE_IRQ_EN	0x614u
+ #define SE_IRQ_CLR	0x618u
+ #define SE_TXF		0x700u
++#define SE_TXF_ST	0x800u
+ #define SE_RXF		0x780u
+ #define SE_RXF_ST	0x804u
+ #define SE_TX_WM	0x80cu
+@@ -106,6 +117,16 @@ void gauguin_haptic_init(void);
+ #define AW_DRV_LVL	0x7b
+ #define AW_DRV_LVL_OV	0x7c
+ #define AW_SYSST	0x01
++#define AW_RTP_DATA	0x06
++#define AW_BASE_ADDRH	0x21
++#define AW_BASE_ADDRL	0x22
++#define AW_FIFO_AEH	0x23
++#define AW_FIFO_AEL	0x24
++#define AW_FIFO_AFH	0x25
++#define AW_FIFO_AFL	0x26
++#define AW_DATDBG	0x3b
++#define AW_SYSST_AFS	(1u << 3)
++#define AW_RTP_BASE	0x0800u		/* FIFO size used for RTP (Xiaomi base_addr style) */
+ 
+ /* gauguin DT aw8624_haptic@5A */
+ #define DT_F0_PRE	2050u		/* 205.0 Hz */
+@@ -125,7 +146,21 @@ static struct {
+ 	uint32_t last_irq;
+ 	bool ready;
+ 	unsigned plays;
++	unsigned gain;
+ } gv;
++
++/* RTP sample ring (signed 8-bit, 24 kHz), filled by write(), drained by vp_thread */
++#define VP_RING		8192u
++#define VP_RATE		24000u
++static int8_t vp_ring[VP_RING];
++static unsigned vp_head, vp_tail;	/* head: next write, tail: next read */
++static struct {
++	unsigned streams, errors, underruns;
++	uint64_t bytes;
++	unsigned last_bytes, last_ms;
++} vps;
++static LCK_MTX_DECLARE(vp_lock, &gv_grp);
++static int vp_chan;
+ static int gv_chan;
+ static LCK_GRP_DECLARE(gv_grp, "gauguin-haptic");
+ static LCK_MTX_DECLARE(gv_lock, &gv_grp);
+@@ -318,6 +353,42 @@ aw_bits(uint8_t reg, uint8_t keep, uint8_t val)
+ 	return e ? e : aw_wr(reg, (uint8_t)((v & keep) | val));
+ }
+ 
++/* One I2C write of reg + n data bytes (n < 1024), fed into the TX FIFO as it drains. */
++static int
++gv_wrn(uint8_t reg, const int8_t *d, unsigned n)
++{
++	vm_offset_t se = gv.se;
++	unsigned total = n + 1, i = 0;
++	if (!gv_wait_clear(se + SE_STATUS, 1u)) {
++		return EBUSY;
++	}
++	gv_wr(se + SE_IRQ_CLR, 0xffffffffu);
++	gv_wr(se + I2C_TX_LEN, total);
++	gv_wr(se + SE_CMD, (I2C_WRITE << 27) | (GV_ADDR << 9));
++	for (unsigned spin = 0; spin < 20000u; spin++) {
++		while (i < total && (gv_rd(se + SE_TXF_ST) & 0x0fffffffu) < gv.depth) {
++			uint32_t w = 0;
++			for (unsigned j = 0; j < 4 && i < total; j++, i++) {
++				w |= (uint32_t)(i == 0 ? reg : (uint8_t)d[i - 1]) << (8 * j);
++			}
++			gv_wr(se + SE_TXF, w);
++		}
++		uint32_t irq = gv.last_irq = gv_rd(se + SE_IRQ);
++		if (irq & SE_ERRS) {
++			break;
++		}
++		if ((irq & 1u) && i == total) {
++			gv_wr(se + SE_IRQ_CLR, irq);
++			return 0;
++		}
++		delay(1);
++	}
++	gv_wr(se + SE_CTRL, 2);	/* abort */
++	delay(1000);
++	gv_wr(se + SE_IRQ_CLR, 0xffffffffu);
++	return (gv.last_irq & (1u << 10)) ? ENXIO : EIO;
++}
++
+ static int
+ aw_start(void)
+ {
+@@ -420,6 +491,212 @@ aw_buzz(unsigned ms)
+ 	return e;
+ }
+ 
++/* RTP: FIFO levels, gain, RTP play mode, active, GO (aw8624_rtp_work_routine). */
++static int
++aw_rtp_start(void)
++{
++	uint8_t v = 0;
++	int e = aw_wr(AW_BASE_ADDRH, AW_RTP_BASE >> 8);
++	e = e ? e : aw_wr(AW_BASE_ADDRL, AW_RTP_BASE & 0xff);
++	e = e ? e : aw_wr(AW_FIFO_AEH, (AW_RTP_BASE >> 1) >> 8);
++	e = e ? e : aw_wr(AW_FIFO_AEL, (AW_RTP_BASE >> 1) & 0xff);
++	e = e ? e : aw_wr(AW_FIFO_AFH, (AW_RTP_BASE - (AW_RTP_BASE >> 2)) >> 8);
++	e = e ? e : aw_wr(AW_FIFO_AFL, (AW_RTP_BASE - (AW_RTP_BASE >> 2)) & 0xff);
++	e = e ? e : aw_wr(AW_DATCTRL, 0);	/* no LPF: CONT mode sets it */
++	e = e ? e : aw_wr(AW_DATDBG, (uint8_t)gv.gain);
++	e = e ? e : aw_bits(AW_SYSCTRL, (uint8_t)~(3u << 2), 1u << 2);	/* RTP mode */
++	e = e ? e : aw_rd(AW_SYSINT, &v);				/* clear */
++	e = e ? e : aw_bits(AW_SYSCTRL, (uint8_t)~1u, 0);		/* active */
++	e = e ? e : aw_bits(AW_GO, (uint8_t)~1u, 1u);
++	return e;
++}
++
++static void
++aw_stop(void)
++{
++	(void)aw_bits(AW_GO, (uint8_t)~1u, 0);
++	for (unsigned wait = 0; wait < 100; wait++) {
++		uint8_t s = 0;
++		if (aw_rd(AW_GLB_STATE, &s) || !(s & 0x0f)) {
++			break;
++		}
++		gv_sleep(2);
++	}
++	(void)aw_bits(AW_SYSCTRL, (uint8_t)~1u, 1u);	/* standby */
++}
++
++static unsigned
++vp_used(void)
++{
++	return (vp_head - vp_tail) % VP_RING;
++}
++
++/* Copy up to n queued samples out of the ring. */
++static unsigned
++vp_take(int8_t *out, unsigned n)
++{
++	lck_mtx_lock(&vp_lock);
++	unsigned got = 0;
++	while (got < n && vp_tail != vp_head) {
++		out[got++] = vp_ring[vp_tail];
++		vp_tail = (vp_tail + 1) % VP_RING;
++	}
++	lck_mtx_unlock(&vp_lock);
++	if (got) {
++		thread_wakeup(&vp_tail);	/* room for blocked writers */
++	}
++	return got;
++}
++
++/* Queue up to n samples; returns how many fit. */
++static unsigned
++vp_put(const int8_t *in, unsigned n)
++{
++	lck_mtx_lock(&vp_lock);
++	unsigned put = 0;
++	while (put < n && vp_used() < VP_RING - 1) {
++		vp_ring[vp_head] = in[put++];
++		vp_head = (vp_head + 1) % VP_RING;
++	}
++	lck_mtx_unlock(&vp_lock);
++	if (put) {
++		thread_wakeup(&vp_chan);
++	}
++	return put;
++}
++
++/* Wait (up to ms) until there is room in the ring. */
++static void
++vp_wait_room(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	lck_mtx_lock(&vp_lock);
++	if (vp_used() >= VP_RING - 1) {
++		(void)lck_mtx_sleep_deadline(&vp_lock, LCK_SLEEP_DEFAULT, &vp_tail, THREAD_INTERRUPTIBLE, deadline);
++	}
++	lck_mtx_unlock(&vp_lock);
++}
++
++static void
++vp_thread(__unused void *arg, __unused wait_result_t result)
++{
++	int8_t chunk[60];
++	for (;;) {
++		lck_mtx_lock(&vp_lock);
++		while (vp_tail == vp_head) {
++			(void)lck_mtx_sleep(&vp_lock, LCK_SLEEP_DEFAULT, &vp_chan, THREAD_UNINT);
++		}
++		lck_mtx_unlock(&vp_lock);
++
++		lck_mtx_lock(&gv_lock);
++		uint64_t t0 = mach_absolute_time();
++		unsigned bytes = 0, idle = 0, under = 0;
++		int e = aw_rtp_start();
++		uint8_t st0 = 0;
++		(void)aw_rd(AW_SYSST, &st0);
++		while (!e) {
++			uint8_t st = 0;
++			e = aw_rd(AW_SYSST, &st);
++			if (e) {
++				break;
++			}
++			if (!(st & AW_SYSST_AFS)) {
++				unsigned n = vp_take(chunk, sizeof(chunk));
++				if (n) {
++					e = gv_wrn(AW_RTP_DATA, chunk, n);
++					bytes += n;
++					if (idle) {
++						under++;
++					}
++					idle = 0;
++					continue;
++				}
++			}
++			if (vp_tail == vp_head && ++idle >= 50) {
++				break;		/* ~100 ms without samples: FIFO (<= 1.5 KiB = 64 ms) has drained */
++			}
++			lck_mtx_unlock(&gv_lock);
++			gv_sleep(2);
++			lck_mtx_lock(&gv_lock);
++		}
++		aw_stop();
++		lck_mtx_unlock(&gv_lock);
++		uint64_t ns;
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		vps.streams++;
++		vps.bytes += bytes;
++		vps.underruns += under;
++		vps.last_bytes = bytes;
++		vps.last_ms = (unsigned)(ns / NSEC_PER_MSEC);
++		if (e) {
++			vps.errors++;
++		}
++		if (vps.streams <= 5 || e || (vps.streams % 100u) == 0) {
++			printf("GAUGUIN VIB: RTP stream #%u: %u samples in %u ms, %u refill gaps, SYSST at start %#x -> %d\n",
++			    vps.streams, bytes, vps.last_ms, under, st0, e);
++		}
++		if (e) {
++			/* drop what is queued so a broken bus does not spin */
++			lck_mtx_lock(&vp_lock);
++			vp_tail = vp_head;
++			lck_mtx_unlock(&vp_lock);
++			gv_sleep(100);
++		}
++	}
++}
++
++static const int8_t vp_sine[64] = {
++	0, 12, 25, 37, 49, 60, 71, 81, 90, 98, 106, 112, 117, 122, 125, 126,
++	127, 126, 125, 122, 117, 112, 106, 98, 90, 81, 71, 60, 49, 37, 25, 12,
++	0, -12, -25, -37, -49, -60, -71, -81, -90, -98, -106, -112, -117, -122, -125, -126,
++	-127, -126, -125, -122, -117, -112, -106, -98, -90, -81, -71, -60, -49, -37, -25, -12,
++};
++
++/* Queue a sine of hz for ms (both clamped), waiting for room as needed. */
++static void
++vp_sine_play(unsigned ms, unsigned hz)
++{
++	int8_t buf[256];
++	uint32_t phase = 0, inc = (uint32_t)(((uint64_t)hz << 32) / VP_RATE);
++	unsigned left = ms * (VP_RATE / 1000u);
++	while (left) {
++		unsigned n = left < sizeof(buf) ? left : (unsigned)sizeof(buf);
++		for (unsigned i = 0; i < n; i++, phase += inc) {
++			buf[i] = vp_sine[phase >> 26];
++		}
++		unsigned off = 0;
++		for (unsigned tries = 0; off < n && tries < 400; tries++) {
++			off += vp_put(buf + off, n - off);
++			if (off < n) {
++				vp_wait_room(10);
++			}
++		}
++		if (off < n) {
++			return;
++		}
++		left -= n;
++	}
++}
++
++static unsigned
++gv_num(const char **pp)
++{
++	const char *p = *pp;
++	unsigned v = 0;
++	while (*p == ' ') {
++		p++;
++	}
++	while (*p >= '0' && *p <= '9') {
++		v = v * 10u + (unsigned)(*p++ - '0');
++		if (v > 100000u) {
++			v = 100000u;
++		}
++	}
++	*pp = p;
++	return v;
++}
++
+ static int
+ gv_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
+ {
+@@ -433,9 +710,45 @@ gv_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused
+ }
+ 
+ static int
+-gv_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++gv_write_pcm(struct uio *uio, int ioflag)
++{
++	int8_t buf[512];
++	bool wrote = false;
++	while (uio_resid(uio) > 0) {
++		unsigned n = uio_resid(uio) < (user_ssize_t)sizeof(buf) ? (unsigned)uio_resid(uio) : (unsigned)sizeof(buf);
++		lck_mtx_lock(&vp_lock);
++		unsigned room = VP_RING - 1 - vp_used();
++		lck_mtx_unlock(&vp_lock);
++		if (!room) {
++			if (ioflag & IO_NDELAY) {
++				return wrote ? 0 : EAGAIN;
++			}
++			vp_wait_room(50);
++			continue;
++		}
++		if (n > room) {
++			n = room;
++		}
++		int e = uiomove((caddr_t)buf, (int)n, uio);
++		if (e) {
++			return e;
++		}
++		(void)vp_put(buf, n);
++		wrote = true;
++	}
++	return 0;
++}
++
++static int
++gv_write(dev_t dev, struct uio *uio, int ioflag)
+ {
+-	char buf[16] = {0};
++	if (!gv.ready) {
++		return ENXIO;
++	}
++	if (minor(dev) == 1) {
++		return gv_write_pcm(uio, ioflag);
++	}
++	char buf[200] = {0};
+ 	user_ssize_t n = uio_resid(uio);
+ 	if (n <= 0 || n >= (user_ssize_t)sizeof(buf)) {
+ 		return EINVAL;
+@@ -444,21 +757,39 @@ gv_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ 	if (e) {
+ 		return e;
+ 	}
+-	unsigned ms = 0;
+-	for (int i = 0; i < n && buf[i] >= '0' && buf[i] <= '9'; i++) {
+-		ms = ms * 10u + (unsigned)(buf[i] - '0');
+-		if (ms > 3000u) {
+-			ms = 3000u;
++	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) {
++		buf[--n] = 0;
++	}
++	if (!strncmp(buf, "log ", 4)) {
++		for (int i = 4; i < n; i++) {
++			if (buf[i] < 0x20 || buf[i] > 0x7e) {
++				buf[i] = '?';
++			}
+ 		}
++		printf("VIBLOG: %s\n", buf + 4);
++		return 0;
+ 	}
++	if (!strncmp(buf, "stats", 5)) {
++		printf("GAUGUIN VIB: %u buzzes, %u RTP streams, %llu samples, %u refill gaps, %u errors, queued %u\n",
++		    gv.plays, vps.streams, vps.bytes, vps.underruns, vps.errors, vp_used());
++		return 0;
++	}
++	if (!strncmp(buf, "sine", 4)) {
++		const char *p = buf + 4;
++		unsigned ms = gv_num(&p), hz = gv_num(&p);
++		if (!ms) {
++			return EINVAL;
++		}
++		vp_sine_play(ms > 3000u ? 3000u : ms, hz >= 20u && hz <= 1000u ? hz : 205u);
++		return 0;
++	}
++	const char *p = buf;
++	unsigned ms = gv_num(&p);
+ 	if (!ms) {
+ 		return EINVAL;
+ 	}
+-	if (!gv.ready) {
+-		return ENXIO;
+-	}
+ 	lck_mtx_lock(&gv_lock);
+-	e = aw_buzz(ms);
++	e = aw_buzz(ms > 3000u ? 3000u : ms);
+ 	lck_mtx_unlock(&gv_lock);
+ 	return e;
+ }
+@@ -500,8 +831,20 @@ gv_thread(__unused void *arg, __unused wait_result_t result)
+ 	if (gv.ready && test) {
+ 		(void)aw_buzz(test > 3000u ? 3000u : test);
+ 	}
++	if (gv.ready) {
++		uint8_t bh = 0, bl = 0;
++		(void)aw_rd(AW_BASE_ADDRH, &bh);
++		(void)aw_rd(AW_BASE_ADDRL, &bl);
++		printf("GAUGUIN VIB: base_addr at reset %#x, using %#x for RTP\n", (bh << 8) | bl, AW_RTP_BASE);
++	}
+ 	lck_mtx_unlock(&gv_lock);
+-	printf("GAUGUIN VIB: %s\n", gv.ready ? "ready, /dev/vib" : "no AW8624");
++	if (gv.ready) {
++		thread_t vt;
++		if (kernel_thread_start(vp_thread, NULL, &vt) == KERN_SUCCESS) {
++			thread_deallocate(vt);
++		}
++	}
++	printf("GAUGUIN VIB: %s\n", gv.ready ? "ready, /dev/vib + /dev/vibpcm" : "no AW8624");
+ out:
+ 	(void)thread_terminate(current_thread());
+ 	thread_block(THREAD_CONTINUE_NULL);
+@@ -512,6 +855,9 @@ gauguin_haptic_init(void)
+ {
+ 	uint32_t on = 0;
+ 	(void)PE_parse_boot_argn("sweetvib", &on, sizeof(on));
++	gv.gain = 0x80;
++	(void)PE_parse_boot_argn("sweetvibgain", &gv.gain, sizeof(gv.gain));
++	gv.gain &= 0xffu;
+ 	if (!on) {
+ 		return;
+ 	}
+@@ -520,7 +866,9 @@ gauguin_haptic_init(void)
+ 		printf("GAUGUIN VIB: cdevsw_add failed (%d)\n", major);
+ 		return;
+ 	}
+-	devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "vib");
++	/* 0666: mediaserverd (user mobile) streams haptics into these */
++	devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "vib");
++	devfs_make_node(makedev(major, 1), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "vibpcm");
+ 	thread_t thread;
+ 	if (kernel_thread_start(gv_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
