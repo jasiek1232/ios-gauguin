@@ -102,3 +102,22 @@ standby, as `aw_buzz` does now. `/dev/vib` (buzz N ms) stays for tests.
 4. **Finish:** gain and power (standby when idle); `sweetvib=1` and the haptics ADT become the default.
 
 Stage 1 and stage 2 are independent; doing both before one test boot fits the batched-boot habit.
+
+## Results: rtp120 boot (kernel 0120, SweetHaptics spike installed)
+
+- **Kernel RTP works.** `echo "sine 400" > /dev/vib`: 9,600 samples in 451 ms, no refill gaps; `sine 1500`:
+  36,000 samples in 1,549 ms. The user felt both, and the CONT buzz (`500`) still works.
+- **The plug-in loads in mediaserverd** (uid 501) via `IONameMatch vibrator`: ad-hoc code is accepted
+  (question 2), and its `/dev/vib` log writes arrive, so the sandbox allows that node (question 3, for
+  /dev/vib; /dev/vibpcm is not tried until StartIO).
+- **mediaserverd reads the device** once: class, UID, streams, formats ('pfta', 'pft '), rate, ring
+  buffer size, safety offset, latency, transport, hidden, terminal type, starting channel, default
+  device flags, and asks for 'cust', 'clok', 'cstb', 'accs', 'auto' and plug-in 'clk#' (not implemented).
+- **No AddDeviceClient or StartIO**, and a Ringtone → Haptics tap calls nothing: VirtualAudio does not
+  build `VirtualAudioDevice_Actuator` on this device (question 1 still open).
+- Where the binding happens: the HAL's physical-device plug-in layer (`HALS_PDPlugIn`, "PhysicalDevicePlugIn_*",
+  `Host_PhysicalDevicesCreated`, `LoadPlugIns`) in CoreAudio (dyld subcache .13). VirtualAudio sees the HAL's
+  physical devices through it. The HAL's "Actuator" name list in HALS_IOEngine2 only names IO threads.
+  `haltest list` sees no devices from a root shell (the HAL client loads plug-ins in-process there).
+- Next: find which PD plug-in VirtualAudio is, where it is loaded from, and what makes a physical device
+  its Actuator (likely a port/data-source object on the device rather than its name).
