@@ -441,3 +441,6 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      PrimaryInterface en0, 192.168.11.177/24, router + DNS from the AP, search domain home.local. nettest over
      it: DNS 44 ms, TCP 54 ms, HTTPS 200. 0 UFS timeouts at that point, so the two frozen boots are not
      explained yet (both froze ~1 min after the modem start). wifid used 13.8 s CPU in 5 idle minutes.
+   - **The user confirmed (2026-12-19): the status bar shows Wi-Fi and Settings -> Wi-Fi shows the network
+     connected.** Remaining: start wland at boot (launchd job, detached from ssh), let wifid store the network
+     itself (pick it once in Settings), find the cause of the two frozen boots (UFS timeouts).
