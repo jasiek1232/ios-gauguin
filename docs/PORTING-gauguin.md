@@ -444,3 +444,9 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
    - **The user confirmed (2026-12-19): the status bar shows Wi-Fi and Settings -> Wi-Fi shows the network
      connected.** Remaining: start wland at boot (launchd job, detached from ssh), let wifid store the network
      itself (pick it once in Settings), find the cause of the two frozen boots (UFS timeouts).
+   - **Wi-Fi at boot (2026-12-19):** launchd job org.sweet.wland (`/usr/local/bin/wland auto`, root,
+     RunAtLoad, no KeepAlive, `_LimitLoadToDeviceTree = wlan` like wifid) added to the phone's
+     /System/Library/xpc/launchd.plist with tools/launchd-add-wland.py (original kept on the phone as
+     launchd.plist.pre-wland; the kernel's launchd_unsecure_cache=1 skips the .sig). `wland auto` = flame's
+     boot mode: once per boot, jetsam limit 2048 MB, log /var/local/wland.log (+ .prev), off with
+     /var/local/wland.off or sweetwifi=0. Only with the wifi117 ADT. Not yet tested by a reboot.
