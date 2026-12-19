@@ -519,3 +519,9 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      (compatible `audio-data,actuator`, an I2S data source named "Actuator", 48 kHz), plus
      `/arm-io/haptics-support-interface` (calibration from syscfg TCal/PSCl). That confirms the plan: the
      vibe engine needs a haptic audio output, which here would be an AudioServerPlugIn streaming to the AW8624.
+   - **hap119 (ADT gauguin-vib3: /product/haptics closed-loop = 1, supports-3rd-party-haptics = 1):**
+     MobileGestalt rebuilt its cache at boot by itself, and Settings shows **Sounds & Haptics** with
+     Ringtone → Haptics. A pattern tap does not buzz and makes no new IOKit lookups in mediaserverd: the
+     vibe engine has no haptic output device and gives up silently. Remaining work is the haptic audio
+     output: an AudioServerPlugIn (a HAL device with a haptic output stream) that feeds the AW8624 in RTP
+     mode through /dev/vib.
