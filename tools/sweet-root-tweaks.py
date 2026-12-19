@@ -118,7 +118,8 @@ def audio(root, keep_virtualaudio=False):
     if keep_virtualaudio:
         old = os.path.join(dst_dir, 'VirtualAudio.plugin')
         if os.path.exists(old) and not os.path.exists(src):
-            shutil.move(old, os.path.dirname(src))
+            os.makedirs(os.path.dirname(src), exist_ok=True)
+            shutil.move(old, src)
             print('VirtualAudio.plugin restored')
     elif os.path.exists(src):
         os.makedirs(dst_dir, exist_ok=True)
