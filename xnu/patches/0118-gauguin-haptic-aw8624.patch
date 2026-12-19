@@ -1,0 +1,568 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 865b8c0..15c45c2 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -120,6 +120,7 @@ bsd/dev/redwood_net.c		standard
+ bsd/dev/redwood_apple80211.c	standard
+ bsd/dev/flame_sta.c		standard
+ bsd/dev/flame_wlan.c		standard
++bsd/dev/gauguin_haptic.c	standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/gauguin_haptic.c b/bsd/dev/gauguin_haptic.c
+new file mode 100644
+index 0000000..6735d72
+--- /dev/null
++++ b/bsd/dev/gauguin_haptic.c
+@@ -0,0 +1,530 @@
++/*
++ * gauguin (Xiaomi Mi 10T Lite) vibration: Awinic AW8624 LRA driver at I2C
++ * address 0x5a on QUPv3 wrap1 SE4 (qupv3_se10_i2c, 0x990000, gpio4 SDA /
++ * gpio5 SCL, 400 kHz), reset on gpio49. GENI I2C in polled FIFO mode.
++ *
++ * /dev/vib: write a number of milliseconds ("200\n") to buzz that long
++ * (1..3000) in the chip's continuous (CONT) mode, which drives the motor at
++ * its resonance by back-EMF tracking: no waveform RAM, so no vendor firmware.
++ * Boot-args: sweetvib=1 turns the driver on (off by default);
++ * sweetvibtest=N buzzes N ms once the chip is up.
++ *
++ * Register layout reimplemented from Linux (GPL): clk/qcom/gcc-sm6350.c,
++ * pinctrl/qcom/pinctrl-sm6350.c, i2c/busses/i2c-qcom-geni.c,
++ * soc/qcom/geni-se.h (v6.12), and Xiaomi's gauguin-r-oss (f205e61e)
++ * drivers/input/misc/aw8624_haptic (init, CONT mode, stop). Motor values
++ * from the gauguin DT node aw8624_haptic@5A.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/conf.h>
++#include <sys/errno.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t thread_terminate(thread_t);
++void gauguin_haptic_init(void);
++
++#define GV_GCC_PA	0x00100000u
++#define GV_GCC_SIZE	0x60000u
++#define GV_GCC_VOTE	0x52000u	/* wrap1: core2x 16, core 17, m_ahb 18, s_ahb 19, s4 24 */
++#define GV_S4_RCG	0x224d8u
++#define GV_TLMM_PA	0x0f100000u
++#define GV_TLMM_SIZE	0x17000u
++#define GV_SE_PA	0x00990000u	/* qupv3_se10_i2c */
++#define GV_SE_SIZE	0x4000u
++#define GV_SDA		4u
++#define GV_SCL		5u
++#define GV_RST		49u
++#define GV_ADDR		0x5au
++
++#define SE_STATUS	0x040u
++#define SE_MCLK		0x048u
++#define SE_IF_DIS	0x064u
++#define SE_FW		0x068u
++#define SE_CLK_SEL	0x07cu
++#define SE_DMA		0x258u
++#define I2C_TX_LEN	0x26cu
++#define I2C_RX_LEN	0x270u
++#define I2C_SCL_CNT	0x278u
++#define SE_CMD		0x600u
++#define SE_CTRL		0x604u
++#define SE_IRQ		0x610u
++#define SE_IRQ_EN	0x614u
++#define SE_IRQ_CLR	0x618u
++#define SE_TXF		0x700u
++#define SE_RXF		0x780u
++#define SE_RXF_ST	0x804u
++#define SE_TX_WM	0x80cu
++#define SE_HW0		0xe24u
++/* M_IRQ: overrun, illegal cmd, failure, NACK (GP1), bus proto (GP3), arb lost (GP4), FIFO errors */
++#define SE_ERRS		((1u << 1) | (1u << 2) | (1u << 3) | (1u << 10) | (1u << 12) | (1u << 13) | \
++	                 (1u << 24) | (1u << 25) | (1u << 28) | (1u << 29))
++#define PACK0		0x0007f8feu	/* geni_se_config_packing(8, 4, msb first) */
++#define PACK1		0x000ffefeu
++#define I2C_WRITE	1u
++#define I2C_READ	2u
++#define STOP_STRETCH	(1u << 2)
++
++/* AW8624 registers */
++#define AW_ID		0x00
++#define AW_SYSINT	0x02
++#define AW_SYSINTM	0x03
++#define AW_SYSCTRL	0x04
++#define AW_GO		0x05
++#define AW_DATCTRL	0x2b
++#define AW_PWMPRC	0x2d
++#define AW_PWMDBG	0x2e
++#define AW_WAVECTRL	0x31
++#define AW_SW_BRAKE	0x39
++#define AW_PRLVL	0x3e
++#define AW_GLB_STATE	0x47
++#define AW_CONT_CTRL	0x48
++#define AW_F_PRE_H	0x49
++#define AW_F_PRE_L	0x4a
++#define AW_TD_H		0x4b
++#define AW_TD_L		0x4c
++#define AW_TSET		0x4d
++#define AW_THRS_BRA_END	0x4f
++#define AW_R_SPARE	0x5d
++#define AW_DETCTRL	0x5f
++#define AW_ADCTEST	0x66
++#define AW_ZC_THRSH_H	0x72
++#define AW_ZC_THRSH_L	0x73
++#define AW_BEMF_VTHH_H	0x74
++#define AW_BEMF_NUM	0x78
++#define AW_TIME_NZC	0x7a
++#define AW_DRV_LVL	0x7b
++#define AW_DRV_LVL_OV	0x7c
++#define AW_SYSST	0x01
++
++/* gauguin DT aw8624_haptic@5A */
++#define DT_F0_PRE	2050u		/* 205.0 Hz */
++#define DT_F0_COEFF	260u
++#define DT_DRV_LVL	0x6au
++#define DT_DRV_LVL_OV	0x9bu
++#define DT_CONT_TD	0xf06cu
++#define DT_ZC_THR	0x08f8u
++#define DT_NUM_BRK	3u
++#define DT_TSET		0x11u
++#define DT_SW_BRAKE	0x2cu
++static const uint8_t dt_bemf[4] = {0x00, 0x08, 0x03, 0xf8};
++
++static struct {
++	vm_offset_t gcc, tlmm, se;
++	unsigned depth;
++	uint32_t last_irq;
++	bool ready;
++	unsigned plays;
++} gv;
++static int gv_chan;
++static LCK_GRP_DECLARE(gv_grp, "gauguin-haptic");
++static LCK_MTX_DECLARE(gv_lock, &gv_grp);
++
++static uint32_t
++gv_rd(vm_offset_t a)
++{
++	uint32_t v = *(volatile uint32_t *)a;
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++gv_wr(vm_offset_t a, uint32_t v)
++{
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)a = v;
++	__asm__ volatile ("dsb osh" ::: "memory");
++}
++
++static void
++gv_sleep(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&gv_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static bool
++gv_wait_clear(vm_offset_t a, uint32_t mask)
++{
++	for (unsigned i = 0; i < 10000; i++) {
++		if (!(gv_rd(a) & mask)) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++/* TLMM: function, drive (mA), pull (0 none, 1 down, 3 up), output enable + level */
++static void
++gv_gpio(unsigned n, unsigned func, unsigned drv_ma, unsigned pull, bool out, bool high)
++{
++	vm_offset_t c = gv.tlmm + 0x1000u * n;
++	if (out) {
++		gv_wr(c + 4, (gv_rd(c + 4) & ~2u) | (high ? 2u : 0u));
++	}
++	gv_wr(c, (gv_rd(c) & ~0x3ffu) | pull | (func << 2) | ((drv_ma / 2 - 1) << 6) | (out ? 0x200u : 0u));
++}
++
++static bool
++gv_clocks(void)
++{
++	vm_offset_t rcg = gv.gcc + GV_S4_RCG;
++	gv_wr(gv.gcc + GV_GCC_VOTE, gv_rd(gv.gcc + GV_GCC_VOTE) | (0xfu << 16) | (1u << 24));
++	if (gv_rd(rcg + 0x14) & 1u) {
++		/* DFS: CLK_SEL 0 = performance level 0, must be XO/1 = 19.2 MHz */
++		if ((gv_rd(rcg + 0x1c) & 0x71fu) != 1u) {
++			printf("GAUGUIN VIB: S4 DFS level 0 = %#x, not XO/1\n", gv_rd(rcg + 0x1c));
++			return false;
++		}
++	} else {
++		gv_wr(rcg + 4, (gv_rd(rcg + 4) & ~0x371fu) | 1u);
++		gv_wr(rcg, gv_rd(rcg) | 1u);
++		if (!gv_wait_clear(rcg, 1u)) {
++			printf("GAUGUIN VIB: S4 RCG update timeout\n");
++			return false;
++		}
++	}
++	static const uint32_t br[] = {0x22004, 0x22008, 0x2200c, 0x22010, 0x224d4};
++	for (unsigned i = 0; i < sizeof(br) / sizeof(br[0]); i++) {
++		if (!(gv_rd(gv.gcc + br[i]) & 2u) && !gv_wait_clear(gv.gcc + br[i], 1u << 31)) {
++			printf("GAUGUIN VIB: GCC branch %#x halted (%#x)\n", br[i], gv_rd(gv.gcc + br[i]));
++			return false;
++		}
++	}
++	return true;
++}
++
++static bool
++gv_se_init(void)
++{
++	vm_offset_t se = gv.se;
++	uint32_t fw = gv_rd(se + SE_FW), hw0 = gv_rd(se + SE_HW0);
++	gv.depth = (hw0 >> 16) & 0x3fu;
++	printf("GAUGUIN VIB: se10 fw=%#x if_dis=%#x hw0=%#x status=%#x\n", fw, gv_rd(se + SE_IF_DIS), hw0,
++	    gv_rd(se + SE_STATUS));
++	if (((fw >> 8) & 0xffu) != 3u || (gv_rd(se + SE_IF_DIS) & 1u) ||
++	    ((hw0 >> 24) & 0x3fu) != 32u || gv.depth < 2u) {
++		printf("GAUGUIN VIB: SE10 is not I2C with a usable 32-bit FIFO\n");
++		return false;
++	}
++	if (gv_rd(se + SE_STATUS) & 1u) {
++		gv_wr(se + SE_CTRL, 2);
++		delay(1000);
++	}
++	gv_wr(se + 0xe18, 0);
++	gv_wr(se + 0xe1c, 0);
++	gv_wr(se + 0x644, 0);
++	gv_wr(se + SE_IRQ_CLR, 0xffffffffu);
++	gv_wr(se + 0x648, 0xffffffffu);
++	gv_wr(se + SE_DMA, 0);
++	gv_wr(se + 0x28, gv_rd(se + 0x28) | 0x7fu);
++	gv_wr(se + 0xe30, gv_rd(se + 0xe30) | 0x0fu);
++	gv_wr(se + 0x24, 0x7f);
++	gv_wr(se + 0x20, 1);
++	/* 400 kHz from 19.2 MHz: clk_div 2, t_high 5, t_low 12, t_cycle 24 */
++	gv_wr(se + SE_CLK_SEL, 0);
++	gv_wr(se + SE_MCLK, (2u << 4) | 1u);
++	gv_wr(se + I2C_SCL_CNT, (5u << 20) | (12u << 10) | 24u);
++	gv_wr(se + 0x254, 0);
++	gv_wr(se + 0x260, PACK0);
++	gv_wr(se + 0x264, PACK1);
++	gv_wr(se + 0x284, PACK0);
++	gv_wr(se + 0x288, PACK1);
++	gv_wr(se + SE_TX_WM, 0);
++	gv_wr(se + 0x810, 0);
++	gv_wr(se + 0x814, gv.depth - 2);
++	gv_wr(se + SE_IRQ_EN, 0xffffffffu);
++	return true;
++}
++
++/* One I2C message: write n (<= 4) bytes or read n (<= 4) bytes. */
++static int
++gv_msg(bool rd, uint8_t *b, unsigned n, bool stretch)
++{
++	vm_offset_t se = gv.se;
++	if (!gv_wait_clear(se + SE_STATUS, 1u)) {
++		return EBUSY;
++	}
++	gv_wr(se + SE_IRQ_CLR, 0xffffffffu);
++	gv_wr(se + (rd ? I2C_RX_LEN : I2C_TX_LEN), n);
++	gv_wr(se + SE_CMD, ((rd ? I2C_READ : I2C_WRITE) << 27) | (GV_ADDR << 9) | (stretch ? STOP_STRETCH : 0u));
++	if (!rd) {
++		uint32_t w = 0;
++		for (unsigned j = 0; j < n; j++) {
++			w |= (uint32_t)b[j] << (8 * j);
++		}
++		gv_wr(se + SE_TXF, w);
++	}
++	unsigned got = 0;
++	for (unsigned spin = 0; spin < 20000u; spin++) {
++		if (rd) {
++			unsigned c = gv_rd(se + SE_RXF_ST) & 0x1ffffffu;
++			while (c--) {
++				uint32_t w = gv_rd(se + SE_RXF);
++				for (unsigned j = 0; j < 4 && got < n; j++) {
++					b[got++] = (uint8_t)(w >> (8 * j));
++				}
++			}
++		}
++		uint32_t irq = gv.last_irq = gv_rd(se + SE_IRQ);
++		if (irq & SE_ERRS) {
++			break;
++		}
++		if ((irq & 1u) && (!rd || got == n)) {
++			gv_wr(se + SE_IRQ_CLR, irq);
++			return 0;
++		}
++		delay(1);
++	}
++	gv_wr(se + SE_CTRL, 2);	/* abort */
++	delay(1000);
++	gv_wr(se + SE_IRQ_CLR, 0xffffffffu);
++	return (gv.last_irq & (1u << 10)) ? ENXIO : EIO;
++}
++
++static int
++aw_wr(uint8_t reg, uint8_t v)
++{
++	uint8_t b[2] = {reg, v};
++	return gv_msg(false, b, 2, false);
++}
++
++static int
++aw_rd(uint8_t reg, uint8_t *v)
++{
++	int e = gv_msg(false, &reg, 1, true);
++	return e ? e : gv_msg(true, v, 1, false);
++}
++
++/* aw8624_i2c_write_bits: keep (reg & keep), then or in val */
++static int
++aw_bits(uint8_t reg, uint8_t keep, uint8_t val)
++{
++	uint8_t v = 0;
++	int e = aw_rd(reg, &v);
++	return e ? e : aw_wr(reg, (uint8_t)((v & keep) | val));
++}
++
++static int
++aw_start(void)
++{
++	uint8_t id = 0;
++	int e = EIO;
++	for (unsigned tries = 0; tries < 3; tries++) {
++		gv_gpio(GV_RST, 0, 2, 0, true, false);
++		gv_sleep(5);
++		gv_gpio(GV_RST, 0, 2, 0, true, true);
++		gv_sleep(5);
++		e = aw_rd(AW_ID, &id);
++		printf("GAUGUIN VIB: AW8624 id read -> %d, %#x (irq %#x)\n", e, id, gv.last_irq);
++		if (!e && id == 0x24) {
++			break;
++		}
++		e = ENXIO;
++		gv_sleep(10);
++	}
++	if (e) {
++		return e;
++	}
++	(void)aw_wr(AW_ID, 0xaa);			/* soft reset */
++	gv_sleep(2);
++	e = aw_bits(AW_SYSCTRL, (uint8_t)~1u, 1u);	/* standby */
++	e = e ? e : aw_bits(AW_PWMDBG, (uint8_t)~(3u << 5), 2u << 5);	/* PWM 24 kHz */
++	/* motor protection off (DETCTRL no action, PWMPRC and PRLVL disabled) */
++	e = e ? e : aw_bits(AW_DETCTRL, (uint8_t)~(1u << 5), 1u << 5);
++	e = e ? e : aw_bits(AW_PWMPRC, (uint8_t)~(1u << 7), 0);
++	e = e ? e : aw_bits(AW_PRLVL, (uint8_t)~(1u << 7), 0);
++	e = e ? e : aw_bits(AW_ADCTEST, (uint8_t)~(1u << 6), 1u << 6);	/* VBAT hardware compensation */
++	e = e ? e : aw_bits(AW_R_SPARE, (uint8_t)~(1u << 7), 1u << 7);
++	e = e ? e : aw_wr(AW_SW_BRAKE, DT_SW_BRAKE);
++	e = e ? e : aw_wr(AW_THRS_BRA_END, 0);
++	e = e ? e : aw_bits(AW_WAVECTRL, (uint8_t)~(0xfu << 4), 0);
++	e = e ? e : aw_wr(AW_ZC_THRSH_H, DT_ZC_THR >> 8);
++	e = e ? e : aw_wr(AW_ZC_THRSH_L, DT_ZC_THR & 0xff);
++	e = e ? e : aw_wr(AW_TSET, DT_TSET);
++	for (unsigned i = 0; !e && i < 4; i++) {
++		e = aw_wr((uint8_t)(AW_BEMF_VTHH_H + i), dt_bemf[i]);
++	}
++	uint8_t st = 0;
++	(void)aw_rd(AW_SYSST, &st);
++	printf("GAUGUIN VIB: AW8624 init -> %d, SYSST %#x\n", e, st);
++	return e;
++}
++
++/* aw8624_haptic_cont, then GO; stop after ms (aw8624_haptic_stop). */
++static int
++aw_buzz(unsigned ms)
++{
++	uint32_t f0 = 1000000000u / (DT_F0_PRE * DT_F0_COEFF);
++	uint8_t v = 0;
++	int e = aw_bits(AW_SYSCTRL, (uint8_t)~(3u << 2), 2u << 2);	/* CONT mode */
++	e = e ? e : aw_bits(AW_SYSCTRL, (uint8_t)~1u, 0);		/* active */
++	e = e ? e : aw_rd(AW_SYSINT, &v);				/* clear */
++	e = e ? e : aw_bits(AW_SYSINTM, (uint8_t)~(1u << 5), 0);	/* UVLO interrupt on */
++	e = e ? e : aw_wr(AW_F_PRE_H, (uint8_t)(f0 >> 8));
++	e = e ? e : aw_wr(AW_F_PRE_L, (uint8_t)f0);
++	e = e ? e : aw_bits(AW_DATCTRL, (uint8_t)~(1u << 6), 3u << 6);	/* LPF 1 kHz */
++	e = e ? e : aw_bits(AW_DATCTRL, (uint8_t)~(1u << 5), 1u << 5);	/* LPF on */
++	/* zero-cross detect, wait 1 period, by GO, closed loop, no f0 detect, no O2C, auto brake */
++	e = e ? e : aw_bits(AW_CONT_CTRL, 0, (1u << 7) | (1u << 3) | 1u);
++	e = e ? e : aw_wr(AW_TD_H, DT_CONT_TD >> 8);
++	e = e ? e : aw_wr(AW_TD_L, DT_CONT_TD & 0xff);
++	e = e ? e : aw_wr(AW_TSET, DT_TSET);
++	e = e ? e : aw_wr(AW_ZC_THRSH_H, DT_ZC_THR >> 8);
++	e = e ? e : aw_wr(AW_ZC_THRSH_L, DT_ZC_THR & 0xff);
++	e = e ? e : aw_bits(AW_BEMF_NUM, (uint8_t)~0xfu, DT_NUM_BRK);
++	e = e ? e : aw_wr(AW_TIME_NZC, 0x23);
++	e = e ? e : aw_wr(AW_DRV_LVL, DT_DRV_LVL);
++	e = e ? e : aw_wr(AW_DRV_LVL_OV, DT_DRV_LVL_OV);
++	e = e ? e : aw_bits(AW_GO, (uint8_t)~1u, 1u);
++	if (e) {
++		printf("GAUGUIN VIB: start failed %d (irq %#x)\n", e, gv.last_irq);
++		(void)aw_bits(AW_SYSCTRL, (uint8_t)~1u, 1u);
++		return e;
++	}
++	uint8_t glb = 0, st = 0;
++	gv_sleep(ms < 20 ? ms : 20);
++	(void)aw_rd(AW_GLB_STATE, &glb);
++	(void)aw_rd(AW_SYSST, &st);
++	if (ms > 20) {
++		gv_sleep(ms - 20);
++	}
++	e = aw_bits(AW_GO, (uint8_t)~1u, 0);
++	unsigned wait = 0;
++	for (; wait < 100; wait++) {
++		uint8_t s = 0;
++		if (aw_rd(AW_GLB_STATE, &s) || !(s & 0x0f)) {
++			break;
++		}
++		gv_sleep(2);
++	}
++	(void)aw_bits(AW_SYSCTRL, (uint8_t)~1u, 1u);	/* standby */
++	gv.plays++;
++	if (gv.plays <= 5 || (gv.plays % 100u) == 0) {
++		printf("GAUGUIN VIB: buzz %u ms (#%u): GLB_STATE %#x SYSST %#x while on, stopped after %u ms -> %d\n",
++		    ms, gv.plays, glb, st, wait * 2, e);
++	}
++	return e;
++}
++
++static int
++gv_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
++{
++	return 0;
++}
++
++static int
++gv_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
++{
++	return 0;
++}
++
++static int
++gv_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	char buf[16] = {0};
++	user_ssize_t n = uio_resid(uio);
++	if (n <= 0 || n >= (user_ssize_t)sizeof(buf)) {
++		return EINVAL;
++	}
++	int e = uiomove(buf, (int)n, uio);
++	if (e) {
++		return e;
++	}
++	unsigned ms = 0;
++	for (int i = 0; i < n && buf[i] >= '0' && buf[i] <= '9'; i++) {
++		ms = ms * 10u + (unsigned)(buf[i] - '0');
++		if (ms > 3000u) {
++			ms = 3000u;
++		}
++	}
++	if (!ms) {
++		return EINVAL;
++	}
++	if (!gv.ready) {
++		return ENXIO;
++	}
++	lck_mtx_lock(&gv_lock);
++	e = aw_buzz(ms);
++	lck_mtx_unlock(&gv_lock);
++	return e;
++}
++
++static const struct cdevsw gv_cdevsw = {
++	.d_open       = gv_open,
++	.d_close      = gv_close,
++	.d_read       = eno_rdwrt,
++	.d_write      = gv_write,
++	.d_ioctl      = eno_ioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = 0,
++};
++
++static void
++gv_thread(__unused void *arg, __unused wait_result_t result)
++{
++	unsigned test = 0;
++	(void)PE_parse_boot_argn("sweetvibtest", &test, sizeof(test));
++	gv_sleep(20000);
++	gv.gcc = ml_io_map(GV_GCC_PA, GV_GCC_SIZE);
++	gv.tlmm = ml_io_map(GV_TLMM_PA, GV_TLMM_SIZE);
++	gv.se = ml_io_map(GV_SE_PA, GV_SE_SIZE);
++	if (!gv.gcc || !gv.tlmm || !gv.se || !gv_clocks() || !gv_se_init()) {
++		goto out;
++	}
++	gv_gpio(GV_SDA, 1, 2, 3, false, false);	/* qup14, pull-up */
++	gv_gpio(GV_SCL, 1, 2, 3, false, false);
++	lck_mtx_lock(&gv_lock);
++	int e = aw_start();
++	gv.ready = (e == 0);
++	if (gv.ready && test) {
++		(void)aw_buzz(test > 3000u ? 3000u : test);
++	}
++	lck_mtx_unlock(&gv_lock);
++	printf("GAUGUIN VIB: %s\n", gv.ready ? "ready, /dev/vib" : "no AW8624");
++out:
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++gauguin_haptic_init(void)
++{
++	uint32_t on = 0;
++	(void)PE_parse_boot_argn("sweetvib", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	int major = cdevsw_add(-1, &gv_cdevsw);
++	if (major < 0) {
++		printf("GAUGUIN VIB: cdevsw_add failed (%d)\n", major);
++		return;
++	}
++	devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "vib");
++	thread_t thread;
++	if (kernel_thread_start(gv_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++	printf("GAUGUIN VIB: AW8624 on SE10 I2C 0x5a, starting in 20 s\n");
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 0799c43..dbcbe02 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -57,6 +57,7 @@ extern void gauguin_gpu_init(void);
+ extern void gauguin_power_init(void);
+ extern void sweet_pmem_init(void);
+ extern void flame_wlan_init(void);
++extern void gauguin_haptic_init(void);
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -662,6 +663,7 @@ sweet_ufs_init(void)
+ 	sweet_sample_start();
+ 	sweet_pmem_init();         /* /dev/pmem for wland (Wi-Fi in userland): bsd/dev/sweet_pmem.c */
+ 	flame_wlan_init();       /* /dev/wlan, en0 + Apple80211 for wifid: bsd/dev/flame_wlan.c */
++	gauguin_haptic_init();    /* /dev/vib, AW8624 vibration (sweetvib=1): bsd/dev/gauguin_haptic.c */
+ 	/* Input drivers (HID services in iokit/Kernel/arm/hid/SweetHID.cpp). */
+ 	sweet_keys_init();
+ 	sweet_touch_init();
