@@ -503,3 +503,19 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      pattern tap makes no new lookups. The second MobileGestalt cache was moved aside with the user's OK
      (`.plist.pre-haptics` + /var/local copy). Next: find the key names in libMobileGestalt / Settings code
      (needs a disassembler on the dyld cache), or find a real iPhone's /product/haptics contents.
+   - **What MobileGestalt reads from /product/haptics** (libMobileGestalt in dyld subcache .09, string table
+     in .27.dylddata; read with tools/dsc.py + tools/dsc-dis.py over aarch64 objdump). Property names are
+     obfuscated the same way as MG keys, base64(md5("MGCopyAnswer" + name))[:22], and matched against the
+     node's key list in userland (hence the lone `IORegistryEntryPropertyKeys` read in the trace).
+     | hash | name | read as |
+     |---|---|---|
+     | XKpK5v7PGzbe7igjloNBpQ | closed-loop | data, nonzero = true |
+     | OtnrTIhWBtyPo45BcApMTw | supports-3rd-party-haptics | present = true |
+     | (plain) | pre-warm-disabled | present = true (only for one device class) |
+     | Mif7940cFpfaXIAHwkYgHQ | unknown (not in the iPhone X tree) | 1–4 byte number |
+     The iPhone X tree (research/ipsw-x/d22ap.adt, not in git) has `closed-loop` = 1 and
+     `supports-3rd-party-haptics` = 1, and `/product/audio` with `wireless-splitter` and
+     `supports-always-listening`. Its haptic actuator is an audio device: `/arm-io/mca5/mca5a/audio-haptic`
+     (compatible `audio-data,actuator`, an I2S data source named "Actuator", 48 kHz), plus
+     `/arm-io/haptics-support-interface` (calibration from syscfg TCal/PSCl). That confirms the plan: the
+     vibe engine needs a haptic audio output, which here would be an AudioServerPlugIn streaming to the AW8624.
