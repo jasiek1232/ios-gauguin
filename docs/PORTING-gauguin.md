@@ -376,3 +376,10 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      before the modem metadata alloc, a stage that had passed 3 times on 0114/0115. Stream wland's output over
      ssh (stdout is unbuffered): the on-phone log is lost in a reset, and a chmod done just before a reset was
      lost too. Next: wifi115 + the CE-probe wland, to tell a 0116 regression from an unrelated reset.
+   - **The reset is the first copy-engine DMA (wifi115, wland 33ac324b):** every CE register write passes
+     (RRI address, RRI updates on all 12 CEs, all ring bases/sizes, CE1's rx descriptors and DR_WR_IDX).
+     The rri page, pre-filled with a5a5a5a5, is never overwritten. The phone resets within 300 ms of CE1
+     (target->host HTC) getting rx buffers, i.e. when the firmware sends its first message (HTC ready) and
+     the CE writes it to 0xc80xxxxx through apps-SMMU stream 0x20, which nothing has set up. So the radio
+     needs that stream programmed (stock: icnss `iommus = <&apps_smmu 0x20 0x1>`, IOVA pool 0xa0000000+256M,
+     `smmu_iova_ipa` 0xb0000000), and EL1 reads of the apps SMMU stall. That is the blocker now.
