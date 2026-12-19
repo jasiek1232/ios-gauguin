@@ -430,3 +430,8 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      boot differed from the good one in two ways: wland ran detached with WLAND_VERBOSE=1 writing its log to
      /var/local/wl.log on UFS (before: streamed over ssh), and configd had its new Wi-Fi service (which only
      acts once en0 exists). Cause not known. Next boot: stream wland over ssh again, not verbose, no log file.
+   - **Third wifi117 boot: UFS timeouts again (69), with wland streamed over ssh (no log file), so not the
+     log.** First timeout ~1 min after the modem started (after rmtfs's hyp_assign), no en0/station activity
+     logged before it; backboardd then crashed on a failed read (spinner stops). UFS timeouts per boot log:
+     0 in all 12 Wi-Fi boots on 0114-0116 and in the first 0117 boot; 79 and 69 in the two 0117 boots after
+     configd got its Wi-Fi service. Next: boot 0117 with Wi-Fi off for 5 min (configd change in place).
