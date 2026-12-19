@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/gauguin_haptic.c b/bsd/dev/gauguin_haptic.c
-index f39867f..ee35927 100644
+index f39867f..ce610ad 100644
 --- a/bsd/dev/gauguin_haptic.c
 +++ b/bsd/dev/gauguin_haptic.c
 @@ -3,11 +3,19 @@
@@ -63,7 +63,7 @@ index f39867f..ee35927 100644
  
  /* gauguin DT aw8624_haptic@5A */
  #define DT_F0_PRE	2050u		/* 205.0 Hz */
-@@ -125,7 +146,21 @@ static struct {
+@@ -125,7 +146,22 @@ static struct {
  	uint32_t last_irq;
  	bool ready;
  	unsigned plays;
@@ -80,12 +80,13 @@ index f39867f..ee35927 100644
 +	uint64_t bytes;
 +	unsigned last_bytes, last_ms;
 +} vps;
-+static LCK_MTX_DECLARE(vp_lock, &gv_grp);
++static LCK_GRP_DECLARE(vp_grp, "gauguin-haptic-rtp");
++static LCK_MTX_DECLARE(vp_lock, &vp_grp);
 +static int vp_chan;
  static int gv_chan;
  static LCK_GRP_DECLARE(gv_grp, "gauguin-haptic");
  static LCK_MTX_DECLARE(gv_lock, &gv_grp);
-@@ -318,6 +353,42 @@ aw_bits(uint8_t reg, uint8_t keep, uint8_t val)
+@@ -318,6 +354,42 @@ aw_bits(uint8_t reg, uint8_t keep, uint8_t val)
  	return e ? e : aw_wr(reg, (uint8_t)((v & keep) | val));
  }
  
@@ -128,7 +129,7 @@ index f39867f..ee35927 100644
  static int
  aw_start(void)
  {
-@@ -420,6 +491,212 @@ aw_buzz(unsigned ms)
+@@ -420,6 +492,212 @@ aw_buzz(unsigned ms)
  	return e;
  }
  
@@ -341,7 +342,7 @@ index f39867f..ee35927 100644
  static int
  gv_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
  {
-@@ -433,9 +710,45 @@ gv_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused
+@@ -433,9 +711,45 @@ gv_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused
  }
  
  static int
@@ -389,7 +390,7 @@ index f39867f..ee35927 100644
  	user_ssize_t n = uio_resid(uio);
  	if (n <= 0 || n >= (user_ssize_t)sizeof(buf)) {
  		return EINVAL;
-@@ -444,21 +757,39 @@ gv_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+@@ -444,21 +758,39 @@ gv_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
  	if (e) {
  		return e;
  	}
@@ -438,7 +439,7 @@ index f39867f..ee35927 100644
  	lck_mtx_unlock(&gv_lock);
  	return e;
  }
-@@ -500,8 +831,20 @@ gv_thread(__unused void *arg, __unused wait_result_t result)
+@@ -500,8 +832,20 @@ gv_thread(__unused void *arg, __unused wait_result_t result)
  	if (gv.ready && test) {
  		(void)aw_buzz(test > 3000u ? 3000u : test);
  	}
@@ -460,7 +461,7 @@ index f39867f..ee35927 100644
  out:
  	(void)thread_terminate(current_thread());
  	thread_block(THREAD_CONTINUE_NULL);
-@@ -512,6 +855,9 @@ gauguin_haptic_init(void)
+@@ -512,6 +856,9 @@ gauguin_haptic_init(void)
  {
  	uint32_t on = 0;
  	(void)PE_parse_boot_argn("sweetvib", &on, sizeof(on));
@@ -470,7 +471,7 @@ index f39867f..ee35927 100644
  	if (!on) {
  		return;
  	}
-@@ -520,7 +866,9 @@ gauguin_haptic_init(void)
+@@ -520,7 +867,9 @@ gauguin_haptic_init(void)
  		printf("GAUGUIN VIB: cdevsw_add failed (%d)\n", major);
  		return;
  	}
