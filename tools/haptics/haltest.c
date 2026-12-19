@@ -4,6 +4,7 @@
  *   haltest sine MS HZ  write a sine to /dev/vibpcm from user space (signed 8-bit, 24 kHz)
  *   haltest au [TYPE]   list registered AudioUnit components (all, or one four-letter type),
  *                       then try to open the HapticSynth unit (aumu/hsyn/appl)
+ *   haltest mg KEY...   print MobileGestalt answers (plain or obfuscated key names)
  * The HAL calls are looked up with dlsym, since iOS has no public AudioObject API.
  */
 #include <TargetConditionals.h>
@@ -165,6 +166,31 @@ au(const char *type)
 	return 0;
 }
 
+static int
+mg(int n, char **keys)
+{
+	void *h = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_NOW);
+	CFTypeRef (*copy)(CFStringRef, CFDictionaryRef) = h ? (CFTypeRef (*)(CFStringRef, CFDictionaryRef))dlsym(h, "MGCopyAnswer") : NULL;
+	if (!copy) {
+		fprintf(stderr, "MGCopyAnswer not found\n");
+		return 1;
+	}
+	for (int i = 0; i < n; i++) {
+		CFStringRef k = CFStringCreateWithCString(NULL, keys[i], kCFStringEncodingUTF8);
+		CFTypeRef v = copy(k, NULL);
+		char buf[512] = "(null)";
+		if (v) {
+			CFStringRef d = CFCopyDescription(v);
+			CFStringGetCString(d, buf, sizeof buf, kCFStringEncodingUTF8);
+			CFRelease(d);
+			CFRelease(v);
+		}
+		printf("%s = %s\n", keys[i], buf);
+		CFRelease(k);
+	}
+	return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -174,9 +200,12 @@ main(int argc, char **argv)
 	if (argc >= 3 && !strcmp(argv[1], "sine")) {
 		return sine(atoi(argv[2]), argc >= 4 ? atoi(argv[3]) : 205);
 	}
+	if (argc >= 3 && !strcmp(argv[1], "mg")) {
+		return mg(argc - 2, argv + 2);
+	}
 	if (argc >= 2 && !strcmp(argv[1], "au")) {
 		return au(argc >= 3 ? argv[2] : NULL);
 	}
-	fprintf(stderr, "usage: haltest list | haltest sine MS [HZ] | haltest au [TYPE]\n");
+	fprintf(stderr, "usage: haltest list | haltest sine MS [HZ] | haltest au [TYPE] | haltest mg KEY...\n");
 	return 2;
 }
