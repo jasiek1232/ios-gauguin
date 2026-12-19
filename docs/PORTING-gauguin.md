@@ -409,3 +409,11 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      netsvc/nettest now come from the wland workflow (same pinned flame commit). Run as:
      `wland smmu; wland up 0` after each boot, on kernel 0116. Next: start it at boot (launchd), then
      Settings -> Wi-Fi (flame 0123/0124: en0 + Apple80211 for wifid, ADT wlan node).
+   - **Settings Wi-Fi, prepared (2026-12-19):** xnu 0117 = ios-flame 0123 (en0, Apple80211 for wifid,
+     /dev/wlan bridge, IOKit quiesce, keystore wrap/unwrap) + 0124 (joined-network record, surf10 for
+     WebContent); only the build lists and the init call needed hand edits. ADT: shim/out/gauguin-wlan.adt =
+     gauguin-gpu.adt + /arm-io/wlan (phandle 26) + /chosen mac-address-{wifi0,bluetooth0,ethernet0}
+     (02:50:49:58:45:4c/4d/4e; mkadt.py does the same for --device gauguin). Image: shim-boot-wifi117.img.
+     wland (already built with flame's bridge.c) uses /dev/wlan when it exists: no utun/ipnet, iOS runs DHCP
+     on en0. configd's preferences.plist on the phone holds host names only (as flame's did): flame moved it
+     aside so configd made a Wi-Fi service for en0. Not done yet (needs the user's OK). Untested.
