@@ -1,0 +1,49 @@
+name: haptics
+
+# SweetHaptics.driver (AudioServerPlugIn for the AW8624 motor) and haltest,
+# from tools/haptics. Built for arm64 iOS 16 with the iPhoneOS SDK and
+# ad-hoc signed. The plug-in API header (CoreAudio/AudioServerPlugIn.h) is
+# in the macOS SDK only; it is copied from there at build time, not kept in
+# the repo. See docs/HAPTICS-design.md.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [gauguin]
+    paths:
+      - ".github/workflows/haptics.yml"
+      - "tools/haptics/**"
+
+jobs:
+  build:
+    # repo variable MAC_RUNNER = ["self-hosted","gauguin-mac"] (tools/mac-runner-setup.sh); unset = GitHub's macos-15
+    runs-on: ${{ fromJSON(vars.MAC_RUNNER || '"macos-15"') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          set -eo pipefail
+          rm -rf out inc && mkdir -p out inc/CoreAudio
+          SDK=$(xcrun -sdk iphoneos --show-sdk-path)
+          MACSDK=$(xcrun -sdk macosx --show-sdk-path)
+          CC=$(xcrun -sdk iphoneos -f clang)
+          # CoreAudio HAL headers from the macOS SDK (AudioServerPlugIn.h, AudioHardwareBase.h, ...)
+          cp "$MACSDK"/System/Library/Frameworks/CoreAudio.framework/Headers/*.h inc/CoreAudio/
+          ls inc/CoreAudio
+          FLAGS="-arch arm64 -isysroot $SDK -miphoneos-version-min=16.0 -O2 -Wall -Wextra -Wno-unused-parameter -Iinc"
+          B=out/SweetHaptics.driver
+          mkdir -p "$B"
+          "$CC" $FLAGS -bundle -framework CoreFoundation -o "$B/SweetHaptics" tools/haptics/SweetHaptics.c 2>&1 | tee out/build.log
+          cp tools/haptics/Info.plist "$B/Info.plist"
+          plutil -lint "$B/Info.plist"
+          codesign -f -s - "$B"
+          "$CC" $FLAGS -framework CoreFoundation -o out/haltest tools/haptics/haltest.c 2>&1 | tee -a out/build.log
+          codesign -f -s - out/haltest
+          nm -gU "$B/SweetHaptics" | grep SweetHaptics_Create
+          cd out && find SweetHaptics.driver haltest -type f | sort | xargs shasum -a 256 > SHA256SUMS && cat SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: haptics
+          path: out/

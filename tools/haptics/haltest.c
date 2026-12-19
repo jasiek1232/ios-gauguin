@@ -1,0 +1,128 @@
+/*
+ * haltest: check the haptics path on gauguin.
+ *   haltest list        list the audio devices the HAL client sees (name, UID, transport, streams)
+ *   haltest sine MS HZ  write a sine to /dev/vibpcm from user space (signed 8-bit, 24 kHz)
+ * The HAL calls are looked up with dlsym, since iOS has no public AudioObject API.
+ */
+#include <TargetConditionals.h>
+#include <os/availability.h>
+#undef API_UNAVAILABLE
+#define API_UNAVAILABLE(...)
+#undef API_AVAILABLE
+#define API_AVAILABLE(...)
+#undef API_DEPRECATED
+#define API_DEPRECATED(...)
+#include <CoreAudio/AudioHardwareBase.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+typedef OSStatus (*GetSizeFn)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *);
+typedef OSStatus (*GetDataFn)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *, void *);
+static GetSizeFn GetSize;
+static GetDataFn GetData;
+
+static void
+cfstr(AudioObjectID o, AudioObjectPropertySelector sel, char *out, size_t n)
+{
+	AudioObjectPropertyAddress a = {sel, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+	CFStringRef s = NULL;
+	UInt32 sz = sizeof(s);
+	snprintf(out, n, "?");
+	if (GetData(o, &a, 0, NULL, &sz, &s) == 0 && s) {
+		CFStringGetCString(s, out, (CFIndex)n, kCFStringEncodingUTF8);
+		CFRelease(s);
+	}
+}
+
+static UInt32
+u32(AudioObjectID o, AudioObjectPropertySelector sel)
+{
+	AudioObjectPropertyAddress a = {sel, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+	UInt32 v = 0, sz = sizeof(v);
+	return GetData(o, &a, 0, NULL, &sz, &v) == 0 ? v : 0xffffffffu;
+}
+
+static UInt32
+nstreams(AudioObjectID o, AudioObjectPropertyScope scope)
+{
+	AudioObjectPropertyAddress a = {kAudioDevicePropertyStreams, scope, kAudioObjectPropertyElementMain};
+	UInt32 sz = 0;
+	return GetSize(o, &a, 0, NULL, &sz) == 0 ? sz / sizeof(AudioObjectID) : 0;
+}
+
+static int
+list(void)
+{
+	void *h = dlopen("/System/Library/Frameworks/CoreAudio.framework/CoreAudio", RTLD_NOW);
+	if (h) {
+		GetSize = (GetSizeFn)dlsym(h, "AudioObjectGetPropertyDataSize");
+		GetData = (GetDataFn)dlsym(h, "AudioObjectGetPropertyData");
+	}
+	if (!GetSize || !GetData) {
+		printf("no HAL client API: %s\n", dlerror());
+		return 1;
+	}
+	AudioObjectPropertyAddress a = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal,
+		kAudioObjectPropertyElementMain};
+	UInt32 sz = 0;
+	OSStatus r = GetSize(kAudioObjectSystemObject, &a, 0, NULL, &sz);
+	printf("devices: size %u -> %d\n", sz, (int)r);
+	if (r || !sz) {
+		return 1;
+	}
+	AudioObjectID *ids = calloc(1, sz);
+	if (!ids || GetData(kAudioObjectSystemObject, &a, 0, NULL, &sz, ids)) {
+		return 1;
+	}
+	for (UInt32 i = 0; i < sz / sizeof(AudioObjectID); i++) {
+		char name[128], uid[160];
+		cfstr(ids[i], kAudioObjectPropertyName, name, sizeof(name));
+		cfstr(ids[i], kAudioDevicePropertyDeviceUID, uid, sizeof(uid));
+		UInt32 t = u32(ids[i], kAudioDevicePropertyTransportType);
+		char tc[5] = {(char)(t >> 24), (char)(t >> 16), (char)(t >> 8), (char)t, 0};
+		printf("  %u  %-28s uid %-40s transport '%s' out %u in %u\n", ids[i], name, uid, tc,
+		    nstreams(ids[i], kAudioObjectPropertyScopeOutput), nstreams(ids[i], kAudioObjectPropertyScopeInput));
+	}
+	return 0;
+}
+
+static int
+sine(int ms, int hz)
+{
+	int fd = open("/dev/vibpcm", O_WRONLY);
+	if (fd < 0) {
+		perror("/dev/vibpcm");
+		return 1;
+	}
+	int n = ms * 24;
+	int8_t *b = malloc((size_t)n);
+	if (!b) {
+		return 1;
+	}
+	for (int i = 0; i < n; i++) {
+		b[i] = (int8_t)lrint(127.0 * sin(2.0 * M_PI * hz * i / 24000.0));
+	}
+	ssize_t w = write(fd, b, (size_t)n);
+	printf("wrote %zd of %d samples (%d Hz)\n", w, n, hz);
+	close(fd);
+	return w == n ? 0 : 1;
+}
+
+int
+main(int argc, char **argv)
+{
+	if (argc >= 2 && !strcmp(argv[1], "list")) {
+		return list();
+	}
+	if (argc >= 3 && !strcmp(argv[1], "sine")) {
+		return sine(atoi(argv[2]), argc >= 4 ? atoi(argv[3]) : 205);
+	}
+	fprintf(stderr, "usage: haltest list | haltest sine MS [HZ]\n");
+	return 2;
+}
