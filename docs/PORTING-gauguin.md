@@ -370,3 +370,9 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      `str w, [x], #4` (ISV=0, a hypervisor cannot emulate it): fix before writing any trapped region.
      Next test: `WLAND_SMMU_ASSUME=1` skips the SMMU and trusts the boot-time setup (UFS 0x80 and USB 0x540
      DMA already work through it).
+   - **Resets (2026-12-19):** with `WLAND_SMMU_ASSUME=1`, wifi115 hard-reset (no panic) right after
+     `ce: host memory c8000000..c80a5000`, i.e. at the first copy-engine write (0x18a4c004), after mission mode.
+     wifi116 (0116: explicit single-register ldr/str in /dev/pmem) reset earlier, after the cx/mss votes and
+     before the modem metadata alloc, a stage that had passed 3 times on 0114/0115. Stream wland's output over
+     ssh (stdout is unbuffered): the on-phone log is lost in a reset, and a chmod done just before a reset was
+     lost too. Next: wifi115 + the CE-probe wland, to tell a 0116 regression from an unrelated reset.
