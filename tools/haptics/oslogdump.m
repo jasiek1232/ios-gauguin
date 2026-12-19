@@ -13,9 +13,7 @@
 #include <string.h>
 #include <unistd.h>
 
-@interface OSLogStore (Private)
-+ (instancetype)localStoreAndReturnError:(NSError **)error;
-@end
+#include <objc/message.h>
 
 int
 main(int argc, char **argv)
@@ -38,8 +36,9 @@ main(int argc, char **argv)
 		}
 		NSError *err = nil;
 		OSLogStore *store = nil;
-		if ([OSLogStore respondsToSelector:@selector(localStoreAndReturnError:)]) {
-			store = [OSLogStore localStoreAndReturnError:&err];
+		SEL local = NSSelectorFromString(@"localStoreAndReturnError:");	/* marked macOS-only in the SDK */
+		if ([OSLogStore respondsToSelector:local]) {
+			store = ((OSLogStore * (*)(id, SEL, NSError **))objc_msgSend)([OSLogStore class], local, &err);
 			if (!store) {
 				fprintf(stderr, "localStore: %s\n", err.description.UTF8String);
 			}
