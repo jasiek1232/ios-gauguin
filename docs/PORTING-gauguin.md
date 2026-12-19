@@ -453,3 +453,19 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
    - **Wi-Fi at boot works (2026-12-19, fifth wifi117 boot):** nobody started wland; launchd ran
      `wland auto` (pid 71) at boot, SMMU stream set, modem up, WLFW mission mode, en0, joined ~34 s after
      wland started, iOS DHCP on en0, nettest HTTPS 200. 0 UFS timeouts.
+
+### Vibration (2026-12-19)
+   - **Hardware:** Awinic AW8624 LRA driver at I2C 0x5a on QUPv3 wrap1 SE4 (qupv3_se10_i2c, 0x990000; gpio4/5
+     qup14 func 1, pull-up; 400 kHz), reset gpio49, IRQ gpio53 (unused). The DT's pm7250b LDO vibrator is not
+     the motor. flame has no vibration work.
+   - **xnu 0118 (bsd/dev/gauguin_haptic.c, boot-arg sweetvib=1):** GCC votes for wrap1 + S4 (DFS level 0 =
+     XO), GENI I2C in polled FIFO mode (SE10 firmware is I2C with a FIFO; the DT's "qcom,shared" did not
+     block it), AW8624 reset + ID 0x24 + Xiaomi's init, then CONT mode (resonance tracking, no waveform RAM,
+     no vendor firmware) with the DT's f0 205.0 Hz, drive levels 0x6a/0x9b. `/dev/vib`: write milliseconds
+     (1..3000). sweetvibtest=N buzzes once 20 s after start.
+   - First boot panicked (data abort at TLMM+0x31004): the TLMM mapping (0x17000, from touch) did not reach
+     gpio49; now 0x32000.
+   - **Works (vib118b):** the user felt the boot buzz; `echo 200 > /dev/vib` and `echo 600 > /dev/vib`:
+     GLB_STATE 0x6 (CONT) while on, SYSST 0x10, motor stopped ~22 ms after GO off.
+   - iOS's own haptics are rendered as audio to a Taptic Engine output (AudioToolbox system sound renderer,
+     AppleHapticsSupport / AppleSPUHapticsAudioDriver in the cache), so wiring iOS to /dev/vib is audio work.
