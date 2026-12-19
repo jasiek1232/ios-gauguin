@@ -170,3 +170,15 @@ Next: find what puts a device into the HAL's `dev#` list on iOS (the VirtualAudi
 that marks a plug-in device as virtual), so the endpoint manager finds `VirtualAudioDevice_Default`.
 Fallback if that stays closed: implement the VAD-side properties MediaExperience reads
 (`kVirtualAudioDevicePropertyType` and the port properties) on the plug-in devices.
+
+**Found the VirtualAudio layer (same day):** it is `/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin`
+(CoreAudio's `HALS_PDPlugIn` loads `.plugin`/`.pdev` from there). On this root image it sits in
+`/Library/Audio/Plug-Ins/HAL.disabled/`: `tools/sweet-root-tweaks.py` (`audio()`) moved it out during
+the sweet bring-up, because mediaserverd crash-looped inside it (ApplyBeamFormerPreference, from
+`vaemVADSerializationListener`) when no default VAD existed. Without it, no VADs exist, the HAL device
+list is empty, the endpoint manager times out, and the haptic engine cannot get its default output.
+The plugin builds VADs ("VAD_Actuator", "VirtualAudioDevice_Actuator", ...) from source/destination
+physical devices and port types, with device classes `Device_Actuator_Aspen`, `Device_Codec_Aspen`,
+`Device_AOP_Aspen` (and asserts such as "Found no speaker device"); how it recognises a physical
+device as the actuator or the speaker is not worked out yet. Next step needs the user's OK: move it back
+into `HAL/` (reversible over SSH) and read what it logs about the two plug-in devices.
