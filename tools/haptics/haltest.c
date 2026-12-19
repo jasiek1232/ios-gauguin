@@ -235,6 +235,30 @@ aufmt(void)
 		}
 	}
 	AudioComponentInstanceDispose(u);
+	/* The haptic server's order: two output buses, bus 0 audio 2 ch 48 kHz, bus 1 haptic 1 ch. */
+	double hz[] = { 44100, 48000 };
+	for (int r = 0; r < 2; r++) {
+		u = NULL;
+		if (AudioComponentInstanceNew(c, &u) || !u) {
+			return 1;
+		}
+		UInt32 two = 2;
+		OSStatus ec = AudioUnitSetProperty(u, kAudioUnitProperty_ElementCount, kAudioUnitScope_Output, 0, &two, sizeof two);
+		AudioStreamBasicDescription f = { 0 };
+		f.mFormatID = kAudioFormatLinearPCM;
+		f.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved | kAudioFormatFlagsNativeEndian;
+		f.mBytesPerPacket = f.mBytesPerFrame = 4;
+		f.mFramesPerPacket = 1;
+		f.mBitsPerChannel = 32;
+		f.mSampleRate = 48000;
+		f.mChannelsPerFrame = 2;
+		OSStatus e0 = AudioUnitSetProperty(u, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &f, sizeof f);
+		f.mSampleRate = hz[r];
+		f.mChannelsPerFrame = 1;
+		OSStatus e1 = AudioUnitSetProperty(u, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &f, sizeof f);
+		printf("2 buses (count err %d): bus0 2ch 48000 -> %d, bus1 1ch %.0f -> %d\n", (int)ec, (int)e0, hz[r], (int)e1);
+		AudioComponentInstanceDispose(u);
+	}
 	return 0;
 }
 
