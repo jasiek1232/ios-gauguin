@@ -465,7 +465,7 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      (1..3000). sweetvibtest=N buzzes once 20 s after start.
    - First boot panicked (data abort at TLMM+0x31004): the TLMM mapping (0x17000, from touch) did not reach
      gpio49; now 0x32000.
-   - **Works (vib118b):** the user felt the boot buzz; `echo 200 > /dev/vib` and `echo 600 > /dev/vib`:
+   - **Works (vib118b):** the user felt the boot buzz and both test buzzes; `echo 200 > /dev/vib` and `echo 600 > /dev/vib`:
      GLB_STATE 0x6 (CONT) while on, SYSST 0x10, motor stopped ~22 ms after GO off.
    - iOS's own haptics are rendered as audio to a Taptic Engine output (AudioToolbox system sound renderer,
      AppleHapticsSupport / AppleSPUHapticsAudioDriver in the cache), so wiring iOS to /dev/vib is audio work.
