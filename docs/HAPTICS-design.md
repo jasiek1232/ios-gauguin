@@ -121,3 +121,52 @@ Stage 1 and stage 2 are independent; doing both before one test boot fits the ba
   `haltest list` sees no devices from a root shell (the HAL client loads plug-ins in-process there).
 - Next: find which PD plug-in VirtualAudio is, where it is loaded from, and what makes a physical device
   its Actuator (likely a port/data-source object on the device rather than its name).
+
+## Results: haptic server bring-up without a reboot (still on rtp120)
+
+Tools added: `oslogdump` (reads the unified log on the phone through LoggingSupport's
+`OSLogEventStore`; `-p PROCESS -g TEXT -s SECONDS`), `haltest au` (lists AudioUnit components),
+`haltest mg KEY...` (MobileGestalt answers), `haltest-ent` (haltest with
+`com.apple.coreaudio.register-internal-aus`), and a self-check thread in the plug-in that logs,
+20 s after load and from inside mediaserverd, what the haptic code would find.
+
+What the unified log and the dyld cache show:
+
+1. A Ringtone → Haptics tap goes through Core Haptics to `AVHapticServer` in mediaserverd. That server
+   never comes up: at every mediaserverd start, `HapticServerManager: Initialize` →
+   `ServerManager: Failed to allocate HapticSynth (exception)` → `AVHapticServer init: Caught exception
+   '-1' -- server bailing out`, and each tap then times out (`AVHapticClient ... Code=-4810`).
+2. **AudioToolbox looks the haptic device up by UID.** `AQHapticOutputNode` and `SynthOutput(haptic)`
+   ask the HAL for `VirtualAudioDevice_Actuator` (`duid`, then 'livn'). The plug-in device now uses that
+   UID (commit d69f89a), and inside mediaserverd `duid` resolves it (device 51, alive).
+3. **The HapticSynth AudioUnit is fine.** `aumu/hsyn/appl` (`AUHapticSynth`, libEmbeddedSystemAUs,
+   registered by AudioToolboxCore's `RegisterAudioUnits_Instruments`) carries the private flag 0x8000; a
+   plain process cannot see it, `haltest-ent` and mediaserverd can, and `AudioComponentInstanceNew`
+   returns 0 in both.
+4. **The real throw:** `SynthOutput.cpp:53 about to throw -1: Failed to default output Node`. HapticSynth's
+   RunMode comes from two MobileGestalt answers: A = `gqDnklGQnpv5ilgh5uHckw` (true here), B =
+   `DeviceClassNumber` is 1 or 6 (1 here) or feature flag `CoreAudioServices/audio_only_haptic_server`.
+   A and B → RunMode 3 (haptic and audio outputs); A only → 1 (haptic only); not A → 2 (audio only).
+   On an iPhone the audio SynthOutput is always built, and it needs the **default output node**.
+5. The default output node is AQME's "Default" IO (node kind 0), which comes from MediaExperience's
+   virtual-audio endpoint manager. That manager waits 9 s on `vadInitializationCompleteSemaphore` and
+   gives up ("No Audio Device Available. This is a serious error.") at every start. It is signalled
+   from `vaemAudioDevicesChanged` once the HAL device list (`dev#`) contains a device and `duid`
+   finds `VirtualAudioDevice_Default`.
+6. A second plug-in device, `Speaker (silent)` with UID `VirtualAudioDevice_Default`, is installed:
+   `duid` finds it (device 55, alive) but the error is unchanged, because **the HAL device list is
+   empty** in every process (mediaserverd, `haltest list`). AudioServerPlugIn devices are "physical"
+   devices on iOS (CoreAudio has `kAudioHardwarePropertyPhysicalDeviceForUID`); only the VirtualAudio
+   layer's devices are listed. The VirtualAudio builder itself is not found yet: no `.pdev` on the phone
+   or in the 20H392 root image, and no cache image with its strings so far (`HALS_PDPlugIn` loads
+   `.pdev`/`.plugin` from `/Library/Audio/Plug-Ins/HAL`).
+
+Phone state after this: `/System/Library/Audio/Plug-Ins/HAL/SweetHaptics.driver` is the two-device
+build; earlier builds are in `/var/local/SweetHaptics.driver.v1` (UID "Actuator"),
+`.v2` (UID VirtualAudioDevice_Actuator) and `.v3` (with the self-check, one device).
+`/usr/local/bin/oslogdump`, `haltest`, `haltest-ent` added. mediaserverd was restarted several times.
+
+Next: find what puts a device into the HAL's `dev#` list on iOS (the VirtualAudio layer, or a property
+that marks a plug-in device as virtual), so the endpoint manager finds `VirtualAudioDevice_Default`.
+Fallback if that stays closed: implement the VAD-side properties MediaExperience reads
+(`kVirtualAudioDevicePropertyType` and the port properties) on the plug-in devices.
