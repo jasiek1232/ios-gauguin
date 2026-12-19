@@ -482,3 +482,9 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
        (sample streaming) mode is the practical route.
      - Not yet known: how the routing layer picks the haptic output device/stream. Next experiment: ADT node
        `vibrator` + `sweetiolog=mediaserverd` (patch 0049 IOKit trace) to see what mediaserverd looks up.
+   - **Trace boot (vibadt, 2026-12-19):** with /arm-io/vibrator in the ADT, mediaserverd's MobileGestalt finds
+     it (`IONameMatch vibrator -> IOPlatformDevice`); it also reads `IODeviceTree:/product/audio` (absent) and
+     waits for `IOAudio2Device`, `AppleAOPAudioController` and DriverKit audio (IOUserAudioDriverUserClient).
+     The boot then hit the UFS freeze (25 timeouts) about a minute after `wland auto` started the modem:
+     3 of the 6 boots that started the modem froze this way (cause unknown; XNU's RAM is in the high bank, so
+     rmtfs/pool memory is not shared with it). Next trace boot uses `sweetwifi=0`.
