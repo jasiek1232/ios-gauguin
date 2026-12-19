@@ -395,3 +395,9 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      SMR5 (S1 bypass, as ABL's banks). Then `wland up`: CE DMA works, HTC READY, HTT/WMI services, WMI READY
      (fw MAC 02:50:49:58:45:4c), 3 passive scans ran, phone stayed up. HTT sends failed (my a5a5 index
      pattern made CE4 look full), 0 frames heard. 0116's earlier freeze in the modem stage did not recur.
+   - **Step 1 done: Wi-Fi scans (wifi116 + wland e1d99e56, 2026-12-19).** Sequence: `wland smmu` (WLAN
+     0x20/0x1 -> CB4 via SMR5), then `wland up 150`: modem, WLFW mission mode, CE/HTC/WMI ready, HTT
+     version conf + rx ring cfg ok, 3 passive scans on 37 channels: 44 / 51 / 56 networks, 154 frames heard.
+     No resets in 150 s. Needs kernel 0116 (plain MMIO loads/stores in /dev/pmem). Network names are not
+     recorded here (neighbours'). Next: join (the user writes /var/local/wlan.conf, ssid=/psk=, on the
+     phone only), then ipnet/DHCP, then Settings integration (flame 0123/0124 + ADT wlan node).
