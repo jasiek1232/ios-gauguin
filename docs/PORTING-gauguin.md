@@ -450,3 +450,6 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      launchd.plist.pre-wland; the kernel's launchd_unsecure_cache=1 skips the .sig). `wland auto` = flame's
      boot mode: once per boot, jetsam limit 2048 MB, log /var/local/wland.log (+ .prev), off with
      /var/local/wland.off or sweetwifi=0. Only with the wifi117 ADT. Not yet tested by a reboot.
+   - **Wi-Fi at boot works (2026-12-19, fifth wifi117 boot):** nobody started wland; launchd ran
+     `wland auto` (pid 71) at boot, SMMU stream set, modem up, WLFW mission mode, en0, joined ~34 s after
+     wland started, iOS DHCP on en0, nettest HTTPS 200. 0 UFS timeouts.
