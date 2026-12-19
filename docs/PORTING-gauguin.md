@@ -435,3 +435,9 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      logged before it; backboardd then crashed on a failed read (spinner stops). UFS timeouts per boot log:
      0 in all 12 Wi-Fi boots on 0114-0116 and in the first 0117 boot; 79 and 69 in the two 0117 boots after
      configd got its Wi-Fi service. Next: boot 0117 with Wi-Fi off for 5 min (configd change in place).
+   - **Fourth wifi117 boot (2026-12-19): iOS's own Wi-Fi works.** Wi-Fi off for 5.5 min first: 0 UFS
+     timeouts (configd's change alone is fine). Then `wland smmu; wland up 1200` streamed over ssh: bridge,
+     HELLO, en0, join via wlan.conf, and configd's own Wi-Fi service (72E673F2-...) ran DHCP on en0:
+     PrimaryInterface en0, 192.168.11.177/24, router + DNS from the AP, search domain home.local. nettest over
+     it: DNS 44 ms, TCP 54 ms, HTTPS 200. 0 UFS timeouts at that point, so the two frozen boots are not
+     explained yet (both froze ~1 min after the modem start). wifid used 13.8 s CPU in 5 idle minutes.
