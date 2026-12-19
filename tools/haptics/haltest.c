@@ -12,7 +12,7 @@
 #define API_AVAILABLE(...)
 #undef API_DEPRECATED
 #define API_DEPRECATED(...)
-#include <CoreAudio/AudioHardwareBase.h>
+#include <CoreAudio/AudioHardware.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 #include <fcntl.h>
