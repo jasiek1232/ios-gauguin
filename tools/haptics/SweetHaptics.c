@@ -38,7 +38,7 @@
 #define kRate		48000.0
 #define kZeroPeriod	4800u		/* frames between zero time stamps (100 ms) */
 #define kDevName	"Actuator"
-#define kDevUID		"Actuator"
+#define kDevUID		"VirtualAudioDevice_Actuator"	/* looked up by AQHapticOutputNode (kAudioHardwarePropertyDeviceForUID) */
 #define kModelUID	"SweetHaptics"
 #define kManufacturer	"Sweet"
 
