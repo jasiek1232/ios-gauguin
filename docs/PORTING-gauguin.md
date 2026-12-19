@@ -425,3 +425,8 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      preferences.plist.pre-wifi, configd restarted -> new 810-byte default preferences with a Wi-Fi service
      for en0 (NetworkInterfaces.plist already named en0 "Wi-Fi"). DHCP on en0 not yet seen: wland was tied
      to the ssh session and stopped with it; the next boot tests it. Run wland detached (nohup/launchd).
+   - **wifi117 second boot: storage froze (2026-12-19).** UFS write/read commands (0x2a/0x28) time out
+     (54 times) starting during wland's modem/WLFW stage, before en0; ssh then hangs, ping still answers. This
+     boot differed from the good one in two ways: wland ran detached with WLAND_VERBOSE=1 writing its log to
+     /var/local/wl.log on UFS (before: streamed over ssh), and configd had its new Wi-Fi service (which only
+     acts once en0 exists). Cause not known. Next boot: stream wland over ssh again, not verbose, no log file.
