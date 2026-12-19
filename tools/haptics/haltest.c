@@ -2,6 +2,8 @@
  * haltest: check the haptics path on gauguin.
  *   haltest list        list the audio devices the HAL client sees (name, UID, transport, streams)
  *   haltest sine MS HZ  write a sine to /dev/vibpcm from user space (signed 8-bit, 24 kHz)
+ *   haltest au [TYPE]   list registered AudioUnit components (all, or one four-letter type),
+ *                       then try to open the HapticSynth unit (aumu/hsyn/appl)
  * The HAL calls are looked up with dlsym, since iOS has no public AudioObject API.
  */
 #include <TargetConditionals.h>
@@ -13,6 +15,7 @@
 #undef API_DEPRECATED
 #define API_DEPRECATED(...)
 #include <CoreAudio/AudioHardware.h>
+#include <AudioToolbox/AudioComponent.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -114,6 +117,54 @@ sine(int ms, int hz)
 	return w == n ? 0 : 1;
 }
 
+static void
+fcc(char out[5], OSType v)
+{
+	for (int i = 0; i < 4; i++) {
+		char c = (char)((v >> (24 - 8 * i)) & 0xff);
+		out[i] = (c >= 32 && c < 127) ? c : '?';
+	}
+	out[4] = 0;
+}
+
+static int
+au(const char *type)
+{
+	AudioComponentDescription want = { 0 };
+	if (type && strlen(type) == 4) {
+		want.componentType = ((OSType)type[0] << 24) | ((OSType)type[1] << 16) | ((OSType)type[2] << 8) | (OSType)type[3];
+	}
+	printf("%u components match\n", (unsigned)AudioComponentCount(&want));
+	AudioComponent c = NULL;
+	while ((c = AudioComponentFindNext(c, &want)) != NULL) {
+		AudioComponentDescription d;
+		CFStringRef name = NULL;
+		char t[5], st[5], m[5], buf[160] = "";
+		AudioComponentGetDescription(c, &d);
+		AudioComponentCopyName(c, &name);
+		if (name) {
+			CFStringGetCString(name, buf, sizeof buf, kCFStringEncodingUTF8);
+			CFRelease(name);
+		}
+		fcc(t, d.componentType);
+		fcc(st, d.componentSubType);
+		fcc(m, d.componentManufacturer);
+		printf("  %s/%s/%s flags 0x%x  %s\n", t, st, m, (unsigned)d.componentFlags, buf);
+	}
+	AudioComponentDescription hs = { 'aumu', 'hsyn', 'appl', 0, 0 };
+	c = AudioComponentFindNext(NULL, &hs);
+	printf("HapticSynth aumu/hsyn/appl: %s\n", c ? "found" : "NOT registered");
+	if (c) {
+		AudioComponentInstance inst = NULL;
+		OSStatus e = AudioComponentInstanceNew(c, &inst);
+		printf("  AudioComponentInstanceNew -> %d\n", (int)e);
+		if (inst) {
+			AudioComponentInstanceDispose(inst);
+		}
+	}
+	return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -123,6 +174,9 @@ main(int argc, char **argv)
 	if (argc >= 3 && !strcmp(argv[1], "sine")) {
 		return sine(atoi(argv[2]), argc >= 4 ? atoi(argv[3]) : 205);
 	}
-	fprintf(stderr, "usage: haltest list | haltest sine MS [HZ]\n");
+	if (argc >= 2 && !strcmp(argv[1], "au")) {
+		return au(argc >= 3 ? argv[2] : NULL);
+	}
+	fprintf(stderr, "usage: haltest list | haltest sine MS [HZ] | haltest au [TYPE]\n");
 	return 2;
 }

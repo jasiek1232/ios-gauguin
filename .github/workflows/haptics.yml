@@ -38,7 +38,7 @@ jobs:
           cp tools/haptics/Info.plist "$B/Info.plist"
           plutil -lint "$B/Info.plist"
           codesign -f -s - "$B"
-          "$CC" $FLAGS -framework CoreFoundation -o out/haltest tools/haptics/haltest.c 2>&1 | tee -a out/build.log
+          "$CC" $FLAGS -framework CoreFoundation -framework AudioToolbox -o out/haltest tools/haptics/haltest.c 2>&1 | tee -a out/build.log
           codesign -f -s - out/haltest
           "$CC" $FLAGS -fobjc-arc -framework Foundation -framework OSLog -o out/oslogdump tools/haptics/oslogdump.m 2>&1 | tee -a out/build.log
           codesign -f -s - --entitlements tools/haptics/oslogdump-ents.plist out/oslogdump
