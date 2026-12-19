@@ -182,3 +182,27 @@ physical devices and port types, with device classes `Device_Actuator_Aspen`, `D
 `Device_AOP_Aspen` (and asserts such as "Found no speaker device"); how it recognises a physical
 device as the actuator or the speaker is not worked out yet. Next step needs the user's OK: move it back
 into `HAL/` (reversible over SSH) and read what it logs about the two plug-in devices.
+
+**VirtualAudio re-enabled, haptic engine starts (same day, still no reboot).** With the user's OK,
+`VirtualAudio.plugin` was moved back from `HAL.disabled/` to `/Library/Audio/Plug-Ins/HAL/` and
+mediaserverd restarted. It did not crash-loop this time: the default VAD ('vdef') now exists (on the
+HAL's Null_Device), so the endpoint manager stops waiting. What else was needed:
+
+1. VirtualAudio's DeviceListener reads the HAL's `rdv#` list (the physical devices; `dev#` lists only
+   VADs). Its DeviceFactory picks the device class by physical UID: "Codec", "Speaker", "Actuator",
+   "Voice", "AOP Audio-1", ... A `VirtualAudioDevice_*` UID is skipped (that is a VAD UID).
+2. So the plug-in's motor device now has UID `Actuator` (the speaker stand-in: `SweetHaptics_Silent`).
+   VirtualAudio then adopts it: port type `pact`, DSP chain `d22_actuator_general`, and the
+   `VirtualAudioDevice_Actuator` VAD ('vzzz') is built on it. The haptic engine looks up that VAD.
+3. Before the rename, the 'vzzz' VAD sat on the null device at 44.1 kHz and HapticSynth threw -10868
+   ("couldn't set bus format") for its haptic bus. With the actuator adopted the bus is 48 kHz and
+   "Initializing Haptic 2.0 Engine" completes; XPC clients connect, and the plug-in sees StartIO and
+   WriteMix on the actuator.
+
+Side note: overwriting a signed binary in place (`cat > file`) left iOS using the old signature
+(entitlements ignored); `rm` first, then copy, fixed it.
+
+Phone state: `/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin` restored (as on stock iOS);
+SweetHaptics with UIDs Actuator / SweetHaptics_Silent; previous build in
+`/var/local/SweetHaptics.driver.v4`. `tools/sweet-root-tweaks.py` still disables VirtualAudio for
+new root images; that should change for gauguin once haptics are confirmed.
