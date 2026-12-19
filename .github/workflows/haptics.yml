@@ -40,10 +40,12 @@ jobs:
           codesign -f -s - "$B"
           "$CC" $FLAGS -framework CoreFoundation -framework AudioToolbox -o out/haltest tools/haptics/haltest.c 2>&1 | tee -a out/build.log
           codesign -f -s - out/haltest
+          cp out/haltest out/haltest-ent
+          codesign -f -s - --entitlements tools/haptics/haltest-ents.plist out/haltest-ent
           "$CC" $FLAGS -fobjc-arc -framework Foundation -framework OSLog -o out/oslogdump tools/haptics/oslogdump.m 2>&1 | tee -a out/build.log
           codesign -f -s - --entitlements tools/haptics/oslogdump-ents.plist out/oslogdump
           nm -gU "$B/SweetHaptics" | grep SweetHaptics_Create
-          cd out && find SweetHaptics.driver haltest oslogdump -type f | sort | xargs shasum -a 256 > SHA256SUMS && cat SHA256SUMS
+          cd out && find SweetHaptics.driver haltest haltest-ent oslogdump -type f | sort | xargs shasum -a 256 > SHA256SUMS && cat SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
