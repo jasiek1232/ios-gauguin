@@ -1,6 +1,6 @@
 /*
  * haltest: check the haptics path on gauguin.
- *   haltest list        list the audio devices the HAL client sees (name, UID, transport, streams)
+ *   haltest list [SEL]         list the audio devices the HAL client sees (name, UID, transport, streams)
  *   haltest sine MS HZ  write a sine to /dev/vibpcm from user space (signed 8-bit, 24 kHz)
  *   haltest au [TYPE]   list registered AudioUnit components (all, or one four-letter type),
  *                       then try to open the HapticSynth unit (aumu/hsyn/appl)
@@ -63,7 +63,7 @@ nstreams(AudioObjectID o, AudioObjectPropertyScope scope)
 }
 
 static int
-list(void)
+list(AudioObjectPropertySelector sel)
 {
 	void *h = dlopen("/System/Library/Frameworks/CoreAudio.framework/CoreAudio", RTLD_NOW);
 	if (h) {
@@ -74,11 +74,10 @@ list(void)
 		printf("no HAL client API: %s\n", dlerror());
 		return 1;
 	}
-	AudioObjectPropertyAddress a = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal,
-		kAudioObjectPropertyElementMain};
+	AudioObjectPropertyAddress a = {sel, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
 	UInt32 sz = 0;
 	OSStatus r = GetSize(kAudioObjectSystemObject, &a, 0, NULL, &sz);
-	printf("devices: size %u -> %d\n", sz, (int)r);
+	printf("'%c%c%c%c': size %u -> %d\n", (char)(sel >> 24), (char)(sel >> 16), (char)(sel >> 8), (char)sel, sz, (int)r);
 	if (r || !sz) {
 		return 1;
 	}
@@ -266,7 +265,12 @@ int
 main(int argc, char **argv)
 {
 	if (argc >= 2 && !strcmp(argv[1], "list")) {
-		return list();
+		AudioObjectPropertySelector sel = kAudioHardwarePropertyDevices;
+		if (argc >= 3 && strlen(argv[2]) == 4) {
+			sel = (AudioObjectPropertySelector)((unsigned char)argv[2][0] << 24 | (unsigned char)argv[2][1] << 16 |
+			    (unsigned char)argv[2][2] << 8 | (unsigned char)argv[2][3]);
+		}
+		return list(sel);
 	}
 	if (argc >= 3 && !strcmp(argv[1], "sine")) {
 		return sine(atoi(argv[2]), argc >= 4 ? atoi(argv[3]) : 205);

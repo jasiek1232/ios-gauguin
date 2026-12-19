@@ -247,8 +247,9 @@ sh_diag(void *arg)
 	    (OSStatus (*)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *, void *))dlsym(RTLD_DEFAULT, "AudioObjectGetPropertyData");
 	OSStatus (*gs)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *) =
 	    (OSStatus (*)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *))dlsym(RTLD_DEFAULT, "AudioObjectGetPropertyDataSize");
-	if (gd && gs) {
-		AudioObjectPropertyAddress da = { 'dev#', 'glob', 0 };
+	const AudioObjectPropertySelector lists[] = { 'dev#', 'rdv#' };
+	for (int li = 0; gd && gs && li < 2; li++) {
+		AudioObjectPropertyAddress da = { lists[li], 'glob', 0 };
 		UInt32 sz = 0;
 		OSStatus e = gs(1, &da, 0, NULL, &sz);
 		AudioObjectID devs[32];
@@ -260,7 +261,7 @@ sh_diag(void *arg)
 			e = gd(1, &da, 0, NULL, &sz, devs);
 			n = e ? 0 : sz / sizeof(AudioObjectID);
 		}
-		vlog("diag: HAL dev# -> err %d, %u devices", (int)e, (unsigned)n);
+		vlog("diag: HAL %s -> err %d, %u devices", li ? "rdv#" : "dev#", (int)e, (unsigned)n);
 		for (UInt32 i = 0; i < n; i++) {
 			AudioObjectPropertyAddress ua = { 'uid ', 'glob', 0 };
 			CFStringRef u = NULL;
