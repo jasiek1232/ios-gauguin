@@ -5,6 +5,7 @@
  *   haltest au [TYPE]   list registered AudioUnit components (all, or one four-letter type),
  *                       then try to open the HapticSynth unit (aumu/hsyn/appl)
  *   haltest mg KEY...   print MobileGestalt answers (plain or obfuscated key names)
+ *   haltest aufmt       open HapticSynth and try output bus formats (needs haltest-ent)
  * The HAL calls are looked up with dlsym, since iOS has no public AudioObject API.
  */
 #include <TargetConditionals.h>
@@ -17,6 +18,7 @@
 #define API_DEPRECATED(...)
 #include <CoreAudio/AudioHardware.h>
 #include <AudioToolbox/AudioComponent.h>
+#include <AudioToolbox/AudioUnitProperties.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -191,6 +193,51 @@ mg(int n, char **keys)
 	return 0;
 }
 
+static int
+aufmt(void)
+{
+	AudioComponentDescription hs = { 'aumu', 'hsyn', 'appl', 0, 0 };
+	AudioComponent c = AudioComponentFindNext(NULL, &hs);
+	if (!c) {
+		printf("HapticSynth not visible\n");
+		return 1;
+	}
+	AudioComponentInstance u = NULL;
+	OSStatus e = AudioComponentInstanceNew(c, &u);
+	if (e || !u) {
+		printf("InstanceNew -> %d\n", (int)e);
+		return 1;
+	}
+	UInt32 n = 0, sz = sizeof n;
+	e = AudioUnitGetProperty(u, kAudioUnitProperty_ElementCount, kAudioUnitScope_Output, 0, &n, &sz);
+	printf("output elements: %u (err %d)\n", (unsigned)n, (int)e);
+	for (UInt32 bus = 0; bus < (n ? n : 3); bus++) {
+		AudioStreamBasicDescription cur = { 0 };
+		sz = sizeof cur;
+		e = AudioUnitGetProperty(u, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, bus, &cur, &sz);
+		printf("bus %u current: err %d, %.0f Hz, %u ch, flags 0x%x, %u bytes/frame\n", (unsigned)bus, (int)e,
+		    cur.mSampleRate, (unsigned)cur.mChannelsPerFrame, (unsigned)cur.mFormatFlags, (unsigned)cur.mBytesPerFrame);
+		double rates[] = { 44100, 48000, 24000 };
+		for (int r = 0; r < 3; r++) {
+			for (UInt32 ch = 1; ch <= 2; ch++) {
+				AudioStreamBasicDescription f = { 0 };
+				f.mSampleRate = rates[r];
+				f.mFormatID = kAudioFormatLinearPCM;
+				f.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved | kAudioFormatFlagsNativeEndian;
+				f.mBytesPerPacket = 4;
+				f.mFramesPerPacket = 1;
+				f.mBytesPerFrame = 4;
+				f.mChannelsPerFrame = ch;
+				f.mBitsPerChannel = 32;
+				e = AudioUnitSetProperty(u, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, bus, &f, sizeof f);
+				printf("  set %.0f Hz %u ch -> %d\n", rates[r], (unsigned)ch, (int)e);
+			}
+		}
+	}
+	AudioComponentInstanceDispose(u);
+	return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -199,6 +246,9 @@ main(int argc, char **argv)
 	}
 	if (argc >= 3 && !strcmp(argv[1], "sine")) {
 		return sine(atoi(argv[2]), argc >= 4 ? atoi(argv[3]) : 205);
+	}
+	if (argc >= 2 && !strcmp(argv[1], "aufmt")) {
+		return aufmt();
 	}
 	if (argc >= 3 && !strcmp(argv[1], "mg")) {
 		return mg(argc - 2, argv + 2);
