@@ -488,3 +488,11 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      The boot then hit the UFS freeze (25 timeouts) about a minute after `wland auto` started the modem:
      3 of the 6 boots that started the modem froze this way (cause unknown; XNU's RAM is in the high bank, so
      rmtfs/pool memory is not shared with it). Next trace boot uses `sweetwifi=0`.
+   - **vibadt2 (Wi-Fi off, 0 UFS timeouts):** Settings had cached "no vibrator" in MobileGestalt's answer cache
+     (systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist); with the user's
+     OK it was moved aside (`.plist.pre-vib` next to it + /var/local/MobileGestalt.plist.pre-vib). Then Settings
+     and mediaserverd match `vibrator` live, the Ringtone screen lists vibration patterns (menu still named
+     "Sounds", not "Sounds & Haptics"), and both also look up `IODeviceTree:/product/haptics` (absent).
+     Tapping a pattern made mediaserverd do no new audio/haptic lookups: the vibe engine has no output device.
+     The trace shows paths and matches, not property reads, so what /product/haptics and /product/audio must
+     contain is still unknown.
