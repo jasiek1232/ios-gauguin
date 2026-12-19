@@ -496,3 +496,10 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      Tapping a pattern made mediaserverd do no new audio/haptic lookups: the vibe engine has no output device.
      The trace shows paths and matches, not property reads, so what /product/haptics and /product/audio must
      contain is still unknown.
+   - **prop119 (xnu 0119: trace logs property reads; ADT + empty /product/haptics and /product/audio):**
+     MobileGestalt (in mediaserverd and Settings) finds both nodes and reads only `IORegistryEntryPropertyKeys`
+     from each, i.e. it copies every property into a dictionary and checks the keys in userland, where the
+     kernel trace cannot see them. Empty nodes change nothing: the menu is still "Sounds", and a Ringtone
+     pattern tap makes no new lookups. The second MobileGestalt cache was moved aside with the user's OK
+     (`.plist.pre-haptics` + /var/local copy). Next: find the key names in libMobileGestalt / Settings code
+     (needs a disassembler on the dyld cache), or find a real iPhone's /product/haptics contents.
