@@ -12,7 +12,7 @@ index 865b8c0..15c45c2 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/gauguin_haptic.c b/bsd/dev/gauguin_haptic.c
 new file mode 100644
-index 0000000..6735d72
+index 0000000..f39867f
 --- /dev/null
 +++ b/bsd/dev/gauguin_haptic.c
 @@ -0,0 +1,530 @@
@@ -57,7 +57,7 @@ index 0000000..6735d72
 +#define GV_GCC_VOTE	0x52000u	/* wrap1: core2x 16, core 17, m_ahb 18, s_ahb 19, s4 24 */
 +#define GV_S4_RCG	0x224d8u
 +#define GV_TLMM_PA	0x0f100000u
-+#define GV_TLMM_SIZE	0x17000u
++#define GV_TLMM_SIZE	0x32000u	/* up to gpio49 (reset) */
 +#define GV_SE_PA	0x00990000u	/* qupv3_se10_i2c */
 +#define GV_SE_SIZE	0x4000u
 +#define GV_SDA		4u
