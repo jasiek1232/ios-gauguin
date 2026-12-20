@@ -866,7 +866,7 @@ static void run_idle(void)
 static int cmd_run(unsigned secs)
 {
 	uint32_t v = 0;
-	int want_root = getenv("AUDIOD_ROOTPD") != NULL, sns = 0, root = 0, toned = 0;
+	int want_root = getenv("AUDIOD_ROOTPD") != NULL, sns = 0, root = 0, aud = 0, toned = 0;
 	unsigned tone = getenv("AUDIOD_TONE") ? (unsigned)atoi(getenv("AUDIOD_TONE")) : 0;
 	smp2p_in_value("slave-kernel", &v);
 	if (v & 1) {
@@ -903,6 +903,9 @@ static int cmd_run(unsigned secs)
 		dsp_smmu_check();
 		if (!sns && frpc_channel_open())
 			sns = frpc_attach("sensors", 2) ? -1 : 1;
+		/* the audio PD (AFE, ADM, ASM live there) is created from our side, as audioadsprpcd does */
+		if (!aud && sns && frpc_channel_open())
+			aud = frpc_create_static("audiopd", 1, 0, 0) ? -1 : 1;
 		if (want_root && !root && sns && frpc_channel_open())
 			root = frpc_attach("root", 0) ? -1 : 1;
 		if (dsp_state != 0xffffffffu && (dsp_state & 1)) {
@@ -921,15 +924,16 @@ static int cmd_run(unsigned secs)
 				q6_versions();
 		}
 		/* a tone once the core is up and the sensors PD has been served for a few seconds */
-		if (tone && !toned && core > 0 && sns && adsp_link_ms() > 15000) {
+		if (tone && !toned && core > 0 && aud > 0 && adsp_link_ms() > 15000) {
 			toned = q6_tone(tone, 1000, -20) ? -1 : 1;
 		}
 	}
 	adsp_link_list();
-	printf("[%6llu] run: DSP alive after %u s (state %x), QRTR %s, audio core %s, sensors PD %s, %u reverse calls\n",
+	printf("[%6llu] run: DSP alive after %u s (state %x), QRTR %s, audio core %s, sensors PD %s, audio PD %s, "
+	       "%u reverse calls\n",
 	       (unsigned long long)adsp_link_ms(), secs, dsp_state, qrtr_adsp_up() ? "up" : "silent",
 	       core > 0 ? "ready" : core < 0 ? "NOT ready" : "not asked", sns > 0 ? "attached" : sns < 0 ? "NOT attached" : "-",
-	       frpc_calls());
+	       aud > 0 ? "created" : aud < 0 ? "NOT created" : "-", frpc_calls());
 	if (tone)
 		printf("run: tone %s\n", toned > 0 ? "played" : toned < 0 ? "FAILED" : "not tried");
 	return 0;

@@ -203,7 +203,22 @@ static struct proc {
 	uint32_t prim_in[4], prim_out[4], ret_len;
 	uint8_t *inbufs, *ret;
 	unsigned calls;
-} procs[2];
+} procs[3];	/* sensors (pd 2), audio (pd 1), root (pd 0) */
+
+static struct proc *proc_for(const char *name, uint32_t pd)
+{
+	struct proc *p = &procs[pd == 2 ? 0 : pd == 1 ? 1 : 2];
+	if (p->state)
+		return NULL;
+	p->name = name;
+	p->pd = pd;
+	p->tgid = (uint32_t)getpid() * 4 + pd;
+	if (!p->inbufs)
+		p->inbufs = malloc(INBUF_CAP);
+	if (!p->ret)
+		p->ret = malloc(OUT_CAP);
+	return p->inbufs && p->ret ? p : NULL;
+}
 
 static int next2(struct proc *p, uint32_t rctx, uint32_t result)
 {
@@ -776,44 +791,25 @@ int frpc_channel_open(void)
 	return adsp_link_is_open(CHAN);
 }
 
-/* attach to a static PD (pd 0 root, 2 sensors) and start its listener */
-int frpc_attach(const char *name, uint32_t pd)
+/* remotectl.open("adsp_default_listener") then register(), init2(), and the first next2 */
+static int listener_start(struct proc *p)
 {
-	struct proc *p = &procs[pd == 2 ? 0 : 1];
-	if (p->state)
-		return 0;
-	p->name = name;
-	p->pd = pd;
-	p->tgid = (uint32_t)getpid() * 4 + pd;
-	p->inbufs = malloc(INBUF_CAP);
-	p->ret = malloc(OUT_CAP);
-	if (!p->inbufs || !p->ret)
-		return -1;
-	uint32_t tgid = p->tgid, h = 0, ev[2] = { 0, 0 };
+	uint32_t h = 0, ev[2] = { 0, 0 };
 	char err[64];
-	struct frpc_buf a[1] = { { &tgid, 4 } };
-	int32_t e = invoke(1, p->tgid, pd, 1, SC(0, 1, 0), a, 3000);
-	printf("[%6llu] fastrpc: %s: attach (pd %u, tgid %u) -> %d\n", (unsigned long long)adsp_link_ms(), name, pd,
-	       p->tgid, e);
-	if (e) {
-		p->state = 2;
-		return -1;
-	}
-	/* remotectl.open("adsp_default_listener") then register(), init2() */
 	const char lname[] = "adsp_default_listener";
 	uint32_t pin[2] = { sizeof(lname), sizeof(err) };
 	struct frpc_buf o[4] = { { pin, 8 }, { (void *)lname, sizeof(lname) }, { ev, 8 }, { err, sizeof(err) } };
-	e = invoke(0, p->tgid, pd, 0, SC(0, 2, 2), o, 3000);
+	int32_t e = invoke(0, p->tgid, p->pd, 0, SC(0, 2, 2), o, 3000);
 	h = ev[0];
-	printf("fastrpc: %s: open adsp_default_listener -> %d, handle %#x, err %d\n", name, e, h, (int32_t)ev[1]);
+	printf("fastrpc: %s: open adsp_default_listener -> %d, handle %#x, err %d\n", p->name, e, h, (int32_t)ev[1]);
 	if (e)
 		goto fail;
-	e = invoke(0, p->tgid, pd, h, SC(0, 0, 0), NULL, 3000);
-	printf("fastrpc: %s: default listener register -> %d\n", name, e);
+	e = invoke(0, p->tgid, p->pd, h, SC(0, 0, 0), NULL, 3000);
+	printf("fastrpc: %s: default listener register -> %d\n", p->name, e);
 	if (e)
 		goto fail;
-	e = invoke(0, p->tgid, pd, 3, SC(3, 0, 0), NULL, 3000);
-	printf("fastrpc: %s: listener init2 -> %d\n", name, e);
+	e = invoke(0, p->tgid, p->pd, 3, SC(3, 0, 0), NULL, 3000);
+	printf("fastrpc: %s: listener init2 -> %d\n", p->name, e);
 	if (e)
 		goto fail;
 	p->ret_len = 0;
@@ -823,9 +819,50 @@ fail:
 	return -1;
 }
 
+/* attach to a static PD (pd 0 root, 2 sensors) and start its listener */
+int frpc_attach(const char *name, uint32_t pd)
+{
+	struct proc *p = proc_for(name, pd);
+	if (!p)
+		return procs[pd == 2 ? 0 : pd == 1 ? 1 : 2].state == 1 ? 0 : -1;
+	uint32_t tgid = p->tgid;
+	struct frpc_buf a[1] = { { &tgid, 4 } };
+	int32_t e = invoke(1, p->tgid, pd, 1, SC(0, 1, 0), a, 3000);
+	printf("[%6llu] fastrpc: %s: attach (pd %u, tgid %u) -> %d\n", (unsigned long long)adsp_link_ms(), name, pd,
+	       p->tgid, e);
+	if (e) {
+		p->state = 2;
+		return -1;
+	}
+	return listener_start(p);
+}
+
+/*
+ * Create a static PD by name ("audiopd": pd 1), as adsprpc's INIT_CREATE_STATIC: handle 1 (process
+ * group), method 8, in {pgid, name length, pages}, the name, one page {addr, size} (the remote heap;
+ * none here: heap_len 0), from the kernel. Then its listener, like an attached PD's.
+ */
+int frpc_create_static(const char *name, uint32_t pd, uint64_t heap_pa, uint32_t heap_len)
+{
+	struct proc *p = proc_for(name, pd);
+	if (!p)
+		return procs[pd == 2 ? 0 : pd == 1 ? 1 : 2].state == 1 ? 0 : -1;
+	uint32_t in[3] = { p->tgid, (uint32_t)strlen(name) + 1, heap_len ? 1u : 0u };
+	uint64_t page[2] = { heap_pa, heap_len };
+	struct frpc_buf a[3] = { { in, 12 }, { (void *)name, in[1] }, { page, 16 } };
+	int32_t e = invoke(1, p->tgid, pd, 1, SC(8, 3, 0), a, 5000);
+	printf("[%6llu] fastrpc: %s: create static PD (pd %u, tgid %u, heap %u bytes) -> %d\n",
+	       (unsigned long long)adsp_link_ms(), name, pd, p->tgid, heap_len, e);
+	if (e) {
+		p->state = 2;
+		return -1;
+	}
+	return listener_start(p);
+}
+
 void frpc_poll(void)
 {
-	for (int i = 0; i < 2; i++) {
+	for (int i = 0; i < 3; i++) {
 		struct proc *p = &procs[i];
 		if (p->state != 1 || !slot[p->slot].done)
 			continue;
@@ -842,5 +879,5 @@ void frpc_poll(void)
 
 unsigned frpc_calls(void)
 {
-	return procs[0].calls + procs[1].calls;
+	return procs[0].calls + procs[1].calls + procs[2].calls;
 }
