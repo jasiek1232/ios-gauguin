@@ -77,17 +77,31 @@ static CFStringRef gSpkUID;
  */
 #define kSpkDelay	10
 static atomic_int gSpkPublished;
+/*
+ * Third device: "Hawking", the always-on ("Hey Siri") microphone. Every
+ * default-output route to the speaker needs a route for VirtualAudio's
+ * mandatory Hawking VAD (vhaw), whose only abstract route other than the null
+ * device's is [ phki / pap ]: with no Hawking Input port, the route to pspk is
+ * dropped and vdef stays on Null_Device. DeviceFactory makes
+ * Device_Hawking_Aspen for UID "Hawking". One mono input stream that reads as
+ * silence. Published with the speaker; hawking=0 in kConfPath leaves it out.
+ */
+#define kHaw		6
+#define kHawStream	7
+#define kHawName	"Hawking"
+#define kHawUID		"Hawking"
+static int gHawOn = 1;
 #define kManufacturer	"Sweet"
 
 static AudioServerPlugInHostRef gHost;
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_uint gRefs = 1;
-static unsigned gIORunning[2];			/* [0] Actuator, [1] Speaker */
-static uint64_t gAnchorHost[2], gNumberTimeStamps[2];
+static unsigned gIORunning[3];			/* [0] Actuator, [1] Speaker, [2] Hawking */
+static uint64_t gAnchorHost[3], gNumberTimeStamps[3];
 static unsigned long gSpkFrames, gSpkSent, gSpkDropped;
 static int gSpkFd = -1;
 static uint64_t gSpkRetry;
-#define DIX(dev)	((dev) == kSpk ? 1 : 0)
+#define DIX(dev)	((dev) == kSpk ? 1 : (dev) == kHaw ? 2 : 0)
 static double gTicksPerFrame;
 static int gPCM = -1;
 static float gCarry;
@@ -278,6 +292,8 @@ sh_publish(void *arg)
 	while (f && fgets(line, sizeof line, f)) {
 		if (!strncmp(line, "spkdelay=", 9)) {
 			delay = atoi(line + 9);
+		} else if (!strncmp(line, "hawking=", 8)) {
+			gHawOn = atoi(line + 8) != 0;
 		} else if (!strncmp(line, "spkuid=", 7) && !gSpkUID) {
 			line[strcspn(line, "\r\n")] = 0;
 			if (line[7]) {
@@ -302,7 +318,8 @@ sh_publish(void *arg)
 	OSStatus r = gHost ? gHost->PropertiesChanged(gHost, kPlugIn, 2, a) : -1;
 	char ub[64] = "";
 	CFStringGetCString(gSpkUID, ub, sizeof ub, kCFStringEncodingUTF8);
-	vlog("speaker published after %d s, UID %s (device list changed -> %d)", delay, ub, (int)r);
+	vlog("speaker published after %d s, UID %s, Hawking %s (device list changed -> %d)", delay, ub,
+	    gHawOn ? "on" : "off", (int)r);
 	return NULL;
 }
 
@@ -502,7 +519,10 @@ sh_prop(AudioObjectID obj, const AudioObjectPropertyAddress *a, UInt32 qsize, co
 		case kAudioObjectPropertyOwner: v.u = kAudioObjectUnknown; n = 4; break;
 		case kAudioObjectPropertyManufacturer: str = CFSTR(kManufacturer); break;
 		case kAudioObjectPropertyOwnedObjects:
-		case kAudioPlugInPropertyDeviceList: v.ids[0] = kDevice; v.ids[1] = kSpk; n = atomic_load(&gSpkPublished) ? 8 : 4; break;
+		case kAudioPlugInPropertyDeviceList:
+			v.ids[0] = kDevice; v.ids[1] = kSpk; v.ids[2] = kHaw;
+			n = atomic_load(&gSpkPublished) ? (gHawOn ? 12 : 8) : 4;
+			break;
 		case kAudioPlugInPropertyBoxList: n = 0; if (outsize) { *outsize = 0; } return 0;
 		case kAudioPlugInPropertyResourceBundle: str = CFSTR(""); break;
 		case kAudioPlugInPropertyTranslateUIDToDevice: {
@@ -512,6 +532,8 @@ sh_prop(AudioObjectID obj, const AudioObjectPropertyAddress *a, UInt32 qsize, co
 				v.u = kDevice;
 			} else if (uid && atomic_load(&gSpkPublished) && gSpkUID && CFStringCompare(uid, gSpkUID, 0) == kCFCompareEqualTo) {
 				v.u = kSpk;
+			} else if (uid && atomic_load(&gSpkPublished) && gHawOn && CFStringCompare(uid, CFSTR(kHawUID), 0) == kCFCompareEqualTo) {
+				v.u = kHaw;
 			}
 			n = 4;
 			break;
@@ -520,23 +542,26 @@ sh_prop(AudioObjectID obj, const AudioObjectPropertyAddress *a, UInt32 qsize, co
 		}
 		break;
 	case kDevice:
-	case kSpk: {
-		int spk = obj == kSpk;
-		AudioObjectID stm = spk ? kSpkStream : kStream;
+	case kSpk:
+	case kHaw: {
+		int spk = obj == kSpk, haw = obj == kHaw;
+		AudioObjectID stm = spk ? kSpkStream : haw ? kHawStream : kStream;
+		/* the stream's scope: input for Hawking, output for the others */
+		AudioObjectPropertyScope other = haw ? kAudioObjectPropertyScopeOutput : kAudioObjectPropertyScopeInput;
 		switch (a->mSelector) {
 		case kAudioObjectPropertyBaseClass: v.u = kAudioObjectClassID; n = 4; break;
 		case kAudioObjectPropertyClass: v.u = kAudioDeviceClassID; n = 4; break;
 		case kAudioObjectPropertyOwner: v.u = kPlugIn; n = 4; break;
-		case kAudioObjectPropertyName: str = spk ? CFSTR(kSpkName) : CFSTR(kDevName); break;
+		case kAudioObjectPropertyName: str = spk ? CFSTR(kSpkName) : haw ? CFSTR(kHawName) : CFSTR(kDevName); break;
 		case kAudioObjectPropertyManufacturer: str = CFSTR(kManufacturer); break;
 		case kAudioObjectPropertyOwnedObjects:
-			if (a->mScope == kAudioObjectPropertyScopeInput) { n = 0; if (outsize) { *outsize = 0; } return 0; }
+			if (a->mScope == other) { n = 0; if (outsize) { *outsize = 0; } return 0; }
 			v.ids[0] = stm; n = 4; break;
 		case kAudioDevicePropertyStreams:
-			if (a->mScope == kAudioObjectPropertyScopeInput) { if (outsize) { *outsize = 0; } return 0; }
+			if (a->mScope == other) { if (outsize) { *outsize = 0; } return 0; }
 			v.ids[0] = stm; n = 4; break;
 		case kAudioObjectPropertyControlList: if (outsize) { *outsize = 0; } return 0;
-		case kAudioDevicePropertyDeviceUID: str = spk ? (gSpkUID ? gSpkUID : CFSTR(kSpkUID)) : CFSTR(kDevUID); break;
+		case kAudioDevicePropertyDeviceUID: str = spk ? (gSpkUID ? gSpkUID : CFSTR(kSpkUID)) : haw ? CFSTR(kHawUID) : CFSTR(kDevUID); break;
 		case kAudioDevicePropertyModelUID: str = CFSTR(kModelUID); break;
 		case kAudioDevicePropertyTransportType: v.u = kAudioDeviceTransportTypeBuiltIn; n = 4; break;
 		case kAudioDevicePropertyRelatedDevices: v.ids[0] = obj; n = 4; break;
@@ -558,18 +583,20 @@ sh_prop(AudioObjectID obj, const AudioObjectPropertyAddress *a, UInt32 qsize, co
 		break;
 	}
 	case kStream:
-	case kSpkStream: {
-		int spk = obj == kSpkStream;
+	case kSpkStream:
+	case kHawStream: {
+		int spk = obj == kSpkStream, haw = obj == kHawStream;
 		UInt32 ch = spk ? 2 : 1;
 		switch (a->mSelector) {
 		case kAudioObjectPropertyBaseClass: v.u = kAudioObjectClassID; n = 4; break;
 		case kAudioObjectPropertyClass: v.u = kAudioStreamClassID; n = 4; break;
-		case kAudioObjectPropertyOwner: v.u = spk ? kSpk : kDevice; n = 4; break;
+		case kAudioObjectPropertyOwner: v.u = spk ? kSpk : haw ? kHaw : kDevice; n = 4; break;
 		case kAudioObjectPropertyOwnedObjects: if (outsize) { *outsize = 0; } return 0;
-		case kAudioObjectPropertyName: str = spk ? CFSTR(kSpkName) : CFSTR(kDevName); break;
+		case kAudioObjectPropertyName: str = spk ? CFSTR(kSpkName) : haw ? CFSTR(kHawName) : CFSTR(kDevName); break;
 		case kAudioStreamPropertyIsActive: v.u = 1; n = 4; break;
-		case kAudioStreamPropertyDirection: v.u = 0; n = 4; break;	/* 0 = output */
-		case kAudioStreamPropertyTerminalType: v.u = kAudioStreamTerminalTypeSpeaker; n = 4; break;
+		case kAudioStreamPropertyDirection: v.u = haw; n = 4; break;	/* 0 = output, 1 = input */
+		case kAudioStreamPropertyTerminalType:
+			v.u = haw ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeSpeaker; n = 4; break;
 		case kAudioStreamPropertyStartingChannel: v.u = 1; n = 4; break;
 		case kAudioStreamPropertyLatency: v.u = 0; n = 4; break;
 		case kAudioStreamPropertyVirtualFormat:
@@ -698,7 +725,7 @@ SH_StopIO(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client)
 	}
 	unsigned running = gIORunning[x];
 	pthread_mutex_unlock(&gLock);
-	if (x) {
+	if (x == 1) {
 		vlog("StopIO dev %u client %u (running %u), speaker: %lu frames, %lu sent, %lu dropped (fd %d)", dev, client,
 		    running, gSpkFrames, gSpkSent, gSpkDropped, gSpkFd);
 	} else {
@@ -727,8 +754,8 @@ SH_GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 clie
 static OSStatus
 SH_WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client, UInt32 op, Boolean *will, Boolean *inPlace)
 {
-	(void)d; (void)dev; (void)client;
-	*will = (op == kAudioServerPlugInIOOperationWriteMix);
+	(void)d; (void)client;
+	*will = dev == kHaw ? (op == kAudioServerPlugInIOOperationReadInput) : (op == kAudioServerPlugInIOOperationWriteMix);
 	*inPlace = true;
 	return 0;
 }
@@ -875,6 +902,17 @@ SH_DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjectID 
     UInt32 frames, const AudioServerPlugInIOCycleInfo *info, void *main, void *secondary)
 {
 	(void)d; (void)stream; (void)client; (void)info; (void)secondary;
+	if (dev == kHaw) {
+		if (op == kAudioServerPlugInIOOperationReadInput && main) {
+			static int logged;
+			if (!logged) {
+				logged = 1;
+				vlog("first Hawking ReadInput, %u frames (silence)", frames);
+			}
+			memset(main, 0, frames * sizeof(float));
+		}
+		return 0;
+	}
 	if (dev == kSpk) {
 		if (op == kAudioServerPlugInIOOperationWriteMix && main) {
 			sh_speaker(main, frames);
