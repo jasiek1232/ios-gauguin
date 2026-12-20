@@ -53,7 +53,7 @@ jobs:
           CC=$(xcrun -sdk iphoneos -f clang)
           W=src/phone/wifi
           "$CC" -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 -O2 -Wall -Wextra -Wno-unused-parameter \
-            -I "$W" -o out/audiod tools/audio/audiod.c "$W/pmem.c" "$W/smem.c" 2>&1 | tee out/build.log
+            -I "$W" -I tools/audio -o out/audiod tools/audio/*.c "$W/pmem.c" "$W/smem.c" 2>&1 | tee out/build.log
           codesign -f -s - out/audiod
           cd out && shasum -a 256 audiod > SHA256SUMS && cat SHA256SUMS && ls -la
 

@@ -6,6 +6,7 @@
  *   audiod amp         release the amps' reset and read both CS35L41 IDs over I2C
  *   audiod adsp        boot the audio DSP (TrustZone PAS 1) and wait for its "ready"
  *   audiod state       the DSP's SMP2P state
+ *   audiod apr         GLINK to the DSP, its APR channel, the audio core's state and service versions
  *
  * Hardware, from the phone's own device tree (port/dt/live.dts):
  *   - speaker amp cs35l41@40, earpiece amp cs35l41@41 ("RCV") on qupv3_se7_i2c,
@@ -31,6 +32,7 @@
 #include <unistd.h>
 #include "pmem.h"
 #include "smem.h"
+#include "adsp_link.h"
 
 /* ---- GPIO (TLMM), GCC, GENI I2C on wrapper 1 SE1 ---- */
 
@@ -655,11 +657,137 @@ static int cmd_adsp(void)
 	return 1;
 }
 
+/* ---- APR over the apr_audio_svc channel (Linux include/linux/soc/qcom/apr.h, qdsp6/q6core.c) ---- */
+
+#define APR_CHAN		"apr_audio_svc"
+#define APR_HDR_FIELD_CMD	0x0150u	/* SEQ_CMD (1) << 8 | header 5 words << 4 | version 0 */
+#define APR_DOMAIN_APPS		5u
+#define APR_DOMAIN_ADSP		4u
+#define APR_SVC_CORE		3u
+#define APR_BASIC_RSP_RESULT	0x000110e8u
+#define AVCS_GET_VERSIONS	0x00012905u
+#define AVCS_GET_VERSIONS_RSP	0x00012906u
+#define AVCS_GET_STATE		0x0001290cu
+#define AVCS_GET_STATE_RSP	0x0001290du
+
+struct apr_hdr {
+	uint16_t hdr_field, pkt_size;
+	uint8_t src_svc, src_domain;
+	uint16_t src_port;
+	uint8_t dest_svc, dest_domain;
+	uint16_t dest_port;
+	uint32_t token, opcode;
+} __attribute__((packed));
+
+static uint8_t apr_rsp[4096];
+static uint32_t apr_rsp_len;
+static uint32_t apr_rsp_opcode;
+static int apr_got;
+
+static void apr_rx(const uint8_t *d, uint32_t n)
+{
+	struct apr_hdr h;
+	if (n < sizeof(h)) {
+		printf("apr: short packet (%u bytes)\n", n);
+		return;
+	}
+	memcpy(&h, d, sizeof(h));
+	uint32_t hl = ((h.hdr_field >> 4) & 0xf) * 4, plen = n > hl ? n - hl : 0;
+	printf("[%6llu] apr: < opcode %08x from svc %u domain %u port %u token %u, %u bytes payload",
+	       (unsigned long long)adsp_link_ms(), h.opcode, h.src_svc, h.src_domain, h.src_port, h.token, plen);
+	if (h.opcode == APR_BASIC_RSP_RESULT && plen >= 8) {
+		uint32_t r[2];
+		memcpy(r, d + hl, 8);
+		printf(": result of %08x = %u", r[0], r[1]);
+	}
+	printf("\n");
+	apr_rsp_opcode = h.opcode;
+	apr_rsp_len = plen < sizeof(apr_rsp) ? plen : sizeof(apr_rsp);
+	memcpy(apr_rsp, d + hl, apr_rsp_len);
+	apr_got = 1;
+}
+
+static int apr_send(uint8_t svc, uint16_t port, uint32_t opcode, uint32_t token, const void *payload, uint32_t len)
+{
+	uint8_t b[512];
+	struct apr_hdr h = {
+		.hdr_field = APR_HDR_FIELD_CMD, .pkt_size = (uint16_t)(sizeof(h) + len), .src_svc = svc,
+		.src_domain = APR_DOMAIN_APPS, .src_port = 0, .dest_svc = svc, .dest_domain = APR_DOMAIN_ADSP,
+		.dest_port = port, .token = token, .opcode = opcode,
+	};
+	if (sizeof(h) + len > sizeof(b))
+		return -1;
+	memcpy(b, &h, sizeof(h));
+	if (len)
+		memcpy(b + sizeof(h), payload, len);
+	return adsp_link_send(APR_CHAN, b, (uint32_t)(sizeof(h) + len));
+}
+
+/* send and wait for a reply (any opcode) for up to ms */
+static int apr_call(uint8_t svc, uint16_t port, uint32_t opcode, const void *payload, uint32_t len, unsigned ms)
+{
+	static uint32_t token = 1;
+	apr_got = 0;
+	if (apr_send(svc, port, opcode, token++, payload, len))
+		return -1;
+	for (unsigned t = 0; t < ms && !apr_got; t += 5)
+		adsp_link_poll(5);
+	return apr_got ? 0 : -1;
+}
+
+static int cmd_apr(void)
+{
+	uint32_t v;
+	if (smp2p_in_value("slave-kernel", &v) || !(v & 2)) {
+		fprintf(stderr, "apr: the DSP is not running (run audiod adsp)\n");
+		return 1;
+	}
+	if (adsp_link_init())
+		return 1;
+	adsp_link_want(APR_CHAN, apr_rx);
+	for (int t = 0; t < 1000 && !adsp_link_is_open(APR_CHAN); t++)
+		adsp_link_poll(10);
+	adsp_link_poll(200);	/* the other channels' opens, and intents */
+	adsp_link_list();
+	if (!adsp_link_is_open(APR_CHAN)) {
+		printf("apr: channel %s not open in 10 s\n", APR_CHAN);
+		return 1;
+	}
+	int ready = 0;
+	for (int t = 0; t < 50 && !ready; t++) {
+		if (apr_call(APR_SVC_CORE, 0, AVCS_GET_STATE, NULL, 0, 500) == 0 && apr_rsp_opcode == AVCS_GET_STATE_RSP &&
+		    apr_rsp_len >= 4) {
+			memcpy(&v, apr_rsp, 4);
+			printf("apr: audio core state %u%s\n", v, v == 1 ? " (ready)" : "");
+			ready = v == 1;
+		}
+		if (!ready)
+			adsp_link_poll(200);
+	}
+	if (!ready) {
+		printf("apr: audio core not ready\n");
+		return 1;
+	}
+	if (apr_call(APR_SVC_CORE, 0, AVCS_GET_VERSIONS, NULL, 0, 1000) == 0 && apr_rsp_opcode == AVCS_GET_VERSIONS_RSP &&
+	    apr_rsp_len >= 4) {
+		uint32_t n;
+		memcpy(&n, apr_rsp, 4);
+		printf("apr: %u services:", n);
+		for (uint32_t i = 0; i < n && 4 + 8 * i + 8 <= apr_rsp_len; i++) {
+			uint32_t sv[2];
+			memcpy(sv, apr_rsp + 4 + 8 * i, 8);
+			printf(" %#x v%u", sv[0], sv[1]);
+		}
+		printf("\n");
+	}
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (argc < 2) {
-		fprintf(stderr, "usage: audiod gpio | amp | adsp | state\n");
+		fprintf(stderr, "usage: audiod gpio | amp | adsp | state | apr\n");
 		return 2;
 	}
 	pm_init();
@@ -679,6 +807,8 @@ int main(int argc, char **argv)
 		smp2p_show();
 		return 0;
 	}
+	if (!strcmp(argv[1], "apr"))
+		return cmd_apr();
 	fprintf(stderr, "audiod: unknown command %s\n", argv[1]);
 	return 2;
 }
