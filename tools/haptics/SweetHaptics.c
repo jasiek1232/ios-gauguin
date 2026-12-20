@@ -65,7 +65,8 @@
 #define kSpk		4
 #define kSpkStream	5
 #define kSpkName	"Speaker"
-#define kSpkUID		"Speaker"
+#define kSpkUID		"Speaker"	/* default; spkuid=UID in kConfPath, read before publishing */
+static CFStringRef gSpkUID;
 #define kSpkFifo	"/var/tmp/sweetaudio.pcm"
 /*
  * The speaker is published kSpkDelay seconds after Initialize (spkdelay=S in
@@ -277,10 +278,18 @@ sh_publish(void *arg)
 	while (f && fgets(line, sizeof line, f)) {
 		if (!strncmp(line, "spkdelay=", 9)) {
 			delay = atoi(line + 9);
+		} else if (!strncmp(line, "spkuid=", 7) && !gSpkUID) {
+			line[strcspn(line, "\r\n")] = 0;
+			if (line[7]) {
+				gSpkUID = CFStringCreateWithCString(NULL, line + 7, kCFStringEncodingUTF8);
+			}
 		}
 	}
 	if (f) {
 		fclose(f);
+	}
+	if (!gSpkUID) {
+		gSpkUID = CFSTR(kSpkUID);
 	}
 	if (delay > 0) {
 		sleep((unsigned)delay);
@@ -291,7 +300,9 @@ sh_publish(void *arg)
 		{ kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, 0 },
 	};
 	OSStatus r = gHost ? gHost->PropertiesChanged(gHost, kPlugIn, 2, a) : -1;
-	vlog("speaker published after %d s (device list changed -> %d)", delay, (int)r);
+	char ub[64] = "";
+	CFStringGetCString(gSpkUID, ub, sizeof ub, kCFStringEncodingUTF8);
+	vlog("speaker published after %d s, UID %s (device list changed -> %d)", delay, ub, (int)r);
 	return NULL;
 }
 
@@ -499,7 +510,7 @@ sh_prop(AudioObjectID obj, const AudioObjectPropertyAddress *a, UInt32 qsize, co
 			v.u = kAudioObjectUnknown;
 			if (uid && CFStringCompare(uid, CFSTR(kDevUID), 0) == kCFCompareEqualTo) {
 				v.u = kDevice;
-			} else if (uid && atomic_load(&gSpkPublished) && CFStringCompare(uid, CFSTR(kSpkUID), 0) == kCFCompareEqualTo) {
+			} else if (uid && atomic_load(&gSpkPublished) && gSpkUID && CFStringCompare(uid, gSpkUID, 0) == kCFCompareEqualTo) {
 				v.u = kSpk;
 			}
 			n = 4;
@@ -525,7 +536,7 @@ sh_prop(AudioObjectID obj, const AudioObjectPropertyAddress *a, UInt32 qsize, co
 			if (a->mScope == kAudioObjectPropertyScopeInput) { if (outsize) { *outsize = 0; } return 0; }
 			v.ids[0] = stm; n = 4; break;
 		case kAudioObjectPropertyControlList: if (outsize) { *outsize = 0; } return 0;
-		case kAudioDevicePropertyDeviceUID: str = spk ? CFSTR(kSpkUID) : CFSTR(kDevUID); break;
+		case kAudioDevicePropertyDeviceUID: str = spk ? (gSpkUID ? gSpkUID : CFSTR(kSpkUID)) : CFSTR(kDevUID); break;
 		case kAudioDevicePropertyModelUID: str = CFSTR(kModelUID); break;
 		case kAudioDevicePropertyTransportType: v.u = kAudioDeviceTransportTypeBuiltIn; n = 4; break;
 		case kAudioDevicePropertyRelatedDevices: v.ids[0] = obj; n = 4; break;
