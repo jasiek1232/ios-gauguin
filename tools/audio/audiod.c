@@ -6,6 +6,9 @@
  *   audiod amp         release the amps' reset and read both CS35L41 IDs over I2C
  *   audiod adsp        boot the audio DSP (TrustZone PAS 1) and wait for its "ready"
  *   audiod state       the DSP's SMP2P state
+ *   audiod stop        shut the DSP down (asks it first when it is healthy)
+ *   audiod run [SECS]  (re)boot the DSP, then QRTR (pd-mapper, TFTP) and APR on its GLINK edge;
+ *                      log for SECS (default 120), and the crash reason if it fails
  *   audiod reason      the DSP's crash reason (SMEM item 423, the DT's qcom,smem-id)
  *   audiod apr         GLINK to the DSP, its APR channel, the audio core's state and service versions
  *
@@ -34,6 +37,7 @@
 #include "pmem.h"
 #include "smem.h"
 #include "adsp_link.h"
+#include "qrtr_adsp.h"
 
 /* ---- GPIO (TLMM), GCC, GENI I2C on wrapper 1 SE1 ---- */
 
@@ -429,11 +433,12 @@ static int smp2p_create(void)
 	return 0;
 }
 
-static int smp2p_in_value(const char *name, uint32_t *v)
+/* address of the value of entry name in item (0 = found) */
+static int smp2p_entry(unsigned item, const char *name, uint64_t *va)
 {
 	uint64_t pa;
 	uint32_t sz;
-	if (smem_get(SMEM_HOST_ADSP, SMP2P_IN, &pa, &sz) || rd32(pa) != SMP2P_MAGIC)
+	if (smem_get(SMEM_HOST_ADSP, item, &pa, &sz) || rd32(pa) != SMP2P_MAGIC)
 		return -1;
 	uint32_t n = rd32(pa + 12) >> 16;
 	for (uint32_t i = 0; i < n && i < 16; i++) {
@@ -443,11 +448,47 @@ static int smp2p_in_value(const char *name, uint32_t *v)
 			nm[k] = (char)(rd32(e + (k & ~3)) >> (8 * (k & 3)));
 		nm[16] = 0;
 		if (!strcmp(nm, name)) {
-			*v = rd32(e + 16);
+			*va = e + 16;
 			return 0;
 		}
 	}
 	return -1;
+}
+
+static int smp2p_in_value(const char *name, uint32_t *v)
+{
+	uint64_t va;
+	if (smp2p_entry(SMP2P_IN, name, &va))
+		return -1;
+	*v = rd32(va);
+	return 0;
+}
+
+/*
+ * SSR handshake (Linux qcom_smp2p_do_ssr_ack): after a restart the DSP flips
+ * RESTART_DONE (its flags bit 0) and waits for the same in our RESTART_ACK
+ * (bit 1). Also reports changes of its state bits (slave-kernel: 0 err-fatal,
+ * 1 ready, 2 handover, 3 stop-ack).
+ */
+static uint32_t dsp_state = 0xffffffffu;
+static void smp2p_service(void)
+{
+	uint64_t ip, op;
+	uint32_t sz, v;
+	if (smem_get(SMEM_HOST_ADSP, SMP2P_IN, &ip, &sz) == 0 && rd32(ip) == SMP2P_MAGIC &&
+	    smem_get(SMEM_HOST_ADSP, SMP2P_OUT, &op, &sz) == 0) {
+		uint32_t want = (rd32(ip + 16) & 1) ? 2 : 0;
+		if ((rd32(op + 16) & 2) != want) {
+			wr32(op + 16, (rd32(op + 16) & ~2u) | want);
+			ipcc_send(IPCC_LPASS, IPCC_SIG_SMP2P);
+			printf("smp2p: restart %s\n", want ? "acked" : "ack cleared");
+		}
+	}
+	if (smp2p_in_value("slave-kernel", &v) == 0 && v != dsp_state) {
+		printf("[%6llu] smp2p: DSP state %x%s%s%s%s\n", (unsigned long long)adsp_link_ms(), v, v & 1 ? " ERR-FATAL" : "",
+		       v & 2 ? " ready" : "", v & 4 ? " handover" : "", v & 8 ? " stop-ack" : "");
+		dsp_state = v;
+	}
 }
 
 static void smp2p_show(void)
@@ -636,7 +677,12 @@ static int cmd_adsp(void)
 	}
 	printf("adsp: %llu bytes of segments loaded\n", (unsigned long long)total);
 
-	/* 4. tell the AOP, then authenticate and release reset */
+	/* 4. tell the AOP, then authenticate and release reset; the last run's state bits stay until the DSP
+	 * rewrites them: forget them */
+	uint64_t ve;
+	if (smp2p_entry(SMP2P_IN, "slave-kernel", &ve) == 0)
+		wr32(ve, 0);
+	dsp_state = 0xffffffffu;
 	qmp_send("{class: image, res: load_state, name: adsp, val: on}");
 	rc = scm(5, 1, PAS_ADSP, 0, 0, &r1);
 	printf("adsp: auth and reset -> %lld/%llx\n", (long long)rc, (unsigned long long)r1);
@@ -646,6 +692,7 @@ static int cmd_adsp(void)
 
 	/* 5. wait for SMP2P "ready" (bit 1) */
 	for (int t = 0; t < 300; t++) {
+		smp2p_service();
 		if (smp2p_in_value("slave-kernel", &v) == 0 && (v & 2) && !(v & 1)) {
 			printf("adsp: ready after %d00 ms (state %x)\n", t, v);
 			smp2p_show();
@@ -784,11 +831,130 @@ static int cmd_apr(void)
 	return 0;
 }
 
+static void print_reason(void)
+{
+	uint64_t pa;
+	uint32_t sz;
+	if (smem_get(SMEM_HOST_GLOBAL, 423, &pa, &sz) && smem_get(SMEM_HOST_ADSP, 423, &pa, &sz)) {
+		printf("reason: no SMEM item 423\n");
+		return;
+	}
+	char r[512] = { 0 };
+	uint32_t n = sz < sizeof(r) - 1 ? sz : sizeof(r) - 1;
+	for (uint32_t i = 0; i < n; i += 4) {
+		uint32_t w = rd32(pa + i);
+		memcpy(r + i, &w, i + 4 <= n ? 4 : n - i);
+	}
+	for (uint32_t i = 0; i < n; i++)
+		if (r[i] && (r[i] < 32 || r[i] > 126))
+			r[i] = '.';
+	printf("reason (%u bytes at %llx): \"%s\"\n", sz, (unsigned long long)pa, r);
+}
+
+/* Linux qcom_q6v5_pas adsp_stop: stop request over SMP2P (unless it crashed), PAS shutdown, AOP load_state off */
+static int cmd_stop(void)
+{
+	uint32_t v = 0;
+	uint64_t mk;
+	smp2p_in_value("slave-kernel", &v);
+	printf("stop: DSP state %x\n", v);
+	if ((v & 2) && !(v & 1) && smp2p_entry(SMP2P_OUT, "master-kernel", &mk) == 0) {
+		wr32(mk, rd32(mk) | 1u);
+		ipcc_send(IPCC_LPASS, IPCC_SIG_SMP2P);
+		int t;
+		for (t = 0; t < 50; t++) {
+			if (smp2p_in_value("slave-kernel", &v) == 0 && (v & 8))
+				break;
+			usleep(100000);
+		}
+		printf("stop: %s (state %x)\n", t < 50 ? "stop-ack" : "no stop-ack in 5 s", v);
+	}
+	uint64_t r1 = 0;
+	int64_t rc = scm(6, 1, PAS_ADSP, 0, 0, &r1);
+	printf("stop: PAS shutdown -> %lld/%llx\n", (long long)rc, (unsigned long long)r1);
+	if (smp2p_entry(SMP2P_OUT, "master-kernel", &mk) == 0)
+		wr32(mk, rd32(mk) & ~1u);
+	qmp_send("{class: image, res: load_state, name: adsp, val: off}");
+	return rc || r1 ? 1 : 0;
+}
+
+static int apr_core_ready(unsigned tries)
+{
+	uint32_t v;
+	for (unsigned t = 0; t < tries; t++) {
+		if (apr_call(APR_SVC_CORE, 0, AVCS_GET_STATE, NULL, 0, 500) == 0 && apr_rsp_opcode == AVCS_GET_STATE_RSP &&
+		    apr_rsp_len >= 4) {
+			memcpy(&v, apr_rsp, 4);
+			printf("[%6llu] apr: audio core state %u%s\n", (unsigned long long)adsp_link_ms(), v,
+			       v == 1 ? " (ready)" : "");
+			if (v == 1)
+				return 1;
+		}
+		adsp_link_poll(500);
+		smp2p_service();
+	}
+	return 0;
+}
+
+static int cmd_run(unsigned secs)
+{
+	uint32_t v = 0;
+	smp2p_in_value("slave-kernel", &v);
+	if (v & 1) {
+		printf("run: the DSP crashed earlier:\n");
+		print_reason();
+		if (cmd_stop())
+			return 1;
+		v = 0;
+	}
+	if (!((v & 2) && !(v & 1)) && cmd_adsp())
+		return 1;
+	if (adsp_link_init())
+		return 1;
+	qrtr_adsp_start();
+	adsp_link_want(APR_CHAN, apr_rx);
+	int core = 0, listed = 0;
+	uint64_t end = adsp_link_ms() + secs * 1000ull;
+	while (adsp_link_ms() < end) {
+		adsp_link_poll(100);
+		smp2p_service();
+		if (dsp_state != 0xffffffffu && (dsp_state & 1)) {
+			printf("[%6llu] run: the DSP crashed\n", (unsigned long long)adsp_link_ms());
+			print_reason();
+			adsp_link_list();
+			return 1;
+		}
+		if (!listed && adsp_link_ms() > 3000) {
+			adsp_link_list();
+			listed = 1;
+		}
+		if (!core && adsp_link_is_open(APR_CHAN)) {
+			core = apr_core_ready(20) ? 1 : -1;
+			if (core > 0 && apr_call(APR_SVC_CORE, 0, AVCS_GET_VERSIONS, NULL, 0, 1000) == 0 &&
+			    apr_rsp_opcode == AVCS_GET_VERSIONS_RSP && apr_rsp_len >= 4) {
+				uint32_t n;
+				memcpy(&n, apr_rsp, 4);
+				printf("apr: %u services:", n);
+				for (uint32_t i = 0; i < n && 4 + 8 * i + 8 <= apr_rsp_len; i++) {
+					uint32_t sv[2];
+					memcpy(sv, apr_rsp + 4 + 8 * i, 8);
+					printf(" %#x v%u", sv[0], sv[1]);
+				}
+				printf("\n");
+			}
+		}
+	}
+	adsp_link_list();
+	printf("[%6llu] run: DSP alive after %u s (state %x), QRTR %s, audio core %s\n", (unsigned long long)adsp_link_ms(),
+	       secs, dsp_state, qrtr_adsp_up() ? "up" : "silent", core > 0 ? "ready" : core < 0 ? "NOT ready" : "not asked");
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (argc < 2) {
-		fprintf(stderr, "usage: audiod gpio | amp | adsp | state | reason | apr\n");
+		fprintf(stderr, "usage: audiod gpio | amp | adsp | state | reason | stop | run [SECS] | apr\n");
 		return 2;
 	}
 	pm_init();
@@ -811,24 +977,13 @@ int main(int argc, char **argv)
 	if (!strcmp(argv[1], "apr"))
 		return cmd_apr();
 	if (!strcmp(argv[1], "reason")) {
-		uint64_t pa;
-		uint32_t sz;
-		if (smem_get(SMEM_HOST_GLOBAL, 423, &pa, &sz) && smem_get(SMEM_HOST_ADSP, 423, &pa, &sz)) {
-			printf("reason: no SMEM item 423\n");
-			return 1;
-		}
-		char r[512] = { 0 };
-		uint32_t n = sz < sizeof(r) - 1 ? sz : sizeof(r) - 1;
-		for (uint32_t i = 0; i < n; i += 4) {
-			uint32_t w = rd32(pa + i);
-			memcpy(r + i, &w, i + 4 <= n ? 4 : n - i);
-		}
-		for (uint32_t i = 0; i < n; i++)
-			if (r[i] && (r[i] < 32 || r[i] > 126))
-				r[i] = '.';
-		printf("reason (%u bytes at %llx): \"%s\"\n", sz, (unsigned long long)pa, r);
+		print_reason();
 		return 0;
 	}
+	if (!strcmp(argv[1], "stop"))
+		return cmd_stop();
+	if (!strcmp(argv[1], "run"))
+		return cmd_run(argc > 2 ? (unsigned)atoi(argv[2]) : 120);
 	fprintf(stderr, "audiod: unknown command %s\n", argv[1]);
 	return 2;
 }

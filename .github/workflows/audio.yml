@@ -1,8 +1,8 @@
 name: audio
 
 # audiod, gauguin's sound bring-up tool (tools/audio/audiod.c): CS35L41 amps
-# over I2C, the audio DSP boot. It reuses wland's /dev/pmem and SMEM helpers
-# (pmem.c, smem.c) from ios-flame (MIT, github.com/NWylynko/ios-flame
+# over I2C, the audio DSP boot, QRTR and APR with it. It reuses wland's
+# /dev/pmem, SMEM, QMI and TFTP code (pmem.c, smem.c, qmi.c, tftp.c) from ios-flame (MIT, github.com/NWylynko/ios-flame
 # phone/wifi) at the same pinned commit, with gauguin's patches
 # (tools/wifi/*.patch). Built for arm64 iOS 16 with the iPhoneOS SDK and
 # ad-hoc signed.
@@ -38,7 +38,7 @@ jobs:
           git checkout -q FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$FLAME_COMMIT"
           mkdir -p ../out
-          echo "ios-flame $FLAME_COMMIT https://github.com/NWylynko/ios-flame (phone/wifi pmem.c, smem.c; MIT)" > ../out/SOURCES.txt
+          echo "ios-flame $FLAME_COMMIT https://github.com/NWylynko/ios-flame (phone/wifi pmem.c, smem.c, qmi.c, tftp.c; MIT)" > ../out/SOURCES.txt
           cp LICENSE ../out/LICENSE.ios-flame 2>/dev/null || true
           for p in ../tools/wifi/*.patch; do
             echo "apply $(basename "$p")"; git apply --verbose --directory=phone/wifi "$p"
@@ -52,8 +52,12 @@ jobs:
           SDK=$(xcrun -sdk iphoneos --show-sdk-path)
           CC=$(xcrun -sdk iphoneos -f clang)
           W=src/phone/wifi
+          # wland's TFTP server for the DSP, with its own read-write folder
+          sed 's#/var/local/fw/rw#/var/local/fw/adsp-rw#' "$W/tftp.c" > src/tftp_adsp.c
+          grep -q /var/local/fw/adsp-rw src/tftp_adsp.c
           "$CC" -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 -O2 -Wall -Wextra -Wno-unused-parameter \
-            -I "$W" -I tools/audio -o out/audiod tools/audio/*.c "$W/pmem.c" "$W/smem.c" 2>&1 | tee out/build.log
+            -I "$W" -I tools/audio -o out/audiod tools/audio/*.c "$W/pmem.c" "$W/smem.c" "$W/qmi.c" \
+            src/tftp_adsp.c 2>&1 | tee out/build.log
           codesign -f -s - out/audiod
           cd out && shasum -a 256 audiod > SHA256SUMS && cat SHA256SUMS && ls -la
 
