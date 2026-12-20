@@ -219,7 +219,7 @@ def build(seed=None, qemu=False, highmem=False):
             ('compatible', cstr('sweet,display')),
             ('canvas-width', u32(1125)),
             ('canvas-height', u32(2436)),
-        ])] + wlan_node(ph))
+        ])] + wlan_node(ph) + vibrator_node(ph))
 
     fbcon = node('sweet-fbcon', [
         ph(),
@@ -252,7 +252,7 @@ def build(seed=None, qemu=False, highmem=False):
     ])
 
     product_props = d22ap_product()
-    product = [node('product', [ph()] + product_props)] if product_props else []
+    product = [node('product', [ph()] + product_props, haptics_product_nodes(ph))] if product_props else []
 
     # Panic log region. /pram reg = <phys size>; it sits just above the
     # dram-size we expose, so XNU maps it but never allocates into it.
@@ -285,6 +285,25 @@ def wlan_node(ph):
     if DEVICE != 'gauguin':
         return []
     return [node('wlan', [ph(), ('device_type', cstr('wlan')), ('compatible', cstr('flame,wcn3990'))])]
+
+
+def vibrator_node(ph):
+    """gauguin: MobileGestalt answers "has a vibrator" from an IOService named vibrator, and the
+    kernel's AW8624 driver (bsd/dev/gauguin_haptic.c, xnu 0118/0120/0121) turns itself on when
+    this node exists; the SweetHaptics AudioServerPlugIn matches it (IONameMatch vibrator)."""
+    if DEVICE != 'gauguin':
+        return []
+    return [node('vibrator', [ph(), ('device_type', cstr('vibrator')), ('compatible', cstr('awinic,aw8624'))])]
+
+
+def haptics_product_nodes(ph):
+    """gauguin: /product/haptics closed-loop + supports-3rd-party-haptics make Settings show
+    Sounds & Haptics and let the vibe engine play (values as in the iPhone X tree); an empty
+    /product/audio is looked up too. See docs/HAPTICS-design.md."""
+    if DEVICE != 'gauguin':
+        return []
+    return [node('haptics', [ph(), ('closed-loop', u32(1)), ('supports-3rd-party-haptics', u32(1))]),
+            node('audio', [ph()])]
 
 
 # MobileGestalt's WiFi/Bluetooth/Ethernet addresses in /chosen (gauguin, as ios-flame): without them each

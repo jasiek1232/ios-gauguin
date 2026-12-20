@@ -1,0 +1,33 @@
+diff --git a/bsd/dev/gauguin_haptic.c b/bsd/dev/gauguin_haptic.c
+index ce610ad..6639caf 100644
+--- a/bsd/dev/gauguin_haptic.c
++++ b/bsd/dev/gauguin_haptic.c
+@@ -13,7 +13,9 @@
+  * playback) mode: write() queues them in a 8 KiB ring that a kernel thread
+  * feeds into the chip FIFO. With O_NONBLOCK a write takes what fits (EAGAIN
+  * when full); otherwise it waits for room. No waveform RAM, so no vendor
+- * firmware. Boot-args: sweetvib=1 turns the driver on (off by default);
++ * firmware. On when the device tree has /arm-io/vibrator (the haptics ADT,
++ * which iOS needs anyway to vibrate), else off. Boot-args: sweetvib=0/1
++ * overrides that;
+  * sweetvibtest=N buzzes N ms once the chip is up; sweetvibgain=G sets the
+  * RTP gain (DATDBG, default 0x80 = full scale).
+  *
+@@ -39,6 +41,7 @@
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern kern_return_t thread_terminate(thread_t);
+@@ -854,7 +857,8 @@ out:
+ void
+ gauguin_haptic_init(void)
+ {
+-	uint32_t on = 0;
++	DTEntry vib;
++	uint32_t on = SecureDTLookupEntry(NULL, "/arm-io/vibrator", &vib) == kSuccess;
+ 	(void)PE_parse_boot_argn("sweetvib", &on, sizeof(on));
+ 	gv.gain = 0x80;
+ 	(void)PE_parse_boot_argn("sweetvibgain", &gv.gain, sizeof(gv.gain));
