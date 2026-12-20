@@ -589,3 +589,12 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      timeouts, 0 UIC errors, 0 slow commands in 7+ minutes. Tally with Wi-Fi on: before 0123, 4 of 8
      boots froze; with the vote, 0 of 3 (about a 1-in-8 chance at the old rate). Not yet proven. If
      it holds over more boots, make Wi-Fi the default again (drop sweetwifi=0).
+   - **Wi-Fi by default again (2026-12-20):** after the UFS ref clock vote (xnu 0123, confirmed by 0124's
+     `boot vote -> 0 (ok)` line), the default image is shim-boot-ufs124.img: kernel 0124, ADT
+     shim/out/gauguin-hap.adt (haptics), and hap121's boot-args without `sweetwifi=0`, so wland starts at
+     boot:
+     `debug=0xc serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 sweetfb_noconsole=1 sweetfb_hz=30 sweetusb=2 sweetkeys=1 sweettouch=1 sweetusbstep=0 sweetcpufreq=1 sweetfast=0xc0 sweetgpu=5 sweetmtl=2`
+     (`sweetiolog=mediaserverd` dropped too; it was only for the haptics tracing). The fix rests on 3
+     clean Wi-Fi boots, not a long run: the 0122 diagnostics stay in, so a freeze in normal use logs the
+     host state and the last 16 commands (with the log helper running). `sweetwifi=0` or
+     /var/local/wland.off still turns Wi-Fi off, and `sweetqlink=0` drops the vote for an A/B test.
