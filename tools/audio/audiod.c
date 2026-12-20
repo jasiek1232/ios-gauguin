@@ -923,8 +923,8 @@ static int cmd_run(unsigned secs)
 			if (core > 0)
 				q6_versions();
 		}
-		/* a tone once the core is up and the sensors PD has been served for a few seconds */
-		if (tone && !toned && core > 0 && aud > 0 && adsp_link_ms() > 15000) {
+		/* a tone once the core is up and the audio PD exists (q6_tone waits for its AFE) */
+		if (tone && !toned && core > 0 && aud > 0 && adsp_link_ms() > 3000) {
 			toned = q6_tone(tone, 1000, -20) ? -1 : 1;
 		}
 	}

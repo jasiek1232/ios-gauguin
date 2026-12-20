@@ -507,19 +507,42 @@ void q6_teardown(void)
 	}
 }
 
-/* harmless commands to each service: does it answer at all? (and does GLINK take our packets) */
-static int q6_probe(void)
+static uint32_t core_state(void)
+{
+	uint32_t v = 0xffffffffu;
+	if (q6_cmd(SVC_CORE, 0, AVCS_GET_STATE, NULL, 0, AVCS_GET_STATE_RSP, 500, "core state") == 0 &&
+	    rsp.opcode == AVCS_GET_STATE_RSP && rsp.len >= 4)
+		memcpy(&v, rsp.d, 4);
+	return v;
+}
+
+/*
+ * Wait for the AFE (in the audio PD, which takes a while to load after it is created): a harmless
+ * command (stop on the idle speaker port) until it answers, the core's state logged as it changes.
+ */
+static int q6_wait_afe(unsigned ms)
 {
 	struct {
 		uint16_t port_id, reserved;
 	} PACKED s = { TDM_PORT, 0 };
-	uint32_t h = 0;
+	uint32_t last = 0xfffffffeu;
+	uint64_t end = adsp_link_ms() + ms;
 	adsp_link_list();
-	int afe = q6_cmd(SVC_AFE, 0, AFE_PORT_CMD_DEVICE_STOP, &s, sizeof(s), 0, 1000, "probe: afe stop TERT_TDM_RX_0 (idle)");
-	q6_cmd(SVC_ASM, 0, ASM_CMD_SHARED_MEM_UNMAP_REGIONS, &h, 4, 0, 1000, "probe: asm unmap handle 0");
-	q6_core_ready(1);
+	while (adsp_link_ms() < end) {
+		uint32_t v = core_state();
+		if (v != last)
+			printf("[%6llu] q6: audio core state %#x\n", (unsigned long long)adsp_link_ms(), v);
+		last = v;
+		if (q6_cmd(SVC_AFE, 0, AFE_PORT_CMD_DEVICE_STOP, &s, sizeof(s), 0, 1000, "probe: afe stop TERT_TDM_RX_0") >= 0) {
+			printf("[%6llu] q6: the AFE answers\n", (unsigned long long)adsp_link_ms());
+			return 0;
+		}
+		uint64_t e = adsp_link_ms() + 500;
+		while (adsp_link_ms() < e)
+			idle();
+	}
 	adsp_link_list();
-	return afe < 0 ? -1 : 0;
+	return -1;
 }
 
 int q6_tone(unsigned secs, unsigned hz, int dbfs)
@@ -543,8 +566,8 @@ int q6_tone(unsigned secs, unsigned hz, int dbfs)
 		pm_wr(pa + b * BUF_STRIDE, pcm, sizeof(pcm));
 
 	int rc = -1;
-	if (q6_probe()) {
-		printf("q6: the AFE does not answer\n");
+	if (q6_wait_afe(40000)) {
+		printf("q6: the AFE does not answer in 40 s\n");
 		goto out;
 	}
 	if (afe_clock(1))
