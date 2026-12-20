@@ -525,3 +525,10 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      vibe engine has no haptic output device and gives up silently. Remaining work is the haptic audio
      output: an AudioServerPlugIn (a HAL device with a haptic output stream) that feeds the AW8624 in RTP
      mode through /dev/vib.
+   - **Haptics by default (2026-12-20):** iOS vibration works end to end (Settings patterns buzz; see
+     docs/HAPTICS-design.md). Defaults now: `mkadt.py --device gauguin` adds /arm-io/vibrator,
+     /product/haptics (closed-loop, supports-3rd-party-haptics) and /product/audio; xnu 0121 turns the
+     AW8624 driver on when /arm-io/vibrator exists (`sweetvib=0` turns it off, `sweetvib=1` still forces
+     it on). Root images: `sweet-root-tweaks.py --keep-virtualaudio`, then install SweetHaptics.driver
+     (haptics workflow) into /System/Library/Audio/Plug-Ins/HAL. Image: shim-boot-hap121.img (kernel 0121,
+     ADT shim/out/gauguin-hap.adt from mkadt, rtp120's boot-args without sweetvib=1).
