@@ -44,6 +44,7 @@
 #include "dsp_smmu.h"
 #include "fastrpc.h"
 #include <signal.h>
+#include <sys/stat.h>
 
 /* ---- GPIO (TLMM), GCC, GENI I2C on wrapper 1 SE1 ---- */
 
@@ -912,6 +913,59 @@ static void on_signal(int sig)
 	exit(1);	/* atexit: dsp_smmu_shutdown */
 }
 
+/*
+ * The sensors PD reads /sys/devices/soc0/{hw_platform, platform_subtype, platform_subtype_id,
+ * platform_version, soc_id, revision} (its sns_reg_config) to pick its registry. Write them under
+ * the fastrpc root as the stock kernel's socinfo shows them (Xiaomi drivers/soc/qcom/socinfo.c:
+ * SMEM item 137; hw_platform at +52, platform_version +56, subtype +64; platform 35 = "GAUGUIN").
+ */
+static void write_socinfo(void)
+{
+	uint64_t pa;
+	uint32_t sz;
+	if (smem_get(SMEM_HOST_GLOBAL, 137, &pa, &sz) || sz < 68) {
+		printf("socinfo: no SMEM item 137\n");
+		return;
+	}
+	uint32_t fmt = rd32(pa), id = rd32(pa + 4), ver = rd32(pa + 8), plat = rd32(pa + 52), pver = rd32(pa + 56),
+		 sub = rd32(pa + 64);
+	static const struct { uint32_t id; const char *name; } plats[] = {
+		{ 0, "Unknown" }, { 1, "Surf" }, { 2, "FFA" }, { 3, "Fluid" }, { 4, "SVLTE_FFA" }, { 5, "SLVTE_SURF" },
+		{ 7, "MDM_MTP_NO_DISPLAY" }, { 8, "MTP" }, { 9, "Liquid" }, { 10, "Dragon" }, { 11, "QRD" }, { 13, "HRD" },
+		{ 14, "DTV" }, { 21, "RCM" }, { 23, "STP" }, { 24, "SBC" }, { 31, "HDK" }, { 34, "IDP" }, { 35, "GAUGUIN" },
+	};
+	static const char *qrd_sub[] = { "QRD", "SKUAA", "SKUF", "SKUAB", "SKUG", "INVALID" };
+	static const char *sub_names[] = { "Unknown", "charm", "strange", "strange_2a", "Invalid" };
+	const char *pname = NULL;
+	for (unsigned i = 0; i < sizeof(plats) / sizeof(plats[0]); i++)
+		if (plats[i].id == plat)
+			pname = plats[i].name;
+	const char *sname = plat == 11 ? qrd_sub[sub < 5 ? sub : 5] : sub_names[sub < 4 ? sub : 4];
+	char v[6][40];
+	snprintf(v[0], 40, "%.32s\n", pname ? pname : "Unknown");
+	snprintf(v[1], 40, "%.32s\n", sname);
+	snprintf(v[2], 40, "%u\n", sub);
+	snprintf(v[3], 40, "%u\n", pver);
+	snprintf(v[4], 40, "%d\n", (int)id);
+	snprintf(v[5], 40, "%u.%u\n", ver >> 16, ver & 0xffff);
+	static const char *files[] = { "hw_platform", "platform_subtype", "platform_subtype_id", "platform_version",
+				       "soc_id", "revision" };
+	mkdir("/var/local/fw/adsp-fs/sys", 0755);
+	mkdir("/var/local/fw/adsp-fs/sys/devices", 0755);
+	mkdir("/var/local/fw/adsp-fs/sys/devices/soc0", 0755);
+	for (int i = 0; i < 6; i++) {
+		char path[128];
+		snprintf(path, sizeof(path), "/var/local/fw/adsp-fs/sys/devices/soc0/%s", files[i]);
+		FILE *f = fopen(path, "w");
+		if (f) {
+			fputs(v[i], f);
+			fclose(f);
+		}
+	}
+	printf("socinfo: format %#x id %u version %#x platform %u (%s) version %u subtype %u (%s)\n", fmt, id, ver, plat,
+	       pname ? pname : "?", pver, sub, sname);
+}
+
 /* stock DT: fastrpc compute banks 10-12 for the ADSP */
 static const uint16_t dsp_sids[] = { 0x1003, 0x1004, 0x1005 };
 
@@ -927,6 +981,7 @@ static int cmd_run(unsigned secs)
 			return 1;
 		v = 0;
 	}
+	write_socinfo();
 	/* the DSP's fastrpc streams get their page-table bank before it boots */
 	if (dsp_smmu_init(dsp_sids, 3))
 		return 1;
