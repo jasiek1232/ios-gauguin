@@ -580,3 +580,6 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      networking is up, so the log helper never receives it, and the phone has no dmesg/sysctl to read the
      message buffer: the vote result isn't confirmed. Next kernel: repeat the vote result in a later
      status line so it can be checked.
+     **ufs123b boot (2026-12-20, same image):** clean again: wland auto running, rmtfs write done, 0 UFS
+     timeouts, 0 UIC errors, 0 slow commands in 7+ minutes. Tally with Wi-Fi on: before 0123, 4 of 7
+     boots froze (wifi117c, vibadt, ufs122b and one earlier); with 0123, 0 of 2 so far.
