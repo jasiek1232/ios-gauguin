@@ -535,3 +535,20 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      **Confirmed (hap121 boot, 2026-12-20):** no sweetvib boot-arg; the driver came up from the ADT node
      (`/dev/vib`, `/dev/vibpcm`), VirtualAudio built the actuator VAD on SweetHaptics' `Actuator`, and a
      Ringtone → Haptics pattern buzzed (user-tested).
+   - **UFS freeze investigation (2026-12-20).** Two saved kernel logs from frozen Wi-Fi boots (wifi117c: 244
+     timeouts, vibadt: 380); the good Wi-Fi boots have 0. What the logs show and rule out:
+     - The first command to time out is an ordinary READ/WRITE(10) (later also SYNCHRONIZE CACHE); after that
+       every command times out, because the driver only clears slot 0 and never resets the host or link.
+       No SMMU fault, SError or panic is logged.
+     - Timing: in the good boots the modem's EFS sync (rmtfs writes modemst1/2, 5120 sectors = 2.5 MB, to its
+       image file on UFS) comes 60-90 s after wland starts; the frozen boots' first timeout is at about the
+       same point, and their wland logs stop before any rmtfs write. So a burst of writes at that moment is
+       the likely trigger, but the good boots do the same write without trouble.
+     - Not the regulators: wland's RPMh votes are the same in good and frozen boots, and none is a UFS rail
+       (stock DT: vcc ldoe7, vccq2 ldoa12, PHY ldoa18/ldoa22; wland votes ldoa4/a7/e2/e10/e11). Its cx/mss
+       votes are proxy votes at the top level (index 6 of 16, as downstream), never lowered, so not a CX drop.
+     - Not memory overlap: UFS DMA (UTRL, UCD, 1 MiB bounce) is in XNU's own RAM at 0x104xxxxxx (high bank);
+       rmtfs's hyp_assign covers 0xc9001000 +0x280000 only.
+     Next: xnu 0122 logs the host state at the first timeouts (IS, HCS, doorbell, UIC error codes, OCS) and the
+     last 16 commands with timings, plus any command slower than 500 ms. A Wi-Fi boot that freezes then says
+     whether the link (UIC errors), the host (fatal error bits) or the device (nothing set) stopped.
