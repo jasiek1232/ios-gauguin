@@ -6,6 +6,7 @@
  *   audiod amp         release the amps' reset and read both CS35L41 IDs over I2C
  *   audiod adsp        boot the audio DSP (TrustZone PAS 1) and wait for its "ready"
  *   audiod state       the DSP's SMP2P state
+ *   audiod reason      the DSP's crash reason (SMEM item 423, the DT's qcom,smem-id)
  *   audiod apr         GLINK to the DSP, its APR channel, the audio core's state and service versions
  *
  * Hardware, from the phone's own device tree (port/dt/live.dts):
@@ -787,7 +788,7 @@ int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (argc < 2) {
-		fprintf(stderr, "usage: audiod gpio | amp | adsp | state | apr\n");
+		fprintf(stderr, "usage: audiod gpio | amp | adsp | state | reason | apr\n");
 		return 2;
 	}
 	pm_init();
@@ -809,6 +810,25 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(argv[1], "apr"))
 		return cmd_apr();
+	if (!strcmp(argv[1], "reason")) {
+		uint64_t pa;
+		uint32_t sz;
+		if (smem_get(SMEM_HOST_GLOBAL, 423, &pa, &sz) && smem_get(SMEM_HOST_ADSP, 423, &pa, &sz)) {
+			printf("reason: no SMEM item 423\n");
+			return 1;
+		}
+		char r[512] = { 0 };
+		uint32_t n = sz < sizeof(r) - 1 ? sz : sizeof(r) - 1;
+		for (uint32_t i = 0; i < n; i += 4) {
+			uint32_t w = rd32(pa + i);
+			memcpy(r + i, &w, i + 4 <= n ? 4 : n - i);
+		}
+		for (uint32_t i = 0; i < n; i++)
+			if (r[i] && (r[i] < 32 || r[i] > 126))
+				r[i] = '.';
+		printf("reason (%u bytes at %llx): \"%s\"\n", sz, (unsigned long long)pa, r);
+		return 0;
+	}
 	fprintf(stderr, "audiod: unknown command %s\n", argv[1]);
 	return 2;
 }
