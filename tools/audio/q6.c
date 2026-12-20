@@ -507,6 +507,21 @@ void q6_teardown(void)
 	}
 }
 
+/* harmless commands to each service: does it answer at all? (and does GLINK take our packets) */
+static int q6_probe(void)
+{
+	struct {
+		uint16_t port_id, reserved;
+	} PACKED s = { TDM_PORT, 0 };
+	uint32_t h = 0;
+	adsp_link_list();
+	int afe = q6_cmd(SVC_AFE, 0, AFE_PORT_CMD_DEVICE_STOP, &s, sizeof(s), 0, 1000, "probe: afe stop TERT_TDM_RX_0 (idle)");
+	q6_cmd(SVC_ASM, 0, ASM_CMD_SHARED_MEM_UNMAP_REGIONS, &h, 4, 0, 1000, "probe: asm unmap handle 0");
+	q6_core_ready(1);
+	adsp_link_list();
+	return afe < 0 ? -1 : 0;
+}
+
 int q6_tone(unsigned secs, unsigned hz, int dbfs)
 {
 	printf("[%6llu] q6: tone %u Hz at %d dBFS for %u s on TERT_TDM_RX_0 (48 kHz, 16-bit, 2 of 8 x 32-bit slots)\n",
@@ -528,6 +543,10 @@ int q6_tone(unsigned secs, unsigned hz, int dbfs)
 		pm_wr(pa + b * BUF_STRIDE, pcm, sizeof(pcm));
 
 	int rc = -1;
+	if (q6_probe()) {
+		printf("q6: the AFE does not answer\n");
+		goto out;
+	}
 	if (afe_clock(1))
 		goto out;
 	st.clock = 1;
@@ -584,6 +603,8 @@ int q6_tone(unsigned secs, unsigned hz, int dbfs)
 	       ms ? writes_done * 1000.0 / (double)ms : 0.0, write_errs, underflows);
 	rc = writes_done > 0 && !write_errs ? 0 : -1;
 out:
+	if (rc)
+		adsp_link_list();
 	q6_teardown();
 	/* let the last write-dones drain before the buffers can go */
 	uint64_t e = adsp_link_ms() + 200;

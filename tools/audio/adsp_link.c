@@ -48,6 +48,7 @@ struct chan {
 	struct { uint32_t size, iid; int busy; } ri[MAX_RINTENTS];
 	int nri;
 	adsp_rx_t cb;
+	unsigned tx, rx, rx_done;	/* packets sent, received; our packets the DSP has released */
 };
 static struct chan ch[MAX_CH];
 static int nch, version_done, intent_req_acked;
@@ -215,10 +216,20 @@ int adsp_link_is_open(const char *name)
 
 void adsp_link_list(void)
 {
-	for (int i = 0; i < nch; i++)
-		printf("glink: channel \"%s\": lcid %u rcid %u remote %s, ours %s%s, remote intents %d\n", ch[i].name,
-		       ch[i].lcid, ch[i].rcid, ch[i].remote_open ? "open" : "-", ch[i].local_open ? "open" : "-",
-		       ch[i].open_acked ? " (acked)" : "", ch[i].nri);
+	for (int i = 0; i < nch; i++) {
+		uint32_t lo = 0xffffffffu, hi = 0;
+		int busy = 0;
+		for (int k = 0; k < ch[i].nri; k++) {
+			lo = ch[i].ri[k].size < lo ? ch[i].ri[k].size : lo;
+			hi = ch[i].ri[k].size > hi ? ch[i].ri[k].size : hi;
+			busy += ch[i].ri[k].busy;
+		}
+		printf("glink: channel \"%s\": lcid %u rcid %u remote %s, ours %s%s, remote intents %d (%u-%u bytes, %d busy), "
+		       "sent %u, released %u, received %u\n",
+		       ch[i].name, ch[i].lcid, ch[i].rcid, ch[i].remote_open ? "open" : "-", ch[i].local_open ? "open" : "-",
+		       ch[i].open_acked ? " (acked)" : "", ch[i].nri, ch[i].nri ? lo : 0, hi, busy, ch[i].tx, ch[i].rx_done,
+		       ch[i].rx);
+	}
 }
 
 /* one command from the FIFO; 0 if incomplete */
@@ -310,6 +321,7 @@ static int rx_one(void)
 		c = by_rcid(p1);
 		if (!c)
 			break;
+		c->rx_done++;
 		for (int i = 0; i < c->nri; i++)
 			if (c->ri[i].iid == p2) {
 				if (cmd == CMD_RX_DONE)
@@ -353,6 +365,8 @@ static int rx_one(void)
 			uint32_t n = rxoff;
 			rxoff = 0;
 			c = by_rcid(p1);
+			if (c)
+				c->rx++;
 			if (c && c->local_open)
 				send_cmd(CMD_RX_DONE_W_REUSE, c->lcid, p2, NULL, 0);
 			if (c && c->cb && n <= sizeof(rxbuf))
@@ -456,6 +470,7 @@ int adsp_link_send(const char *name, const void *data, uint32_t len)
 		}
 		off += chunk;
 	}
+	c->tx++;
 	return 0;
 fail:
 	printf("glink: cannot send %u bytes on \"%s\" (remote intents %d)\n", len, name, c->nri);
