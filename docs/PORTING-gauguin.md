@@ -669,7 +669,7 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      - Not done: when audiod exits the DSP keeps running but its fastrpc streams fault and the sensors
        PD has no listener; audiod has to become a daemon before the DSP is left running. The root PD
        listener (AUDIOD_ROOTPD=1) is untested.
-   - **Speaker port and stream code; the AFE does not answer yet (2026-12-20).** `q6.c` now holds APR (moved out
+   - **Speaker port and stream code: the DSP plays a tone into the speaker port (2026-12-20).** `q6.c` now holds APR (moved out
      of audiod.c) plus the AFE/ADM/ASM path, after Xiaomi's own gauguin-r-oss audio-kernel
      (MiCode/vendor_qcom_opensource_audio-kernel 91b2cd73): the speaker is **TERT_TDM_RX_0** (port 0x9020,
      group 0x9120; not MI2S: vendor `mixer_paths_lagoonqrd.xml` and `audio_platform_info_intcodec.xml`),
@@ -694,8 +694,20 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
        again (rmtfs saw repeated assigns hang). Run 14: assign 0, PD created with 3145728 bytes, given back
        0 at exit; the PD no longer asks for apps_mem pages, but the AFE is still silent for 40 s.
        `AUDIOD_NOHEAP=1` skips it.
-     - Still to look at: after the create no new QRTR server appears and the PD asks the pd-mapper nothing;
-       next, ask the root PD's servreg notifier (0x42 instance 74) for the state of `msm/adsp/audio_pd`.
+     - **Servreg (run 15):** audiod registers as a listener with the DSP's servreg notifier (QRTR 0x42
+       instance 74, `REGISTER_LISTENER` 0x20, acks `STATE_UPDATED` 0x22 with 0x23) for root_pd, sensor_pd
+       and audio_pd: all three answer **UP** (0x1fffffff), audio_pd even before our create. Not the cause.
+     - **The cause: our APR header (run 16, 2026-12-20).** `hdr_field` was 0x150 = message type 1
+       (`APR_MSG_TYPE_CMD_RSP`): every packet was a *response*. Commands are type 2 (`SEQ_CMD`): 0x250
+       (apr.h `APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD, 5 words, 0)`). The core answered the "responses" anyway;
+       AFE and ASM dropped them. Fixed, the AFE answers at once and the whole path works: TER TDM IBIT
+       clock, group config/lane mask/enable, port config/slot mapping/start, ADM open (default topology,
+       COPP 0), ASM map/open/route/media format/run, then 502 buffers of 20 ms in 10.02 s (50/s real time),
+       **0 underflows, 0 write errors**, clean teardown, DSP stop, heap back to HLOS. **Step 2 done**: the
+       DSP plays a 1 kHz tone into TERT_TDM_RX_0. Nothing left the SoC: amps untouched, TDM pins not muxed.
+       (The heap and the servreg listener stay: stock does both; the heap was not what was missing.)
+     - Next (step 3): mux the TERT TDM pins, bring up the speaker cs35l41@40 with the volume capped low
+       (no speaker protection firmware), and play the tone through it.
      - One DSP restart (run 12, right after the previous run's exit stop) never reached ready in 30 s
        (state 0); the next run booted it normally. Intermittent.
      - **Phone reset**: after a run that left the DSP up with the audio PD (no listener, streams faulting),
