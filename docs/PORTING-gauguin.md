@@ -598,3 +598,23 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      clean Wi-Fi boots, not a long run: the 0122 diagnostics stay in, so a freeze in normal use logs the
      host state and the last 16 commands (with the log helper running). `sweetwifi=0` or
      /var/local/wland.off still turns Wi-Fi off, and `sweetqlink=0` drops the vote for an A/B test.
+   - **Sound, step 1 (2026-12-20): amps answer, audio DSP boots.** Hardware (live DT): speaker amp cs35l41@40
+     and earpiece amp cs35l41@41 ("RCV") on qupv3_se7_i2c = i2c@984000 (QUP wrapper 1 SE1, gpio27/28 function
+     qup11), one reset line gpio47 for both; they are fed from LPASS tertiary MI2S, which the audio DSP owns
+     (sound card qcom,kona-asoc-snd "lito-lagoonqrd-snd-card", all ports msm-dai-q6). Xiaomi didn't publish the
+     audio techpack; mainline Linux's cs35l41 and qdsp6 (q6afe/q6asm/q6adm) drivers are the reference. ios-flame
+     has no audio. The ADSP firmware (adsp.mdt + .bNN) was already in /var/local/fw/modem.
+     New tool tools/audio/audiod.c (workflow audio; wland's pmem.c/smem.c from the same ios-flame commit),
+     installed as /usr/local/bin/audiod, run by hand over SSH (not started at boot):
+     - `audiod gpio`: before, gpio47 was an input pulled down (amps held in reset); SDA/SCL read high.
+     - `audiod amp`: GCC wrap1 S1 clock (vote 0x52000 bit 21, RCG 0x22148, CBCR 0x22144), GENI I2C as
+       gauguin_haptic.c, gpio47 driven high. Both amps answer: DEVID 0x00035a41, REVID 0xb2, OTPID 1,
+       PWR_CTRL1 0 (GLOBAL_EN off, standby). Linux's driver checks DEVID 0x35a40; what the low bit means is
+       still open.
+     - `audiod adsp`: votes lcx.lvl / lmx.lvl index 5 (corner 384, the DT's vdd_lpi_cx/mx), creates SMP2P out
+       item 429 (SMEM host 2, IPCC client 3 signal 2), loads the relocatable image (34 segments, 0x89200000-
+       0x8ba00000, 19.1 MB) into pil_adsp_mem 0x88d00000+0x2800000 via PAS 1 (init 0/0, mem setup 0/0,
+       auth+reset 0/0) after the AOP load_state message. Ready after 100 ms: slave-kernel = 6 (ready,
+       handover); inbound item 443 also has "smp2p" and "sleepstate_see" entries. No faults, wland unaffected.
+     Next (step 2): the DSP's GLINK edge and APR (q6core ready, AFE port start on tertiary MI2S RX, an ASM
+     playback stream with a shared-memory buffer), then a test tone; amp setup is step 3.
