@@ -13,6 +13,8 @@
  *   audiod apr         GLINK to the DSP, its APR channel, the audio core's state and service versions
  *   AUDIOD_TONE=SECS audiod run ...: also play a 1 kHz tone at -20 dBFS into the speaker port (TERT TDM),
  *                      amps untouched, TDM pins not muxed: the DSP plays into its own port (q6.c)
+ *   AUDIOD_NOHEAP=1    create the audio PD without its 3 MiB remote heap (nothing hyp-assigned)
+ *   AUDIOD_KEEP=1      leave the DSP running at exit (its remote heap then stays with it)
  *
  * Hardware, from the phone's own device tree (port/dt/live.dts):
  *   - speaker amp cs35l41@40, earpiece amp cs35l41@41 ("RCV") on qupv3_se7_i2c,
@@ -855,6 +857,89 @@ static void write_socinfo(void)
 static const uint16_t dsp_sids[] = { 0x1003, 0x1004, 0x1005, 0x1001 };
 
 /*
+ * The audio PD's remote heap, as msm adsprpc gives it at INIT_CREATE_STATIC: 3 MiB of contiguous
+ * DRAM (quic/fastrpc's memlen) hyp-assigned from HLOS to the DT's qcom,adsp-remoteheap-vmid
+ * <0x16 0x25>, read/write/exec each (secure_buffer.c hyp_assign_phys: SIP call MP 0xc, 0x16).
+ * Once assigned, this side may not touch it: it is given back only after the DSP has stopped, and
+ * freed only if that worked. pmem allocations outlive the process, so a crash leaks it (safely).
+ */
+#define VMID_HLOS	3u
+#define PERM_RWX	7u
+#define SCM_MEM_ASSIGN	0x42000c16ull
+#define RHEAP_SIZE	(3u << 20)
+static const uint32_t rheap_vm[2] = { 0x16, 0x25 };
+static uint64_t rheap_pa;
+static int rheap_state;	/* 0 none, 1 HLOS's, 2 the DSP's, -1 unknown: never freed */
+static int dsp_stopped;
+
+static int64_t hyp_assign(uint64_t pa, uint64_t size, const uint32_t *src, unsigned nsrc,
+			  const uint32_t *dst, unsigned ndst)
+{
+	struct { uint64_t addr, size; } info = { pa, size };
+	struct { uint32_t vm, perm; uint64_t ctx; uint32_t ctx_size, pad; } d[2];
+	uint64_t b = pm_alloc(4096, 4096);
+	if (!b || ndst > 2)
+		return -1000;
+	memset(d, 0, sizeof(d));
+	for (unsigned i = 0; i < ndst; i++) {
+		d[i].vm = dst[i];
+		d[i].perm = PERM_RWX;
+	}
+	/* args 3..9 go in a buffer at x5 (scm.c allocate_extra_arg_buffer) */
+	uint64_t ext[7] = { 4ull * nsrc, b + 128, sizeof(d[0]) * ndst, 0, 0, 0, 0 };
+	pm_wr(b, &info, sizeof(info));
+	pm_wr(b + 64, src, 4 * nsrc);
+	pm_wr(b + 128, d, sizeof(d[0]) * ndst);
+	pm_wr(b + 256, ext, sizeof(ext));
+	/* SCM_ARGS(7, RO, VAL, RO, VAL, RO, VAL, VAL) */
+	uint64_t x[8] = { SCM_MEM_ASSIGN, 7 | 1u << 4 | 1u << 8 | 1u << 12, b, sizeof(info), b + 64, b + 256, 0, 0 };
+	pm_smc(x);
+	pm_free(b);
+	return (int64_t)x[0];
+}
+
+static uint64_t rheap_get(void)
+{
+	if (getenv("AUDIOD_NOHEAP"))
+		return 0;
+	uint64_t pa = pm_alloc(RHEAP_SIZE, 4u << 20);
+	if (!pa || pa + RHEAP_SIZE > 0x100000000ull) {	/* the DT's alloc-ranges: below 4 GiB */
+		printf("rheap: no 3 MiB below 4 GiB (%#llx)\n", (unsigned long long)pa);
+		if (pa)
+			pm_free(pa);
+		return 0;
+	}
+	rheap_pa = pa;
+	rheap_state = 1;
+	uint32_t hlos = VMID_HLOS;
+	int64_t rc = hyp_assign(pa, RHEAP_SIZE, &hlos, 1, rheap_vm, 2);
+	printf("rheap: %u KiB at %#llx assigned to VMs 0x16, 0x25 -> %lld\n", RHEAP_SIZE >> 10,
+	       (unsigned long long)pa, (long long)rc);
+	if (rc) {
+		rheap_state = -1;	/* may be half-assigned: kept, never touched */
+		return 0;
+	}
+	rheap_state = 2;
+	return pa;
+}
+
+static void rheap_put(void)
+{
+	if (rheap_state == 1) {
+		pm_free(rheap_pa);
+	} else if (rheap_state == 2 && dsp_stopped) {
+		uint32_t hlos = VMID_HLOS;
+		int64_t rc = hyp_assign(rheap_pa, RHEAP_SIZE, rheap_vm, 2, &hlos, 1);
+		printf("rheap: given back to HLOS -> %lld%s\n", (long long)rc, rc ? " (kept, not freed)" : "");
+		if (!rc)
+			pm_free(rheap_pa);
+	} else if (rheap_state) {
+		printf("rheap: %#llx left with the DSP (not freed)\n", (unsigned long long)rheap_pa);
+	}
+	rheap_state = 0;
+}
+
+/*
  * At exit the DSP goes down too (unless AUDIOD_KEEP): left running, its PDs have no listener and its
  * streams fault, and one left with the audio PD took the whole phone down minutes later.
  */
@@ -863,7 +948,7 @@ static void stop_at_exit(void)
 	if (getenv("AUDIOD_KEEP"))
 		return;
 	printf("run: stopping the DSP (no one serves it after we exit)\n");
-	cmd_stop();
+	dsp_stopped = cmd_stop() == 0;
 }
 
 /* while we wait for the DSP: its links, SSR, the sensors PD's file server, SMMU faults */
@@ -893,6 +978,7 @@ static int cmd_run(unsigned secs)
 	if (dsp_smmu_init(dsp_sids, 4))
 		return 1;
 	atexit(dsp_smmu_shutdown);	/* runs last: the streams fault, then the memory goes */
+	atexit(rheap_put);	/* after the DSP has stopped */
 	atexit(stop_at_exit);
 	atexit(q6_teardown);	/* runs first */
 	signal(SIGINT, on_signal);
@@ -917,8 +1003,10 @@ static int cmd_run(unsigned secs)
 		if (!sns && frpc_channel_open())
 			sns = frpc_attach("sensors", 2) ? -1 : 1;
 		/* the audio PD (AFE, ADM, ASM live there) is created from our side, as audioadsprpcd does */
-		if (!aud && sns && frpc_channel_open())
-			aud = frpc_create_static("audiopd", 1, 0, 0) ? -1 : 1;
+		if (!aud && sns && frpc_channel_open()) {
+			uint64_t h = rheap_get();
+			aud = frpc_create_static("audiopd", 1, h, h ? RHEAP_SIZE : 0) ? -1 : 1;
+		}
 		if (want_root && !root && sns && frpc_channel_open())
 			root = frpc_attach("root", 0) ? -1 : 1;
 		if (dsp_state != 0xffffffffu && (dsp_state & 1)) {

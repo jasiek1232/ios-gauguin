@@ -839,8 +839,8 @@ int frpc_attach(const char *name, uint32_t pd)
 
 /*
  * Create a static PD by name ("audiopd": pd 1), as adsprpc's INIT_CREATE_STATIC: handle 1 (process
- * group), method 8, in {pgid, name length, pages}, the name, one page {addr, size} (the remote heap;
- * none here: heap_len 0), from the kernel. Then its listener, like an attached PD's.
+ * group), method 8, in {pgid, name length, pages}, the name, one page {addr, size} (the remote heap,
+ * physical, already hyp-assigned to the DSP; none if heap_len is 0), from the kernel. Then its listener, like an attached PD's.
  */
 int frpc_create_static(const char *name, uint32_t pd, uint64_t heap_pa, uint32_t heap_len)
 {
