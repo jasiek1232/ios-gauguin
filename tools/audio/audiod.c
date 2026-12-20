@@ -1076,13 +1076,13 @@ static void run_idle(void);
  * The plug-in writes interleaved stereo S16 at 48 kHz into the FIFO SERVE_FIFO in writes of at most
  * PIPE_BUF bytes (so each is whole or refused). Here they go into a ring, mixed to mono for the one
  * speaker; a play session (q6_play: AFE port, stream, amp) runs while samples keep coming and stops
- * after SERVE_IDLE_MS without any. The ring's level is kept between SERVE_LOW and SERVE_HIGH frames
- * (a fill drops the excess), which bounds the latency and absorbs the host/DSP clock drift.
+ * after SERVE_IDLE_MS without any. The FIFO is read only while the ring holds less than SERVE_HIGH
+ * frames: a blocking writer (cat FILE > FIFO) is paced by the DSP, and the plug-in's non-blocking
+ * writes are refused while audiod is behind. That bounds the latency (ring plus pipe buffer).
  */
 #define SERVE_FIFO	"/var/tmp/sweetaudio.pcm"
 #define SERVE_RING	24000u		/* frames: 500 ms */
-#define SERVE_HIGH	9600u		/* 200 ms */
-#define SERVE_LOW	2880u		/* 60 ms */
+#define SERVE_HIGH	4800u		/* 100 ms */
 #define SERVE_IDLE_MS	2000u
 static int serve_fd = -1;
 static int16_t serve_ring[SERVE_RING];
@@ -1090,7 +1090,7 @@ static unsigned serve_head, serve_tail;	/* frames, free-running */
 static uint8_t serve_part[4];
 static unsigned serve_npart;
 static uint64_t serve_last_ms;
-static unsigned long serve_in, serve_dropped, serve_trimmed, serve_sessions;
+static unsigned long serve_in, serve_dropped, serve_sessions;
 
 static int serve_open(void)
 {
@@ -1119,7 +1119,11 @@ static int serve_pump(void)
 	uint8_t b[4096];
 	int got = 0;
 	for (;;) {
-		ssize_t n = read(serve_fd, b, sizeof b);
+		unsigned level = serve_head - serve_tail;
+		if (level >= SERVE_HIGH)
+			break;
+		size_t want = (size_t)(SERVE_HIGH - level) * 4 - serve_npart;
+		ssize_t n = read(serve_fd, b, want < sizeof b ? want : sizeof b);
 		if (n <= 0)
 			break;
 		got = 1;
@@ -1146,11 +1150,6 @@ static unsigned serve_fill(int16_t *pcm, unsigned frames)
 {
 	serve_pump();
 	unsigned level = serve_head - serve_tail;
-	if (level > SERVE_HIGH) {
-		serve_trimmed += level - SERVE_LOW;
-		serve_tail = serve_head - SERVE_LOW;
-		level = SERVE_LOW;
-	}
 	unsigned n = level < frames ? level : frames;
 	for (unsigned i = 0; i < frames; i++) {
 		int16_t v = i < n ? serve_ring[serve_tail++ % SERVE_RING] : 0;
@@ -1173,12 +1172,11 @@ static void serve_poll(void)
 	if (serve_fd < 0 || !serve_pump())
 		return;
 	serve_sessions++;
-	unsigned long in0 = serve_in, dr0 = serve_dropped, tr0 = serve_trimmed;
+	unsigned long in0 = serve_in, dr0 = serve_dropped;
 	printf("[%6llu] serve: samples arrive: session %lu\n", (unsigned long long)adsp_link_ms(), serve_sessions);
 	int rc = q6_play(0, &serve_src);
-	printf("[%6llu] serve: session %lu %s: %lu frames in, %lu dropped (ring full), %lu trimmed (latency)\n",
-	       (unsigned long long)adsp_link_ms(), serve_sessions, rc ? "FAILED" : "ended (idle)", serve_in - in0,
-	       serve_dropped - dr0, serve_trimmed - tr0);
+	printf("[%6llu] serve: session %lu %s: %lu frames in, %lu dropped\n", (unsigned long long)adsp_link_ms(),
+	       serve_sessions, rc ? "FAILED" : "ended (idle)", serve_in - in0, serve_dropped - dr0);
 	serve_head = serve_tail = 0;
 	serve_npart = 0;
 	if (rc) {
@@ -1186,7 +1184,8 @@ static void serve_poll(void)
 		uint64_t e = adsp_link_ms() + 1000;
 		while (adsp_link_ms() < e)
 			run_idle();
-		serve_pump();
+		while (serve_pump())
+			serve_head = serve_tail = 0;
 		serve_head = serve_tail = 0;
 	}
 }
