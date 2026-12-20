@@ -854,6 +854,18 @@ static void write_socinfo(void)
 /* stock DT: fastrpc compute banks 10-12 for the ADSP, and the audio ion stream (buffers for ASM) */
 static const uint16_t dsp_sids[] = { 0x1003, 0x1004, 0x1005, 0x1001 };
 
+/*
+ * At exit the DSP goes down too (unless AUDIOD_KEEP): left running, its PDs have no listener and its
+ * streams fault, and one left with the audio PD took the whole phone down minutes later.
+ */
+static void stop_at_exit(void)
+{
+	if (getenv("AUDIOD_KEEP"))
+		return;
+	printf("run: stopping the DSP (no one serves it after we exit)\n");
+	cmd_stop();
+}
+
 /* while we wait for the DSP: its links, SSR, the sensors PD's file server, SMMU faults */
 static void run_idle(void)
 {
@@ -880,8 +892,9 @@ static int cmd_run(unsigned secs)
 	/* the DSP's fastrpc streams get their page-table bank before it boots */
 	if (dsp_smmu_init(dsp_sids, 4))
 		return 1;
-	atexit(dsp_smmu_shutdown);
-	atexit(q6_teardown);	/* runs first: the stream stops before its memory goes */
+	atexit(dsp_smmu_shutdown);	/* runs last: the streams fault, then the memory goes */
+	atexit(stop_at_exit);
+	atexit(q6_teardown);	/* runs first */
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 	signal(SIGHUP, on_signal);
