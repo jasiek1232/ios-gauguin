@@ -730,6 +730,20 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
        the -10 dB digital cap and gain 0 until a limiter exists.
      - Next (step 4): a "Speaker" output device in the SweetHaptics HAL plug-in feeding the ASM stream, and
        audiod as a daemon (DSP, PDs and stream kept up) instead of a one-shot run.
+   - **Sound, step 4 design (2026-12-20, not started in code).** From SweetHaptics.c and HAPTICS-design.md:
+     - Plug-in: replace the `Speaker (silent)` device (UID `SweetHaptics_Silent`, frames discarded) with a
+       real one. UID **`Speaker`**: VirtualAudio's DeviceFactory picks the device class by physical UID
+       ("Speaker" is in its list), so it should build the default/speaker VADs on it, as `Actuator` did for
+       haptics. Stereo Float32, 48 kHz; WriteMix converts to S16 (speaker = right channel, or mono mix) and
+       hands it on without blocking (drop on overrun, count drops).
+     - Transport plug-in -> audiod: mediaserverd's sandbox allowed `/dev/vib`; a unix socket or FIFO under
+       /var may be denied. Try a socket first and log the open result via `/dev/vib`; fallback is a small
+       kernel ring node (like `/dev/vibpcm`) that audiod reads.
+     - audiod daemon mode (`audiod serve`): boot the DSP and PDs once, keep the ASM stream and AFE port up
+       while samples arrive, fill the DMA buffers from the ring (silence on underrun), amp on at first
+       samples and off (plus port stop, pins to sleep) after ~2 s idle; keep the -10 dB / gain 0 cap;
+       stop the DSP on exit. Started by hand over SSH first; a launchd plist only with the user's OK.
+     - Test: a ringtone preview in Settings, then the volume buttons.
      - One DSP restart (run 12, right after the previous run's exit stop) never reached ready in 30 s
        (state 0); the next run booted it normally. Intermittent.
      - **Phone reset**: after a run that left the DSP up with the audio PD (no listener, streams faulting),
