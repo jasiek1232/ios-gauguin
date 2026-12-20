@@ -744,6 +744,20 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
        samples and off (plus port stop, pins to sleep) after ~2 s idle; keep the -10 dB / gain 0 cap;
        stop the DSP on exit. Started by hand over SSH first; a launchd plist only with the user's OK.
      - Test: a ringtone preview in Settings, then the volume buttons.
+   - **Sound, step 4 progress (2026-12-20).** Code in place, plug-in **not installed yet** (user: not yet).
+     - `audiod serve` (tools/audio/audiod.c): DSP and PDs as `run`, until SIGTERM (then the DSP stops and the
+       heap goes back). FIFO `/var/tmp/sweetaudio.pcm` (0666), stereo S16 48 kHz, mixed to mono; read only
+       while the ring holds < 100 ms, so a blocking writer is paced by the DSP. A session (`q6_play`, the
+       tone code with a sample source) runs while samples come, ends after 2 s without any.
+     - Test serve1: `cat beeps.raw > /var/tmp/sweetaudio.pcm` (3 x 0.5 s 660 Hz, -20 dBFS, at -30 dB):
+       session started on arrival, 144000 frames played in real time, 0 underflows, amp off on idle. Not
+       listened to (user had headphones on).
+     - SweetHaptics (built, commit 926ce34): device 4 is now UID/name `Speaker`; WriteMix -> S16 -> FIFO,
+       non-blocking PIPE_BUF writes, F_SETNOSIGPIPE, all-zero cycles skipped, open errors logged via
+       `/dev/vib`. To install: keep the current bundle as `/var/local/SweetHaptics.driver.v6`, copy the new
+       one to `/System/Library/Audio/Plug-Ins/HAL/`, restart mediaserverd, start `audiod serve`, then a
+       ringtone preview. Open: whether VirtualAudio adopts a `Speaker` UID device without more properties
+       (data sources, volume), and whether mediaserverd's sandbox lets the plug-in open the FIFO.
      - One DSP restart (run 12, right after the previous run's exit stop) never reached ready in 30 s
        (state 0); the next run booted it normally. Intermittent.
      - **Phone reset**: after a run that left the DSP up with the audio PD (no listener, streams faulting),
