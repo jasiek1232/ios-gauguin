@@ -502,7 +502,7 @@ sh_prop(AudioObjectID obj, const AudioObjectPropertyAddress *a, UInt32 qsize, co
 		UInt32 u;
 		Float64 f;
 		CFStringRef s;
-		AudioObjectID ids[2];
+		AudioObjectID ids[3];
 		AudioValueRange range;
 		AudioStreamBasicDescription asbd;
 		AudioStreamRangedDescription ranged;
