@@ -32,6 +32,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#include <math.h>
+#include <stdlib.h>
+#include <sys/stat.h>
 
 #define kPlugIn		kAudioObjectPlugInObject	/* 1 */
 #define kDevice		2
@@ -73,6 +76,32 @@ static int gPCM = -1;
 static float gCarry;
 static int gHaveCarry;
 static unsigned long gFramesOut, gDropped;
+
+/*
+ * Feel tuning, read from kConfPath (key=value lines) and re-read whenever the
+ * file changes, so settings apply to the next tap without restarting
+ * mediaserverd:
+ *   gain=F      output scale, clipped at full scale (default 1.0)
+ *   mode=pass   send iOS's waveform as is (default)
+ *   mode=f0     keep iOS's envelope but replace the carrier with a sine at f0
+ *               (the LRA's resonance), which an LRA turns into more force
+ *   f0=HZ       carrier for mode=f0 (default 205, the AW8624 LRA)
+ *   release=MS  envelope release for mode=f0 (default 8)
+ *   capture=1   append non-silent input blocks (float32, 48 kHz) to kCapPath
+ */
+#define kConfPath	"/var/local/sweethaptics.conf"
+#define kCapPath	"/var/tmp/sh-cap.f32"
+#define kCapMax		(16u << 20)
+static struct {
+	float gain, f0, release;
+	int f0mode, capture;
+} gCfg = { 1.0f, 205.0f, 8.0f, 0, 0 };
+static struct timespec gConfTime;
+static unsigned long gConfCheck;
+static float gEnv;
+static double gPhase;
+static int gCap = -1;
+static unsigned long gCapBytes;
 
 /* ---- logging through /dev/vib ("log TEXT" -> console "VIBLOG: TEXT") ---- */
 
@@ -653,7 +682,60 @@ SH_BeginIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 clie
 	return 0;
 }
 
-/* WriteMix: float [-1, 1] at 48 kHz -> int8 at 24 kHz (pairs averaged) -> /dev/vibpcm */
+static void
+sh_conf(void)
+{
+	struct stat st;
+	if (stat(kConfPath, &st) != 0) {
+		st.st_mtimespec.tv_sec = 0;
+		st.st_mtimespec.tv_nsec = 0;
+	}
+	if (st.st_mtimespec.tv_sec == gConfTime.tv_sec && st.st_mtimespec.tv_nsec == gConfTime.tv_nsec) {
+		return;
+	}
+	gConfTime = st.st_mtimespec;
+	float gain = 1.0f, f0 = 205.0f, rel = 8.0f;
+	int f0mode = 0, capture = 0;
+	FILE *f = fopen(kConfPath, "r");
+	char line[128];
+	while (f && fgets(line, sizeof line, f)) {
+		char *v = strchr(line, '=');
+		if (!v) {
+			continue;
+		}
+		*v++ = 0;
+		if (!strcmp(line, "gain")) {
+			gain = strtof(v, NULL);
+		} else if (!strcmp(line, "f0")) {
+			f0 = strtof(v, NULL);
+		} else if (!strcmp(line, "release")) {
+			rel = strtof(v, NULL);
+		} else if (!strcmp(line, "mode")) {
+			f0mode = !strncmp(v, "f0", 2);
+		} else if (!strcmp(line, "capture")) {
+			capture = atoi(v);
+		}
+	}
+	if (f) {
+		fclose(f);
+	}
+	gCfg.gain = (gain > 0.0f && gain <= 8.0f) ? gain : 1.0f;
+	gCfg.f0 = (f0 >= 50.0f && f0 <= 500.0f) ? f0 : 205.0f;
+	gCfg.release = (rel >= 1.0f && rel <= 100.0f) ? rel : 8.0f;
+	gCfg.f0mode = f0mode;
+	if (capture && gCap < 0) {
+		gCap = open(kCapPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+		gCapBytes = 0;
+	} else if (!capture && gCap >= 0) {
+		close(gCap);
+		gCap = -1;
+	}
+	gCfg.capture = capture;
+	vlog("conf: gain %.2f mode %s f0 %.0f release %.0f ms capture %d (fd %d)", gCfg.gain,
+	    gCfg.f0mode ? "f0" : "pass", gCfg.f0, gCfg.release, capture, gCap);
+}
+
+/* WriteMix: float [-1, 1] at 48 kHz -> int8 at 24 kHz (pairs averaged, tuned) -> /dev/vibpcm */
 static OSStatus
 SH_DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjectID stream, UInt32 client, UInt32 op,
     UInt32 frames, const AudioServerPlugInIOCycleInfo *info, void *main, void *secondary)
@@ -675,17 +757,43 @@ SH_DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjectID 
 	if (calls++ == 0) {
 		vlog("first WriteMix, %u frames", frames);
 	}
+	if (gConfCheck == 0 || gFramesOut - gConfCheck >= 12000) {	/* every 250 ms */
+		gConfCheck = gFramesOut + 1;
+		sh_conf();
+	}
 	const float *in = main;
+	if (gCap >= 0 && gCapBytes < kCapMax) {
+		for (UInt32 i = 0; i < frames; i++) {
+			if (in[i] != 0.0f) {
+				ssize_t cw = write(gCap, in, frames * sizeof(float));
+				gCapBytes += cw > 0 ? (unsigned long)cw : 0;
+				break;
+			}
+		}
+	}
+	const float rel = expf(-1.0f / (gCfg.release * 0.001f * 48000.0f));
+	const double dphi = 2.0 * M_PI * gCfg.f0 / 24000.0;
 	int8_t outb[2048];
 	unsigned n = 0, any = 0;
 	for (UInt32 i = 0; i < frames && n < sizeof(outb); i++) {
 		float x = in[i];
+		float ax = fabsf(x);
+		gEnv = ax > gEnv ? ax : gEnv * rel;
 		if (!gHaveCarry) {
 			gCarry = x;
 			gHaveCarry = 1;
 			continue;
 		}
-		float m = (gCarry + x) * 0.5f * 127.0f;
+		float m;
+		if (gCfg.f0mode) {
+			m = gEnv < 1e-4f ? 0.0f : gEnv * (float)sin(gPhase) * gCfg.gain * 127.0f;
+			gPhase += dphi;
+			if (gPhase > 2.0 * M_PI) {
+				gPhase -= 2.0 * M_PI;
+			}
+		} else {
+			m = (gCarry + x) * 0.5f * gCfg.gain * 127.0f;
+		}
 		gHaveCarry = 0;
 		if (m > 127.0f) {
 			m = 127.0f;
