@@ -532,3 +532,6 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      it on). Root images: `sweet-root-tweaks.py --keep-virtualaudio`, then install SweetHaptics.driver
      (haptics workflow) into /System/Library/Audio/Plug-Ins/HAL. Image: shim-boot-hap121.img (kernel 0121,
      ADT shim/out/gauguin-hap.adt from mkadt, rtp120's boot-args without sweetvib=1).
+     **Confirmed (hap121 boot, 2026-12-20):** no sweetvib boot-arg; the driver came up from the ADT node
+     (`/dev/vib`, `/dev/vibpcm`), VirtualAudio built the actuator VAD on SweetHaptics' `Actuator`, and a
+     Ringtone → Haptics pattern buzzed (user-tested).
