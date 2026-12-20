@@ -758,6 +758,23 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
        one to `/System/Library/Audio/Plug-Ins/HAL/`, restart mediaserverd, start `audiod serve`, then a
        ringtone preview. Open: whether VirtualAudio adopts a `Speaker` UID device without more properties
        (data sources, volume), and whether mediaserverd's sandbox lets the plug-in open the FIFO.
+   - **Sound, step 4: plug-in installed, iOS does not route to it yet (2026-12-20).** Installed with the user's OK
+     (original bundle `/var/local/SweetHaptics.driver.v6`, first Speaker build `.v7`). mediaserverd is fine
+     and haptics still work. VirtualAudio adopts the device as `Device_Speaker_Aspen` (ports `pspk`, `pspr`
+     telemetry, `pstp` tap), and MediaExperience lists "New port: Speaker (kpsp)", but a ringtone preview
+     still plays to `vdef` on **`pnul` (Null_Device)**: no StartIO on the Speaker, nothing reaches audiod.
+     Findings (unified log; `OSLOGDUMP_FLAGS=0x3 oslogdump -l SECS` adds info/debug messages):
+     - VirtualAudio admits only some devices (Actuator, Null) until "SerializationContext is ready.
+       Allowing all devices"; the default route (`rplc`) is built before that, so on pnul. The Speaker
+       arrives ~100 ms later. Publishing it 10 s later (plug-in `spkdelay`, default 10) changes nothing.
+     - On the Speaker's port update the RoutingManager tries "to find a valid replacement route", finds
+       none (no "Found a valid replacement route"), and keeps pap -> pnul ("Redundant concrete route(s)").
+       So the routing database for category csav has no route the Speaker port satisfies, or rejects it.
+     - UID `Codec` (spkuid=Codec) is rejected: "The HAL returned input stream size of 0" (needs inputs).
+     - Routing classes in use: `RoutingSettings_N71`, `RoutingHandler_Playback_GenericConfig1`.
+     Next: find the csav routes in VirtualAudio's routing database (product-dependent: "Unknown product ID
+     (%d): unable to return a valid iOS RoutingDatabase") and what the Speaker port lacks; or test whether
+     an explicit pick (Control Center output picker) can route to it at all.
      - One DSP restart (run 12, right after the previous run's exit stop) never reached ready in 30 s
        (state 0); the next run booted it normally. Intermittent.
      - **Phone reset**: after a run that left the DSP up with the audio PD (no listener, streams faulting),
