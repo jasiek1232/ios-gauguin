@@ -214,3 +214,22 @@ For new root images: `sudo tools/sweet-root-tweaks.py --keep-virtualaudio MOUNTE
 still disables it, for sweet). Left to do: gain/feel tuning, whether the silent speaker device is still
 needed, the "Could not get CMSession" client error, and making sweetvib=1 plus the haptics ADT the
 gauguin default.
+
+## Feel tuning (started 2026-12-20, set aside)
+
+The plug-in now reads `/var/local/sweethaptics.conf` (key=value, re-read when the file changes, no
+mediaserverd restart): `gain=F`, `mode=pass|f0`, `f0=HZ` (default 205), `release=MS`, `capture=1`
+(appends non-silent input to `/var/tmp/sh-cap.f32`, float32 48 kHz). Installed with
+`gain=1 mode=pass capture=0`, i.e. same output as before; previous build in
+`/var/local/SweetHaptics.driver.v5`.
+
+User test (rtp120, three Ringtone patterns): they buzz but **feel the same; the patterns are hard
+to tell apart.** The capture (13.7 s) shows why that is plausible:
+- iOS drives near full scale (peak 1.0, RMS 0.47) with a carrier of about 143 Hz, not the LRA's 205 Hz.
+- The patterns differ mainly by short gaps (50–100 ms) between full-level bursts.
+- Those gaps are likely lost: the kernel ring holds about 250 ms, the plug-in only skips writes for
+  whole silent blocks, and the chip brakes only when the ring runs dry, so the LRA keeps ringing
+  through short gaps.
+
+Ideas for later: write silence (zeros) instead of skipping, so gaps reach the chip in time; a much
+smaller kernel ring; brake on each gap (or let the chip's own brake run); then try `mode=f0`.
