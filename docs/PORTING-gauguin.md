@@ -641,3 +641,31 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      Both ways forward need DSP DMA to our memory through the apps SMMU (DT: audio ion iommus <&apps_smmu
      0x1001 0x0>, sid mask 0xf; fastrpc has its own context banks): the APR playback buffer, and fastrpc's
      argument buffers. The audio core can be used within the 40 s window meanwhile (audiod run restarts it).
+   - **fastrpc server: the DSP stays up (2026-12-20).** audiod now serves the sensors PD like stock sscrpcd
+     does, and the DSP ran 300 s with no crash (before: dead at 40 s every time). Pieces:
+     - `dsp_smmu.c`: fastrpc addresses are 32 bits (the session's bank number goes in bits 32+), and pmem
+       buffers lie above 4 GiB (e.g. 0x105ca8000), so a translation-off bank (wland's WLAN stream) does
+       not work. The stock fastrpc streams (compute banks 10-12: SIDs 0x1003, 0x1004, 0x1005, mask 0) get
+       SMRs 6-8 -> CB5 with a stage-1 page table (4 KiB granule, T0SZ 32, IOVA 0x80000000 + 64 MiB,
+       non-cacheable, faults terminate and are logged). On exit (also SIGINT/TERM/HUP) the S2CRs go to
+       fault first, then the buffers are freed (pmem keeps buffers past exit); the next run reuses the
+       SMRs and bank. SMMU: sCR0 0x00220406, ID2 0x5111, 71 SMRs, 63 banks.
+     - `fastrpc.c` (own code, from the downstream adsprpc layout and Qualcomm's quic/fastrpc IDLs;
+       hexagonrpc used as a reference only, GPL-3): invokes on fastrpcglink-apps-dsp, session bank 3;
+       INIT_ATTACH to the sensors PD (pd 2), adsp_default_listener open + register, listener init2,
+       then next2 carries the DSP's reverse calls: apps_remotectl, apps_std, apps_mem (INIT_MMAP),
+       adspmsgd_apps. Files are served from `/var/local/fw/adsp-fs` on the phone (not in git):
+       `vendor/etc/sensors/` from `research/vendor/vendor.img` and `persist/sensors/` copied from
+       `port/backup/persist.img` (both read with `debugfs -R "rdump ..."`; the images are unchanged),
+       plus `sys/devices/soc0/*`, which audiod writes from SMEM item 137 (platform 35 "GAUGUIN",
+       soc_id 459, revision 1.0, platform_version 1638400, subtype 0). Writes are allowed only
+       under the persist/ copy; `..` is resolved by component and must not leave the root.
+     - Sequence seen: hw_platform, sns_reg_config, the six soc0 files, the registry dir (119 files),
+       the 41 config JSONs; it then rewrites registry entries through `registry/../temp.json` + rename.
+       Without the soc0 files and config it failed 5 s in: "SNS_REG_INIT ... sns_registry_sensor.c:94".
+     - Run (audiod-run6): ready 116 ms, attach -> 0, 1507 reverse calls, 0 SMMU faults, 0 missing
+       files, audio core ready, DSP alive at 300 s. Fixed on the way: after `audiod stop` the state
+       reads 0x10e (ready stays set next to stop-ack), which `run` took for a running DSP.
+     - Not done: when audiod exits the DSP keeps running but its fastrpc streams fault and the sensors
+       PD has no listener; audiod has to become a daemon before the DSP is left running. The root PD
+       listener (AUDIOD_ROOTPD=1) is untested.
