@@ -1,0 +1,43 @@
+diff --git a/bsd/dev/gauguin_power.c b/bsd/dev/gauguin_power.c
+index 5f699c9..8e50736 100644
+--- a/bsd/dev/gauguin_power.c
++++ b/bsd/dev/gauguin_power.c
+@@ -169,10 +169,14 @@ gauguin_power_wake(void)
+ 	thread_wakeup(&power_event);
+ }
+ 
++/* Result of the boot-time vote: -1 not voted (sweetqlink=0), else its errno. */
++static int qlink_vote_err = -1;
++
+ static void
+ power_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+ 	uint64_t last_log = 0, still_since = mach_absolute_time(), sec, now;
++	unsigned nlog = 0;
+ 	int32_t tmax_seen = INT32_MIN;
+ 	uint32_t util[NCPU], umax[2] = { 0, 0 };
+ 	nanoseconds_to_absolutetime(1000000000ULL, &sec);
+@@ -243,6 +247,15 @@ power_thread(void *arg __unused, wait_result_t wr __unused)
+ 			    stage, cur_idx[0] < lut_n[0] ? lut_mhz[0][cur_idx[0]] : 0,
+ 			    cur_idx[1] < lut_n[1] ? lut_mhz[1][cur_idx[1]] : 0, umax[0], umax[1], glvl,
+ 			    gpu_active ? "active" : "idle", gbw);
++			/* The boot-time line is printed before USB networking is up: repeat it each minute. */
++			if (nlog++ % 12 == 0) {
++				if (qlink_vote_err < 0) {
++					LOG("qphy.lvl (UFS ref clock) not voted (sweetqlink=0)\n");
++				} else {
++					LOG("qphy.lvl (UFS ref clock) boot vote -> %d%s\n", qlink_vote_err,
++					    qlink_vote_err ? " (FAILED)" : " (ok)");
++				}
++			}
+ 		}
+ 		assert_wait_timeout((event_t)&power_event, THREAD_UNINT, TICK_MS, 1000 * NSEC_PER_USEC);
+ 		thread_block(THREAD_CONTINUE_NULL);
+@@ -297,6 +310,7 @@ gauguin_qlink_vote(void)
+ 			delay(1000);
+ 		}
+ 	}
++	qlink_vote_err = err;
+ 	LOG("qphy.lvl (UFS ref clock, QLink) voted on -> %d\n", err);
+ }
+ 
