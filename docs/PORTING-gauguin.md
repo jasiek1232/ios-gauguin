@@ -556,3 +556,21 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      (rmtfs write) happened; 0 UFS timeouts and 0 commands slower than 500 ms in 6+ minutes. No freeze this
      time (it hit about half the Wi-Fi boots before), so nothing caught yet. shim-boot-ufs122.img stays the
      Wi-Fi test image: the next freeze prints its diagnostics in the kernel log.
+     **ufs122b boot (2026-12-20): freeze caught.** A few minutes after wland started, a 1-block WRITE(10) never
+     completed (OCS still 0xf, doorbell stuck). The commands just before it took 18-42 us, so storage wasn't
+     slowing down. Host state at the first timeout: IS 0x4 (UE, UIC error), HCS 0x10f (host still "ready"),
+     UECPA 0x80000011 (lane 0 PHY error + PA generic error, which is a line reset), UECDL 0x8000e002
+     (TCx replay timer expired, PA_INIT error, PA error indication). From then on no new UIC errors: the
+     UniPro link is down and the driver can't bring it back (Linux treats DL PA_INIT as fatal and resets
+     the host). SSH stopped working right away (sshd can't page in).
+     Likely cause: the UFS PHY's ref_clk is `<&rpmhcc 20>` = RPMH_QLINK_CLK, the RPMh ARC resource
+     `qphy.lvl` (Xiaomi gauguin-r-oss: include/dt-bindings/clock/qcom,rpmh.h, drivers/clk/qcom/clk-rpmh.c
+     `DEFINE_CLK_RPMH_ARC(lagoon, qlink, qlink_ao, "qphy.lvl", 0x1, 4)`). QLink is also the modem's link to
+     its RF chip, so the modem votes that resource too. Nothing on our apps side votes it (ABL's vote
+     doesn't stay), so the clock stays on only until RPMh re-aggregates. When the modem drops its own
+     vote, the UFS reference clock stops and the link fails. That would explain why it only happens with
+     the modem running, after a variable delay.
+     Fix to test: xnu 0123 votes `qphy.lvl` = 1 from the apps DRV in gauguin_power_init (`sweetqlink=0`
+     skips it) and logs any UIC error when it happens. If freezes stop across several Wi-Fi boots, this
+     is the cause. If not, the next step is host/link recovery in sweet_ufs (HCE reset, link startup,
+     power mode change).

@@ -1,0 +1,86 @@
+diff --git a/bsd/dev/gauguin_power.c b/bsd/dev/gauguin_power.c
+index 635391d..5f699c9 100644
+--- a/bsd/dev/gauguin_power.c
++++ b/bsd/dev/gauguin_power.c
+@@ -20,6 +20,7 @@
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <sys/errno.h>
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+@@ -268,6 +269,37 @@ is_gauguin(void)
+ 	return false;
+ }
+ 
++extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
++
++/*
++ * The UFS PHY's ref_clk is RPMH_QLINK_CLK (gauguin DT: <&rpmhcc 20>), the ARC
++ * resource "qphy.lvl" that the modem also votes for its QLink to the RF chip
++ * (Xiaomi gauguin-r-oss clk-rpmh.c: DEFINE_CLK_RPMH_ARC(lagoon, qlink, ...,
++ * "qphy.lvl", 0x1, 4)). Nothing on the apps side voted it, so once the modem
++ * dropped its vote the UFS link lost its clock (UIC PA line reset, DL PA_INIT
++ * error) and every command timed out. Vote it on, as Linux's ufs-qcom keeps its
++ * ref_clk enabled. sweetqlink=0 skips the vote.
++ */
++static void
++gauguin_qlink_vote(void)
++{
++	unsigned on = 1;
++	PE_parse_boot_argn("sweetqlink", &on, sizeof(on));
++	if (!on) {
++		LOG("qphy.lvl: not voted (sweetqlink=0)\n");
++		return;
++	}
++	const uint32_t off = 0, val = 1;
++	int err = EBUSY;
++	for (int i = 0; i < 100 && err == EBUSY; i++) {
++		err = sweet_rpmh_write("qphy.lvl", 1, &off, &val);
++		if (err == EBUSY) {
++			delay(1000);
++		}
++	}
++	LOG("qphy.lvl (UFS ref clock, QLink) voted on -> %d\n", err);
++}
++
+ void
+ gauguin_power_init(void)
+ {
+@@ -276,6 +308,7 @@ gauguin_power_init(void)
+ 	if (!is_gauguin()) {
+ 		return;
+ 	}
++	gauguin_qlink_vote();
+ 	PE_parse_boot_argn("sweetpower", &on, sizeof(on));
+ 	if (!on) {
+ 		LOG("off (sweetpower=0)\n");
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 918f702..f0e4c61 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -162,7 +162,7 @@ static struct {
+ 	uint32_t lba, blocks, us;
+ 	uint8_t op, err;
+ } su_hist[HIST_N];
+-static unsigned su_hist_next, su_timeouts;
++static unsigned su_hist_next, su_timeouts, su_uic_logs;
+ 
+ static uint64_t
+ ufs_ms(uint64_t abs)
+@@ -307,7 +307,13 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 		printf("SWEET UFS: slow command 0x%02x lba 0x%x blocks %u: %llu ms (IS 0x%08x)\n", cdb[0],
+ 		    su_hist[h].lba, su_hist[h].blocks, ufs_ms(took), ufs_rd(REG_IS));
+ 	}
+-	ufs_wr(REG_IS, ufs_rd(REG_IS));         /* acknowledge completion status */
++	uint32_t is = ufs_rd(REG_IS);
++	if ((is & (1u << 2)) && su_uic_logs++ < 20) {       /* UE: UIC error, command still completed */
++		printf("SWEET UFS: UIC error at %llu ms after op 0x%02x: IS 0x%08x UEC pa 0x%08x dl 0x%08x "
++		    "n 0x%08x t 0x%08x dme 0x%08x\n", ufs_ms(mach_absolute_time()), cdb[0], is,
++		    ufs_rd(REG_UECPA), ufs_rd(REG_UECDL), ufs_rd(REG_UECN), ufs_rd(REG_UECT), ufs_rd(REG_UECDME));
++	}
++	ufs_wr(REG_IS, is);                     /* acknowledge completion status */
+ 
+ 	dma_sync(DMA_UTRL, sizeof(*utrd));
+ 	if (su.cache) {
