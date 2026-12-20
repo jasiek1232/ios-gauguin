@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
-index dbcbe02..1508cfd 100644
+index dbcbe02..918f702 100644
 --- a/bsd/dev/sweet_ufs.c
 +++ b/bsd/dev/sweet_ufs.c
 @@ -69,6 +69,13 @@ extern void gauguin_haptic_init(void);
@@ -16,9 +16,9 @@ index dbcbe02..1508cfd 100644
  
  #define HCS_DP          (1u << 0)
  #define HCS_UTRLRDY     (1u << 1)
-@@ -119,6 +126,43 @@ static struct {
- 	bool ready;
- } su;
+@@ -146,6 +153,43 @@ dma_clean(uint32_t off, uint32_t len)
+ 	clean_dcache64((addr64_t)(su.dma_pa + off), len, TRUE);
+ }
  
 +/*
 + * Diagnostics for the storage freeze seen on some Wi-Fi boots (gauguin): the
@@ -57,9 +57,9 @@ index dbcbe02..1508cfd 100644
 +	}
 +}
 +
- static LCK_GRP_DECLARE(sweet_ufs_grp, "sweet_ufs");
- static LCK_MTX_DECLARE(sweet_ufs_lock, &sweet_ufs_grp);
- 
+ /*
+  * One SCSI command in slot 0, data (if any) to/from the bounce buffer
+  * (to the device when write is set). Returns 0 or an errno.
 @@ -209,6 +253,14 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
  	}
  	__builtin_arm_dsb(0xf);
