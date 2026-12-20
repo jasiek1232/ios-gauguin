@@ -30,7 +30,7 @@
 
 #define PACKED __attribute__((packed))
 
-#define APR_HDR_FIELD_CMD	0x0150u	/* SEQ_CMD (1) << 8 | header 5 words << 4 | version 0 */
+#define APR_HDR_FIELD_CMD	0x0250u	/* SEQ_CMD (2) << 8 | header 5 words << 4 | version 0 (apr.h) */
 #define APR_DOMAIN_APPS		5u
 #define APR_DOMAIN_ADSP		4u
 #define SVC_CORE		3u
