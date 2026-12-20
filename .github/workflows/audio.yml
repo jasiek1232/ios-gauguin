@@ -1,0 +1,63 @@
+name: audio
+
+# audiod, gauguin's sound bring-up tool (tools/audio/audiod.c): CS35L41 amps
+# over I2C, the audio DSP boot. It reuses wland's /dev/pmem and SMEM helpers
+# (pmem.c, smem.c) from ios-flame (MIT, github.com/NWylynko/ios-flame
+# phone/wifi) at the same pinned commit, with gauguin's patches
+# (tools/wifi/*.patch). Built for arm64 iOS 16 with the iPhoneOS SDK and
+# ad-hoc signed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      flame_commit:
+        description: commit of https://github.com/NWylynko/ios-flame
+        default: 745c4341af86089efb0df851fa8a27fb8face624
+  push:
+    branches: [gauguin]
+    paths:
+      - ".github/workflows/audio.yml"
+      - "tools/audio/**"
+
+env:
+  FLAME_COMMIT: ${{ inputs.flame_commit || '745c4341af86089efb0df851fa8a27fb8face624' }}
+
+jobs:
+  build:
+    # repo variable MAC_RUNNER = ["self-hosted","gauguin-mac"] (tools/mac-runner-setup.sh); unset = GitHub's macos-15
+    runs-on: ${{ fromJSON(vars.MAC_RUNNER || '"macos-15"') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Source (pinned commit)
+        run: |
+          rm -rf src out
+          git init -q src && cd src
+          git remote add origin https://github.com/NWylynko/ios-flame.git
+          git fetch -q --depth 1 origin "$FLAME_COMMIT"
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$FLAME_COMMIT"
+          mkdir -p ../out
+          echo "ios-flame $FLAME_COMMIT https://github.com/NWylynko/ios-flame (phone/wifi pmem.c, smem.c; MIT)" > ../out/SOURCES.txt
+          cp LICENSE ../out/LICENSE.ios-flame 2>/dev/null || true
+          for p in ../tools/wifi/*.patch; do
+            echo "apply $(basename "$p")"; git apply --verbose --directory=phone/wifi "$p"
+            echo "patch $(basename "$p") $(shasum -a 256 "$p" | cut -d' ' -f1)" >> ../out/SOURCES.txt
+          done
+          grep -q 0x80900000 phone/wifi/smem.h
+
+      - name: Build
+        run: |
+          set -o pipefail
+          SDK=$(xcrun -sdk iphoneos --show-sdk-path)
+          CC=$(xcrun -sdk iphoneos -f clang)
+          W=src/phone/wifi
+          "$CC" -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 -O2 -Wall -Wextra -Wno-unused-parameter \
+            -I "$W" -o out/audiod tools/audio/audiod.c "$W/pmem.c" "$W/smem.c" 2>&1 | tee out/build.log
+          codesign -f -s - out/audiod
+          cd out && shasum -a 256 audiod > SHA256SUMS && cat SHA256SUMS && ls -la
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audiod
+          path: out/

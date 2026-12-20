@@ -1,0 +1,684 @@
+/*
+ * audiod: gauguin (Mi 10T Lite, SM7225 "lagoon") sound bring-up from userland,
+ * over /dev/pmem (xnu bsd/dev/sweet_pmem.c), like wland does for the modem.
+ *
+ *   audiod gpio        state of the amps' reset line (GPIO 47)
+ *   audiod amp         release the amps' reset and read both CS35L41 IDs over I2C
+ *   audiod adsp        boot the audio DSP (TrustZone PAS 1) and wait for its "ready"
+ *   audiod state       the DSP's SMP2P state
+ *
+ * Hardware, from the phone's own device tree (port/dt/live.dts):
+ *   - speaker amp cs35l41@40, earpiece amp cs35l41@41 ("RCV") on qupv3_se7_i2c,
+ *     i2c@984000 = QUP wrapper 1 SE1, pins gpio27/28 function qup11 (1), both
+ *     amps reset by gpio47 (active low)
+ *   - qcom,lpass@3000000: pil-tz-generic, pas-id 1, firmware "adsp", memory
+ *     pil_adsp_mem 0x88d00000 + 0x2800000, proxy votes lcx.lvl / lmx.lvl
+ *     (vdd_lpi_cx/mx 384 = TURBO), signal-aop, SMP2P qcom,smem = <443 429>
+ *     (in, out), remote pid 2, IPCC <3 2> (LPASS client, SMP2P signal)
+ * Clocks: Xiaomi gauguin-r-oss drivers/clk/qcom/gcc-lagoon.c (wrap1 S1 RCG
+ * 0x22148, branch 0x22144, vote 0x52000 bit 21). Pin functions:
+ * drivers/pinctrl/qcom/pinctrl-lagoon.c. GENI I2C as xnu 0118 (gauguin_haptic.c).
+ * CS35L41: 32-bit big-endian register addresses and values; DEVID (0x0) reads
+ * 0x35a40 (Linux sound/soc/codecs/cs35l41.h).
+ *
+ * Nothing here enables an amp's output (GLOBAL_EN stays 0): out of reset the
+ * CS35L41 sits in standby.
+ */
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "pmem.h"
+#include "smem.h"
+
+/* ---- GPIO (TLMM), GCC, GENI I2C on wrapper 1 SE1 ---- */
+
+#define TLMM		0x0f100000ull
+#define GCC		0x00100000ull
+#define GCC_VOTE	0x52000u	/* wrap1: core2x 16, core 17, m_ahb 18, s_ahb 19, s1 21 */
+#define S1_RCG		0x22148u
+#define S1_CBCR		0x22144u
+#define SE		0x00984000ull
+#define GPIO_SDA	27u
+#define GPIO_SCL	28u
+#define GPIO_AMP_RST	47u
+
+#define SE_STATUS	0x040u
+#define SE_MCLK		0x048u
+#define SE_IF_DIS	0x064u
+#define SE_FW		0x068u
+#define SE_CLK_SEL	0x07cu
+#define SE_DMA		0x258u
+#define I2C_TX_LEN	0x26cu
+#define I2C_RX_LEN	0x270u
+#define I2C_SCL_CNT	0x278u
+#define SE_CMD		0x600u
+#define SE_CTRL		0x604u
+#define SE_IRQ		0x610u
+#define SE_IRQ_EN	0x614u
+#define SE_IRQ_CLR	0x618u
+#define SE_TXF		0x700u
+#define SE_RXF		0x780u
+#define SE_RXF_ST	0x804u
+#define SE_TX_WM	0x80cu
+#define SE_HW0		0xe24u
+#define SE_ERRS		((1u << 1) | (1u << 2) | (1u << 3) | (1u << 10) | (1u << 12) | (1u << 13))
+#define PACK0		0x0007f8feu
+#define PACK1		0x000ffefeu
+#define I2C_WRITE	1u
+#define I2C_READ	2u
+#define STOP_STRETCH	(1u << 2)
+
+static unsigned se_depth;
+static uint32_t last_irq;
+
+static bool wait_clear(uint64_t pa, uint32_t mask)
+{
+	for (unsigned i = 0; i < 20000; i++) {
+		if (!(rd32(pa) & mask))
+			return true;
+	}
+	return false;
+}
+
+static void gpio_show(unsigned n, const char *what)
+{
+	uint32_t cfg = rd32(TLMM + 0x1000ull * n), io = rd32(TLMM + 0x1000ull * n + 4);
+	printf("gpio%u (%s): func %u pull %u drive %u mA %s, in %u out %u\n", n, what, (cfg >> 2) & 0xf, cfg & 3,
+	       ((cfg >> 6) & 7) * 2 + 2, cfg & 0x200 ? "output" : "input", io & 1, (io >> 1) & 1);
+}
+
+/* function, drive (mA), pull (0 none, 1 down, 3 up), output enable + level */
+static void gpio_set(unsigned n, unsigned func, unsigned drv_ma, unsigned pull, bool out, bool high)
+{
+	uint64_t c = TLMM + 0x1000ull * n;
+	if (out)
+		wr32(c + 4, (rd32(c + 4) & ~2u) | (high ? 2u : 0u));
+	wr32(c, (rd32(c) & ~0x3ffu) | pull | (func << 2) | ((drv_ma / 2 - 1) << 6) | (out ? 0x200u : 0u));
+}
+
+static int clocks(void)
+{
+	uint64_t rcg = GCC + S1_RCG;
+	wr32(GCC + GCC_VOTE, rd32(GCC + GCC_VOTE) | (0xfu << 16) | (1u << 21));
+	if (rd32(rcg + 0x14) & 1u) {
+		/* DFS: performance level 0 must be XO/1 = 19.2 MHz */
+		if ((rd32(rcg + 0x1c) & 0x71fu) != 1u) {
+			fprintf(stderr, "i2c: S1 DFS level 0 = %#x, not XO/1\n", rd32(rcg + 0x1c));
+			return -1;
+		}
+	} else {
+		wr32(rcg + 4, (rd32(rcg + 4) & ~0x371fu) | 1u);
+		wr32(rcg, rd32(rcg) | 1u);
+		if (!wait_clear(rcg, 1u)) {
+			fprintf(stderr, "i2c: S1 RCG update timeout\n");
+			return -1;
+		}
+	}
+	static const uint32_t br[] = { 0x22004, 0x22008, 0x2200c, 0x22010, S1_CBCR };
+	for (unsigned i = 0; i < sizeof(br) / sizeof(br[0]); i++) {
+		if (!(rd32(GCC + br[i]) & 2u) && !wait_clear(GCC + br[i], 1u << 31)) {
+			fprintf(stderr, "i2c: GCC branch %#x halted (%#x)\n", br[i], rd32(GCC + br[i]));
+			return -1;
+		}
+	}
+	return 0;
+}
+
+static int se_init(void)
+{
+	uint32_t fw = rd32(SE + SE_FW), hw0 = rd32(SE + SE_HW0);
+	se_depth = (hw0 >> 16) & 0x3fu;
+	printf("i2c: se fw %#x if_dis %#x hw0 %#x status %#x\n", fw, rd32(SE + SE_IF_DIS), hw0, rd32(SE + SE_STATUS));
+	if (((fw >> 8) & 0xffu) != 3u || (rd32(SE + SE_IF_DIS) & 1u) || ((hw0 >> 24) & 0x3fu) != 32u || se_depth < 2u) {
+		fprintf(stderr, "i2c: the SE is not I2C with a usable 32-bit FIFO\n");
+		return -1;
+	}
+	if (rd32(SE + SE_STATUS) & 1u) {
+		wr32(SE + SE_CTRL, 2);
+		usleep(1000);
+	}
+	wr32(SE + 0xe18, 0);
+	wr32(SE + 0xe1c, 0);
+	wr32(SE + 0x644, 0);
+	wr32(SE + SE_IRQ_CLR, 0xffffffffu);
+	wr32(SE + 0x648, 0xffffffffu);
+	wr32(SE + SE_DMA, 0);
+	wr32(SE + 0x28, rd32(SE + 0x28) | 0x7fu);
+	wr32(SE + 0xe30, rd32(SE + 0xe30) | 0x0fu);
+	wr32(SE + 0x24, 0x7f);
+	wr32(SE + 0x20, 1);
+	/* 400 kHz from 19.2 MHz: clk_div 2, t_high 5, t_low 12, t_cycle 24 */
+	wr32(SE + SE_CLK_SEL, 0);
+	wr32(SE + SE_MCLK, (2u << 4) | 1u);
+	wr32(SE + I2C_SCL_CNT, (5u << 20) | (12u << 10) | 24u);
+	wr32(SE + 0x254, 0);
+	wr32(SE + 0x260, PACK0);
+	wr32(SE + 0x264, PACK1);
+	wr32(SE + 0x284, PACK0);
+	wr32(SE + 0x288, PACK1);
+	wr32(SE + SE_TX_WM, 0);
+	wr32(SE + 0x810, 0);
+	wr32(SE + 0x814, se_depth - 2);
+	wr32(SE + SE_IRQ_EN, 0xffffffffu);
+	return 0;
+}
+
+/* One I2C message to addr: write n (<= 4) bytes or read n (<= 4) bytes. 0, or -1 (no ack: -2). */
+static int i2c_msg(unsigned addr, bool rd, uint8_t *b, unsigned n, bool stretch)
+{
+	if (!wait_clear(SE + SE_STATUS, 1u))
+		return -1;
+	wr32(SE + SE_IRQ_CLR, 0xffffffffu);
+	wr32(SE + (rd ? I2C_RX_LEN : I2C_TX_LEN), n);
+	wr32(SE + SE_CMD, ((rd ? I2C_READ : I2C_WRITE) << 27) | (addr << 9) | (stretch ? STOP_STRETCH : 0u));
+	if (!rd) {
+		uint32_t w = 0;
+		for (unsigned j = 0; j < n; j++)
+			w |= (uint32_t)b[j] << (8 * j);
+		wr32(SE + SE_TXF, w);
+	}
+	unsigned got = 0;
+	for (unsigned spin = 0; spin < 20000u; spin++) {
+		if (rd) {
+			unsigned c = rd32(SE + SE_RXF_ST) & 0x1ffffffu;
+			while (c--) {
+				uint32_t w = rd32(SE + SE_RXF);
+				for (unsigned j = 0; j < 4 && got < n; j++)
+					b[got++] = (uint8_t)(w >> (8 * j));
+			}
+		}
+		uint32_t irq = last_irq = rd32(SE + SE_IRQ);
+		if (irq & SE_ERRS)
+			break;
+		if ((irq & 1u) && (!rd || got == n)) {
+			wr32(SE + SE_IRQ_CLR, irq);
+			return 0;
+		}
+	}
+	wr32(SE + SE_CTRL, 2);	/* abort */
+	usleep(1000);
+	wr32(SE + SE_IRQ_CLR, 0xffffffffu);
+	return (last_irq & (1u << 10)) ? -2 : -1;
+}
+
+/* CS35L41 register read: 32-bit address, then 32-bit value, both big-endian. */
+static int cs_rd(unsigned addr, uint32_t reg, uint32_t *v)
+{
+	uint8_t a[4] = { (uint8_t)(reg >> 24), (uint8_t)(reg >> 16), (uint8_t)(reg >> 8), (uint8_t)reg }, d[4];
+	int e = i2c_msg(addr, false, a, 4, true);
+	if (!e)
+		e = i2c_msg(addr, true, d, 4, false);
+	if (!e)
+		*v = (uint32_t)d[0] << 24 | (uint32_t)d[1] << 16 | (uint32_t)d[2] << 8 | d[3];
+	return e;
+}
+
+static int cmd_amp(void)
+{
+	gpio_show(GPIO_AMP_RST, "amp reset, before");
+	if (clocks() || se_init())
+		return 1;
+	gpio_set(GPIO_SDA, 1, 2, 3, false, false);	/* qup11, pull-up */
+	gpio_set(GPIO_SCL, 1, 2, 3, false, false);
+	if (!(rd32(TLMM + 0x1000ull * GPIO_AMP_RST + 4) & 1)) {
+		/* in reset: release it (CS35L41 needs >= 1 ms after reset before I2C) */
+		gpio_set(GPIO_AMP_RST, 0, 2, 0, true, true);
+		usleep(5000);
+		printf("amp: reset released\n");
+	}
+	gpio_show(GPIO_AMP_RST, "amp reset, now");
+	static const struct { unsigned addr; const char *name; } amps[] = { { 0x40, "speaker" }, { 0x41, "earpiece" } };
+	static const struct { uint32_t reg; const char *name; } regs[] = {
+		{ 0x0000, "DEVID" }, { 0x0004, "REVID" }, { 0x0010, "OTPID" }, { 0x2014, "PWR_CTRL1 (GLOBAL_EN)" },
+	};
+	int bad = 0;
+	for (unsigned a = 0; a < 2; a++) {
+		for (unsigned r = 0; r < sizeof(regs) / sizeof(regs[0]); r++) {
+			uint32_t v = 0;
+			int e = cs_rd(amps[a].addr, regs[r].reg, &v);
+			if (e) {
+				printf("amp %s (0x%02x): %s -> %s (irq %#x)\n", amps[a].name, amps[a].addr, regs[r].name,
+				       e == -2 ? "no ack" : "error", last_irq);
+				bad++;
+				break;
+			}
+			printf("amp %s (0x%02x): %s = 0x%08x%s\n", amps[a].name, amps[a].addr, regs[r].name, v,
+			       r == 0 ? (v == 0x35a40 ? " (CS35L41)" : " (not a CS35L41?)") : "");
+		}
+	}
+	return bad ? 1 : 0;
+}
+
+/* ---- cmd-db, RPMh votes, IPCC, AOSS QMP (as wland) ---- */
+
+static int cmddb_aux(const char *id, uint64_t *aux, uint32_t *len)
+{
+	uint64_t db = rd32(0x0c3f000cull);
+	if (rd32(db + 4) != 0x0c0330db)
+		return -1;
+	uint64_t data = db + 4 + 4 + 8 * 16 + 4 + 4;
+	for (uint32_t r = 0; r < 8; r++) {
+		uint64_t rh = db + 8 + 16 * r;
+		uint32_t w0 = rd32(rh), w1 = rd32(rh + 4);
+		uint32_t hoff = w0 >> 16, doff = w1 & 0xffff, cnt = w1 >> 16;
+		for (uint32_t e = 0; e < cnt; e++) {
+			uint64_t ent = data + hoff + 24 * e;
+			char name[9];
+			for (uint32_t i = 0; i < 8; i++)
+				name[i] = (char)(rd32(ent + (i & ~3u)) >> (8 * (i & 3)));
+			name[8] = 0;
+			if (strncmp(name, id, 8))
+				continue;
+			uint32_t w5 = rd32(ent + 20);
+			*len = w5 & 0xffff;
+			*aux = data + doff + (w5 >> 16);
+			return 0;
+		}
+	}
+	return -1;
+}
+
+static uint32_t aux16(uint64_t aux, uint32_t i)
+{
+	return (rd32(aux + 2 * (i & ~1u)) >> (16 * (i & 1))) & 0xffff;
+}
+
+/* Vote ARC resource res at the lowest level index whose corner is >= want (else the top one). */
+static int vote_corner(const char *res, unsigned want)
+{
+	uint64_t aux;
+	uint32_t len, idx = 0, top = 0;
+	int found = 0;
+	if (cmddb_aux(res, &aux, &len)) {
+		fprintf(stderr, "%s: not in cmd-db\n", res);
+		return -1;
+	}
+	printf("%s:", res);
+	for (uint32_t i = 0; i < len / 2; i++) {
+		uint32_t c = aux16(aux, i);
+		printf(" [%u]=%u", i, c);
+		if (c)
+			top = i;
+		if (!found && c >= want) {
+			idx = i;
+			found = 1;
+		}
+	}
+	printf("\n");
+	if (!found)
+		idx = top;
+	uint32_t off[1] = { 0 }, val[1] = { idx };
+	int rc;
+	for (int t = 0; t < 50; t++) {
+		rc = pm_rpmh(res, 1, off, val);
+		if (rc != 16)	/* EBUSY: another RPMh user, try again */
+			break;
+		usleep(2000);
+	}
+	printf("vote %s level index %u (corner %u, want %u) -> %d\n", res, idx, aux16(aux, idx), want, rc);
+	return rc;
+}
+
+#define IPCC		0x00408000ull
+#define IPCC_SEND_ID	0x0c
+#define IPCC_AOP	0u
+#define IPCC_LPASS	3u
+#define IPCC_SIG_SMP2P	2u
+
+static void ipcc_send(unsigned client, unsigned signal)
+{
+	wr32(IPCC + IPCC_SEND_ID, (client << 16) | signal);
+}
+
+#define QMP_RAM		0x0c300000ull
+#define QMP_UP		0x0000ffffu
+
+static int wait_eq(uint64_t pa, uint32_t want, int ms)
+{
+	for (int i = 0; i < ms; i++) {
+		if (rd32(pa) == want)
+			return 0;
+		usleep(1000);
+	}
+	return -1;
+}
+
+static int qmp_open(void)
+{
+	if (rd32(QMP_RAM) != 0x4d41494c || rd32(QMP_RAM + 4) != 1) {
+		fprintf(stderr, "qmp: magic %08x version %u\n", rd32(QMP_RAM), rd32(QMP_RAM + 4));
+		return -1;
+	}
+	if (rd32(QMP_RAM + 0x24) == QMP_UP && rd32(QMP_RAM + 0x2c) == QMP_UP && rd32(QMP_RAM + 0x30) == QMP_UP)
+		return 0;	/* already open (wland opens it at boot) */
+	wr32(QMP_RAM + 0x10, rd32(QMP_RAM + 0x0c));
+	wr32(QMP_RAM + 0x24, QMP_UP);
+	ipcc_send(IPCC_AOP, 0);
+	if (wait_eq(QMP_RAM + 0x28, QMP_UP, 1000))
+		return -1;
+	wr32(QMP_RAM + 0x2c, QMP_UP);
+	ipcc_send(IPCC_AOP, 0);
+	if (wait_eq(QMP_RAM + 0x14, QMP_UP, 1000))
+		return -1;
+	wr32(QMP_RAM + 0x18, QMP_UP);
+	ipcc_send(IPCC_AOP, 0);
+	return wait_eq(QMP_RAM + 0x30, QMP_UP, 1000);
+}
+
+static int qmp_send(const char *msg)
+{
+	if (qmp_open())
+		return -1;
+	uint32_t off = rd32(QMP_RAM + 0x38), buf[16] = { 0 };
+	/* the mailbox is shared with wland: wait until it is empty */
+	if (wait_eq(QMP_RAM + off, 0, 1000))
+		return -1;
+	strncpy((char *)buf, msg, sizeof(buf) - 1);
+	for (int i = 0; i < 16; i++)
+		wr32(QMP_RAM + off + 4 + 4 * i, buf[i]);
+	wr32(QMP_RAM + off, sizeof(buf));
+	(void)rd32(QMP_RAM + off);
+	ipcc_send(IPCC_AOP, 0);
+	int rc = wait_eq(QMP_RAM + off, 0, 1000);
+	printf("qmp: \"%s\" -> %s\n", msg, rc ? "TIMEOUT" : "acked");
+	return rc;
+}
+
+/* ---- SMP2P with the ADSP (Linux qcom_smp2p), SMEM host 2 ---- */
+
+#define SMEM_HOST_ADSP	2u
+#define SMP2P_IN	443u
+#define SMP2P_OUT	429u
+#define SMP2P_MAGIC	0x504d5324u	/* "$SMP" */
+
+static void wr_name(uint64_t pa, const char *name)
+{
+	char n[16] = { 0 };
+	strncpy(n, name, sizeof(n));
+	for (int i = 0; i < 16; i += 4) {
+		uint32_t w;
+		memcpy(&w, n + i, 4);
+		wr32(pa + i, w);
+	}
+}
+
+static int smp2p_create(void)
+{
+	uint64_t pa;
+	if (smem_alloc(SMEM_HOST_ADSP, SMP2P_OUT, 20 + 16 * 20, &pa)) {
+		fprintf(stderr, "smp2p: cannot allocate item %u\n", SMP2P_OUT);
+		return -1;
+	}
+	if (rd32(pa) != SMP2P_MAGIC) {
+		wr32(pa + 8, 0 | (2u << 16));		/* local pid 0, remote pid 2 */
+		wr32(pa + 12, 16 | (1u << 16));		/* 16 entries, 1 valid */
+		wr32(pa + 16, 0);
+		wr_name(pa + 20, "master-kernel");
+		wr32(pa + 36, 0);
+		wr32(pa + 0, SMP2P_MAGIC);
+		__asm__ volatile("dsb sy" ::: "memory");
+		wr32(pa + 4, 1 | (1u << 8));		/* version 1, features: SSR ack */
+	}
+	printf("smp2p: outbound item %u at %llx\n", SMP2P_OUT, (unsigned long long)pa);
+	ipcc_send(IPCC_LPASS, IPCC_SIG_SMP2P);
+	return 0;
+}
+
+static int smp2p_in_value(const char *name, uint32_t *v)
+{
+	uint64_t pa;
+	uint32_t sz;
+	if (smem_get(SMEM_HOST_ADSP, SMP2P_IN, &pa, &sz) || rd32(pa) != SMP2P_MAGIC)
+		return -1;
+	uint32_t n = rd32(pa + 12) >> 16;
+	for (uint32_t i = 0; i < n && i < 16; i++) {
+		uint64_t e = pa + 20 + 20ull * i;
+		char nm[17];
+		for (int k = 0; k < 16; k++)
+			nm[k] = (char)(rd32(e + (k & ~3)) >> (8 * (k & 3)));
+		nm[16] = 0;
+		if (!strcmp(nm, name)) {
+			*v = rd32(e + 16);
+			return 0;
+		}
+	}
+	return -1;
+}
+
+static void smp2p_show(void)
+{
+	static const unsigned items[] = { SMP2P_IN, SMP2P_OUT };
+	for (unsigned k = 0; k < 2; k++) {
+		uint64_t pa;
+		uint32_t sz;
+		if (smem_get(SMEM_HOST_ADSP, items[k], &pa, &sz)) {
+			printf("smp2p item %u: absent\n", items[k]);
+			continue;
+		}
+		uint32_t w1 = rd32(pa + 4), pids = rd32(pa + 8), counts = rd32(pa + 12);
+		printf("smp2p item %u at %llx: magic %08x ver %u feat %x pids %u->%u entries %u/%u flags %x\n", items[k],
+		       (unsigned long long)pa, rd32(pa), w1 & 0xff, w1 >> 8, pids & 0xffff, pids >> 16, counts >> 16,
+		       counts & 0xffff, rd32(pa + 16));
+		for (uint32_t i = 0; i < (counts >> 16) && i < 16; i++) {
+			uint64_t e = pa + 20 + 20ull * i;
+			char name[17];
+			for (int c = 0; c < 16; c++)
+				name[c] = (char)(rd32(e + (c & ~3)) >> (8 * (c & 3)));
+			name[16] = 0;
+			printf("  entry %u: %-16s value %08x\n", i, name, rd32(e + 16));
+		}
+	}
+}
+
+/* ---- ADSP boot: TrustZone PAS (Linux qcom_q6v5_pas + qcom_mdt_loader) ---- */
+
+#define PAS_ADSP	1
+#define ADSP_PA		0x88d00000ull
+#define ADSP_SIZE	0x02800000ull
+#define FW_DIR		"/var/local/fw/modem"
+#define SCM_PIL(cmd)	(0x42000000ull | (2u << 8) | (cmd))
+#define MDT_TYPE(f)	(((f) >> 24) & 7u)
+#define MDT_HASH	2u
+#define MDT_RELOC	(1u << 27)
+
+struct phdr { uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align; };
+
+static int64_t scm(uint32_t cmd, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t *r1)
+{
+	uint64_t x[8] = { SCM_PIL(cmd), arginfo, a, b, c, 0, 0, 0 };
+	pm_smc(x);
+	if (r1)
+		*r1 = x[1];
+	return (int64_t)x[0];
+}
+
+static uint8_t *slurp(const char *path, size_t *len)
+{
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return NULL;
+	fseek(f, 0, SEEK_END);
+	*len = (size_t)ftell(f);
+	fseek(f, 0, SEEK_SET);
+	uint8_t *b = malloc(*len + 1);
+	if (b && fread(b, 1, *len, f) != *len) {
+		free(b);
+		b = NULL;
+	}
+	fclose(f);
+	return b;
+}
+
+static bool loadable(const struct phdr *p)
+{
+	return p->type == 1 && MDT_TYPE(p->flags) != MDT_HASH && p->memsz;
+}
+
+static int cmd_adsp(void)
+{
+	uint32_t v;
+	if (smp2p_in_value("slave-kernel", &v) == 0 && (v & 2) && !(v & 1)) {
+		printf("adsp: already running (state %x)\n", v);
+		return 0;
+	}
+
+	/* 1. proxy votes (vdd_lpi_cx / vdd_lpi_mx at 384 = TURBO) */
+	if (vote_corner("lcx.lvl", 384) || vote_corner("lmx.lvl", 384))
+		return 1;
+	if (smp2p_create())
+		return 1;
+
+	/* 2. metadata: ELF header + program headers + hash segment */
+	size_t mlen;
+	uint8_t *mdt = slurp(FW_DIR "/adsp.mdt", &mlen);
+	if (!mdt) {
+		fprintf(stderr, "adsp: no %s/adsp.mdt\n", FW_DIR);
+		return 1;
+	}
+	uint32_t phoff = 0, phnum = 0;
+	memcpy(&phoff, mdt + 0x1c, 4);
+	memcpy(&phnum, mdt + 0x2c, 2);
+	if (mlen < 0x34 || phoff + 32ull * phnum > mlen) {
+		fprintf(stderr, "adsp: bad mdt\n");
+		return 1;
+	}
+	struct phdr *ph = (struct phdr *)(mdt + phoff);
+	int hash = -1;
+	bool reloc = false;
+	uint64_t lo = UINT64_MAX, hi = 0;
+	for (uint32_t i = 0; i < phnum; i++) {
+		if (MDT_TYPE(ph[i].flags) == MDT_HASH)
+			hash = (int)i;
+		if (!loadable(&ph[i]))
+			continue;
+		if (ph[i].flags & MDT_RELOC)
+			reloc = true;
+		if (ph[i].paddr < lo)
+			lo = ph[i].paddr;
+		if (ph[i].paddr + (uint64_t)ph[i].memsz > hi)
+			hi = ph[i].paddr + (uint64_t)ph[i].memsz;
+	}
+	if (hash < 0 || lo == UINT64_MAX) {
+		fprintf(stderr, "adsp: no hash segment or nothing to load\n");
+		return 1;
+	}
+	uint64_t span = (hi - lo + 0xfff) & ~0xfffull, base = reloc ? ADSP_PA : lo;
+	printf("adsp: %u segments, image %llx-%llx%s -> %llx\n", phnum, (unsigned long long)lo, (unsigned long long)hi,
+	       reloc ? " (relocatable)" : "", (unsigned long long)base);
+	if (base < ADSP_PA || base + span > ADSP_PA + ADSP_SIZE) {
+		fprintf(stderr, "adsp: image does not fit pil_adsp_mem %llx+%llx\n", ADSP_PA, ADSP_SIZE);
+		return 1;
+	}
+	size_t ehsz = phoff + 32ull * phnum, meta_len = ehsz + ph[hash].filesz;
+	uint8_t *meta = malloc(meta_len);
+	memcpy(meta, mdt, ehsz);
+	if (ph[hash].offset + ph[hash].filesz <= mlen) {
+		memcpy(meta + ehsz, mdt + ph[hash].offset, ph[hash].filesz);
+	} else {
+		char path[128];
+		size_t hl;
+		snprintf(path, sizeof(path), FW_DIR "/adsp.b%02d", hash);
+		uint8_t *h = slurp(path, &hl);
+		if (!h || hl < ph[hash].filesz) {
+			fprintf(stderr, "adsp: hash segment %s missing\n", path);
+			return 1;
+		}
+		memcpy(meta + ehsz, h, ph[hash].filesz);
+		free(h);
+	}
+	uint64_t meta_pa = pm_alloc(meta_len, 0x1000);
+	if (!meta_pa)
+		return 1;
+	pm_wr(meta_pa, meta, meta_len);
+	uint64_t r1 = 0;
+	int64_t rc = scm(1, 2 | (2u << 6), PAS_ADSP, meta_pa, 0, &r1);
+	printf("adsp: init image (%zu bytes metadata at %llx) -> %lld/%llx\n", meta_len, (unsigned long long)meta_pa,
+	       (long long)rc, (unsigned long long)r1);
+	if (rc || r1)
+		return 1;
+
+	/* 3. memory setup (relocatable images), then the segments */
+	if (reloc) {
+		rc = scm(2, 3, PAS_ADSP, base, span, &r1);
+		printf("adsp: mem setup %llx+%llx -> %lld/%llx\n", (unsigned long long)base, (unsigned long long)span,
+		       (long long)rc, (unsigned long long)r1);
+		if (rc || r1)
+			return 1;
+	}
+	uint64_t total = 0;
+	static uint8_t zeros[0x10000];
+	for (uint32_t i = 0; i < phnum; i++) {
+		if (!loadable(&ph[i]))
+			continue;
+		uint64_t pa = base + (ph[i].paddr - lo);
+		if (ph[i].filesz) {
+			char path[128];
+			size_t sl;
+			snprintf(path, sizeof(path), FW_DIR "/adsp.b%02u", i);
+			uint8_t *seg = slurp(path, &sl);
+			if (!seg || sl < ph[i].filesz) {
+				fprintf(stderr, "adsp: %s missing or short\n", path);
+				return 1;
+			}
+			pm_wr(pa, seg, (ph[i].filesz + 3) & ~3u);
+			free(seg);
+			total += ph[i].filesz;
+		}
+		for (uint64_t o = (ph[i].filesz + 3) & ~3ull; o < ph[i].memsz; o += sizeof(zeros)) {
+			uint64_t n = ph[i].memsz - o < sizeof(zeros) ? ph[i].memsz - o : sizeof(zeros);
+			pm_wr(pa + o, zeros, (n + 3) & ~3ull);
+		}
+	}
+	printf("adsp: %llu bytes of segments loaded\n", (unsigned long long)total);
+
+	/* 4. tell the AOP, then authenticate and release reset */
+	qmp_send("{class: image, res: load_state, name: adsp, val: on}");
+	rc = scm(5, 1, PAS_ADSP, 0, 0, &r1);
+	printf("adsp: auth and reset -> %lld/%llx\n", (long long)rc, (unsigned long long)r1);
+	pm_free(meta_pa);	/* TrustZone keeps using the metadata until authentication */
+	if (rc || r1)
+		return 1;
+
+	/* 5. wait for SMP2P "ready" (bit 1) */
+	for (int t = 0; t < 300; t++) {
+		if (smp2p_in_value("slave-kernel", &v) == 0 && (v & 2) && !(v & 1)) {
+			printf("adsp: ready after %d00 ms (state %x)\n", t, v);
+			smp2p_show();
+			return 0;
+		}
+		usleep(100000);
+	}
+	printf("adsp: no ready in 30 s\n");
+	smp2p_show();
+	return 1;
+}
+
+int main(int argc, char **argv)
+{
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	if (argc < 2) {
+		fprintf(stderr, "usage: audiod gpio | amp | adsp | state\n");
+		return 2;
+	}
+	pm_init();
+	if (!strcmp(argv[1], "gpio")) {
+		gpio_show(GPIO_AMP_RST, "amp reset");
+		gpio_show(GPIO_SDA, "i2c sda");
+		gpio_show(GPIO_SCL, "i2c scl");
+		return 0;
+	}
+	if (!strcmp(argv[1], "amp"))
+		return cmd_amp();
+	if (smem_init())
+		return 1;
+	if (!strcmp(argv[1], "adsp"))
+		return cmd_adsp();
+	if (!strcmp(argv[1], "state")) {
+		smp2p_show();
+		return 0;
+	}
+	fprintf(stderr, "audiod: unknown command %s\n", argv[1]);
+	return 2;
+}
