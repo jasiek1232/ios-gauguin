@@ -1,9 +1,10 @@
 /*
  * SweetHaptics: an AudioServerPlugIn for gauguin's AW8624 vibration motor.
  *
- * Publishes one output device ("Actuator", mono Float32, 48 kHz) for
+ * Publishes an output device ("Actuator", mono Float32, 48 kHz) for
  * mediaserverd's VirtualAudioDevice_Actuator, and streams what iOS plays
- * into it to /dev/vibpcm (signed 8-bit, 24 kHz: averaged 2:1 and scaled).
+ * into it to /dev/vibpcm (signed 8-bit, 24 kHz: averaged 2:1 and scaled);
+ * and a "Speaker" device (stereo) whose samples go to audiod (tools/audio).
  *
  * Spike build: every property query the host makes, and every call into the
  * plug-in, is logged once through "log ..." writes to /dev/vib, which the
@@ -35,6 +36,8 @@
 #include <math.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <limits.h>
+#include <errno.h>
 
 #define kPlugIn		kAudioObjectPlugInObject	/* 1 */
 #define kDevice		2
@@ -51,17 +54,19 @@
 #define kDevUID		"Actuator"
 #define kModelUID	"SweetHaptics"
 /*
- * Second device: a silent default output. On an iPhone the haptic engine
- * (HapticSynth, RunMode 3) also builds an audio SynthOutput, which throws
- * "Failed to default output Node" when there is no default output; this port
- * has no speaker driver yet, so this device discards what it is given. With
- * VirtualAudio.plugin loaded the default VAD exists anyway (on its null
- * device); this UID is one VirtualAudio does not know, to see what it does.
+ * Second device: the speaker. VirtualAudio's DeviceFactory picks the device
+ * class by physical UID, and "Speaker" is the built-in speaker's, so it builds
+ * the default output VADs on it (an iPhone's haptic engine also needs a default
+ * output: HapticSynth RunMode 3). What iOS plays is converted to stereo S16 and
+ * written to audiod's FIFO (audiod serve, tools/audio), which plays it through
+ * the audio DSP and the CS35L41 speaker amp. Without audiod the FIFO has no
+ * reader and the samples are dropped.
  */
 #define kSpk		4
 #define kSpkStream	5
-#define kSpkName	"Speaker (silent)"
-#define kSpkUID		"SweetHaptics_Silent"
+#define kSpkName	"Speaker"
+#define kSpkUID		"Speaker"
+#define kSpkFifo	"/var/tmp/sweetaudio.pcm"
 #define kManufacturer	"Sweet"
 
 static AudioServerPlugInHostRef gHost;
@@ -69,7 +74,9 @@ static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_uint gRefs = 1;
 static unsigned gIORunning[2];			/* [0] Actuator, [1] Speaker */
 static uint64_t gAnchorHost[2], gNumberTimeStamps[2];
-static unsigned long gSpkFrames;
+static unsigned long gSpkFrames, gSpkSent, gSpkDropped;
+static int gSpkFd = -1;
+static uint64_t gSpkRetry;
 #define DIX(dev)	((dev) == kSpk ? 1 : 0)
 static double gTicksPerFrame;
 static int gPCM = -1;
@@ -641,7 +648,8 @@ SH_StopIO(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client)
 	unsigned running = gIORunning[x];
 	pthread_mutex_unlock(&gLock);
 	if (x) {
-		vlog("StopIO dev %u client %u (running %u), %lu speaker frames discarded", dev, client, running, gSpkFrames);
+		vlog("StopIO dev %u client %u (running %u), speaker: %lu frames, %lu sent, %lu dropped (fd %d)", dev, client,
+		    running, gSpkFrames, gSpkSent, gSpkDropped, gSpkFd);
 	} else {
 		vlog("StopIO dev %u client %u (running %u), %lu frames out, %lu dropped", dev, client, running, gFramesOut, gDropped);
 	}
@@ -735,6 +743,81 @@ sh_conf(void)
 	    gCfg.f0mode ? "f0" : "pass", gCfg.f0, gCfg.release, capture, gCap);
 }
 
+/*
+ * Speaker WriteMix: stereo float [-1, 1] -> S16 -> audiod's FIFO, in writes of
+ * at most PIPE_BUF bytes so each is taken whole or refused (never blocks the IO
+ * thread). All-zero cycles are not sent: audiod pads gaps with silence and
+ * stops the amp when nothing comes.
+ */
+static void
+sh_speaker(const float *in, UInt32 frames)
+{
+	static int logged_open;
+	if (gSpkFrames == 0) {
+		vlog("first speaker WriteMix, %u frames", frames);
+	}
+	gSpkFrames += frames;
+	if (gSpkFd < 0) {
+		uint64_t now = mach_absolute_time();
+		if (gSpkRetry && now < gSpkRetry) {
+			gSpkDropped += frames;
+			return;
+		}
+		gSpkFd = open(kSpkFifo, O_WRONLY | O_NONBLOCK);
+		if (gSpkFd < 0) {
+			int e = errno;
+			if (logged_open < 5) {
+				logged_open++;
+				vlog("speaker: open %s: errno %d (%s)", kSpkFifo, e, e == ENXIO ? "no reader: audiod not serving" : strerror(e));
+			}
+			gSpkRetry = now + (uint64_t)(gTicksPerFrame * kRate);	/* again in 1 s */
+			gSpkDropped += frames;
+			return;
+		}
+		/* a write after audiod has gone must give EPIPE, not kill mediaserverd with SIGPIPE */
+		int ns = fcntl(gSpkFd, F_SETNOSIGPIPE, 1);
+		vlog("speaker: %s open (fd %d, nosigpipe %d)", kSpkFifo, gSpkFd, ns);
+	}
+	int any = 0;
+	for (UInt32 i = 0; i < 2 * frames; i++) {
+		if (in[i] != 0.0f) {
+			any = 1;
+			break;
+		}
+	}
+	if (!any) {
+		return;
+	}
+	int16_t buf[PIPE_BUF / 2];
+	UInt32 done = 0;
+	while (done < frames) {
+		UInt32 n = frames - done;
+		if (n > PIPE_BUF / 4) {
+			n = PIPE_BUF / 4;
+		}
+		for (UInt32 i = 0; i < 2 * n; i++) {
+			float x = in[2 * done + i] * 32767.0f;
+			buf[i] = (int16_t)(x > 32767.0f ? 32767 : x < -32767.0f ? -32767 : lrintf(x));
+		}
+		ssize_t w = write(gSpkFd, buf, n * 4);
+		if (w < 0 && errno == EPIPE) {
+			vlog("speaker: audiod went away (EPIPE); reopening");
+			close(gSpkFd);
+			gSpkFd = -1;
+			gSpkRetry = 0;
+			logged_open = 0;
+			gSpkDropped += frames - done;
+			return;
+		}
+		if (w != (ssize_t)(n * 4)) {
+			gSpkDropped += frames - done;	/* FIFO full: audiod behind */
+			return;
+		}
+		gSpkSent += n;
+		done += n;
+	}
+}
+
 /* WriteMix: float [-1, 1] at 48 kHz -> int8 at 24 kHz (pairs averaged, tuned) -> /dev/vibpcm */
 static OSStatus
 SH_DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjectID stream, UInt32 client, UInt32 op,
@@ -742,11 +825,8 @@ SH_DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjectID 
 {
 	(void)d; (void)stream; (void)client; (void)info; (void)secondary;
 	if (dev == kSpk) {
-		if (op == kAudioServerPlugInIOOperationWriteMix) {
-			if (gSpkFrames == 0) {
-				vlog("first speaker WriteMix, %u frames (discarded)", frames);
-			}
-			gSpkFrames += frames;
+		if (op == kAudioServerPlugInIOOperationWriteMix && main) {
+			sh_speaker(main, frames);
 		}
 		return 0;
 	}

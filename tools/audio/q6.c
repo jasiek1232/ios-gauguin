@@ -560,25 +560,51 @@ static int q6_wait_afe(unsigned ms)
 	return -1;
 }
 
+static int16_t tone_pcm[FRAMES * CHANNELS];
+
+static unsigned tone_fill(int16_t *pcm, unsigned frames)
+{
+	memcpy(pcm, tone_pcm, frames * CHANNELS * sizeof(int16_t));
+	return frames;
+}
+
+static int tone_more(void)
+{
+	return 1;
+}
+
 int q6_tone(unsigned secs, unsigned hz, int dbfs)
 {
 	printf("[%6llu] q6: tone %u Hz at %d dBFS for %u s on TERT_TDM_RX_0 (48 kHz, 16-bit, 2 of 8 x 32-bit slots)\n",
 	       (unsigned long long)adsp_link_ms(), hz, dbfs, secs);
-	/* the buffers: NBUF x 20 ms, each a whole number of periods when hz divides 50 */
-	uint64_t pa;
-	uint32_t iova = dsp_dma_alloc(NBUF * BUF_STRIDE, &pa);
+	/* each 20 ms buffer a whole number of periods when hz divides 50 */
+	double level = 32767.0 * pow(10.0, dbfs / 20.0);
+	for (unsigned i = 0; i < FRAMES; i++) {
+		int16_t v = (int16_t)lrint(level * sin(2.0 * M_PI * hz * i / RATE));
+		tone_pcm[2 * i] = tone_pcm[2 * i + 1] = v;
+	}
+	static const struct q6_src src = { tone_fill, tone_more };
+	return q6_play(secs, &src);
+}
+
+int q6_play(unsigned secs, const struct q6_src *src)
+{
+	/* the buffers: NBUF x 20 ms, allocated once (the DMA pool is not given back) */
+	static uint64_t pa;
+	static uint32_t iova;
+	if (!iova)
+		iova = dsp_dma_alloc(NBUF * BUF_STRIDE, &pa);
 	if (!iova) {
 		printf("q6: no DMA memory\n");
 		return -1;
 	}
 	static int16_t pcm[FRAMES * CHANNELS];
-	double level = 32767.0 * pow(10.0, dbfs / 20.0);
-	for (unsigned i = 0; i < FRAMES; i++) {
-		int16_t s = (int16_t)lrint(level * sin(2.0 * M_PI * hz * i / RATE));
-		pcm[2 * i] = pcm[2 * i + 1] = s;
-	}
-	for (unsigned b = 0; b < NBUF; b++)
+	unsigned long real = 0, total = 0;
+	for (unsigned b = 0; b < NBUF; b++) {
+		real += src->fill(pcm, FRAMES);
+		total += FRAMES;
 		pm_wr(pa + b * BUF_STRIDE, pcm, sizeof(pcm));
+	}
 
 	int rc = -1;
 	if (q6_wait_afe(40000)) {
@@ -631,7 +657,7 @@ int q6_tone(unsigned secs, unsigned hz, int dbfs)
 	uint64_t t0 = adsp_link_ms(), end = t0 + secs * 1000ull, next = t0 + 1000, chk = t0 + 100;
 	unsigned last = 0;
 	int amp_fault = 0;
-	while (adsp_link_ms() < end) {
+	while ((!secs || adsp_link_ms() < end) && src->more()) {
 		idle();
 		if (amp && adsp_link_ms() >= chk) {
 			chk += 100;
@@ -643,10 +669,14 @@ int q6_tone(unsigned secs, unsigned hz, int dbfs)
 		}
 		while (done_tail != done_head) {
 			uint32_t a = done_ring[done_tail++ % 32];
-			if (a >= iova && a < iova + NBUF * BUF_STRIDE)
+			if (a >= iova && a < iova + NBUF * BUF_STRIDE) {
+				real += src->fill(pcm, FRAMES);
+				total += FRAMES;
+				pm_wr(pa + (a - iova), pcm, sizeof(pcm));
 				asm_write(a, st.handle, seq++);
+			}
 		}
-		if (adsp_link_ms() >= next) {
+		if (secs && adsp_link_ms() >= next) {
 			printf("[%6llu] q6: %u buffers played (%u in the last second), %u underflows\n",
 			       (unsigned long long)adsp_link_ms(), writes_done, writes_done - last, underflows);
 			last = writes_done;
@@ -654,10 +684,10 @@ int q6_tone(unsigned secs, unsigned hz, int dbfs)
 		}
 	}
 	uint64_t ms = adsp_link_ms() - t0;
-	printf("[%6llu] q6: tone done: %u buffers of 20 ms in %llu ms (%.1f/s, real time is 50/s), %u write errors, "
-	       "%u underflows\n",
+	printf("[%6llu] q6: played %u buffers of 20 ms in %llu ms (%.1f/s, real time is 50/s), %u write errors, "
+	       "%u underflows; %lu of %lu frames from the source\n",
 	       (unsigned long long)adsp_link_ms(), writes_done, (unsigned long long)ms,
-	       ms ? writes_done * 1000.0 / (double)ms : 0.0, write_errs, underflows);
+	       ms ? writes_done * 1000.0 / (double)ms : 0.0, write_errs, underflows, real, total);
 	rc = writes_done > 0 && !write_errs && !amp_fault ? 0 : -1;
 out:
 	if (rc)

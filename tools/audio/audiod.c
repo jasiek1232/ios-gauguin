@@ -9,6 +9,9 @@
  *   audiod stop        shut the DSP down (asks it first when it is healthy)
  *   audiod run [SECS]  (re)boot the DSP, then QRTR (pd-mapper, TFTP) and APR on its GLINK edge;
  *                      log for SECS (default 120), and the crash reason if it fails
+ *   audiod serve       as run, until killed: play what the SweetHaptics plug-in's "Speaker" device
+ *                      writes to /var/tmp/sweetaudio.pcm through the speaker amp (AUDIOD_SPK, default
+ *                      -30 dB, capped at -10 dB); the port and amp run only while samples come
  *   audiod reason      the DSP's crash reason (SMEM item 423, the DT's qcom,smem-id)
  *   audiod apr         GLINK to the DSP, its APR channel, the audio core's state and service versions
  *   AUDIOD_TONE=SECS audiod run ...: also play a 1 kHz tone at -20 dBFS into the speaker port (TERT TDM),
@@ -56,6 +59,7 @@
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <errno.h>
+#include <fcntl.h>
 
 /* ---- GPIO (TLMM), GCC, GENI I2C on wrapper 1 SE1 ---- */
 
@@ -1065,6 +1069,128 @@ static void stop_at_exit(void)
 }
 
 /* while we wait for the DSP: its links, SSR, the sensors PD's file server, SMMU faults */
+static void run_idle(void);
+
+/*
+ * ---- serve: iOS's speaker samples from the SweetHaptics plug-in (mediaserverd) ----
+ * The plug-in writes interleaved stereo S16 at 48 kHz into the FIFO SERVE_FIFO in writes of at most
+ * PIPE_BUF bytes (so each is whole or refused). Here they go into a ring, mixed to mono for the one
+ * speaker; a play session (q6_play: AFE port, stream, amp) runs while samples keep coming and stops
+ * after SERVE_IDLE_MS without any. The ring's level is kept between SERVE_LOW and SERVE_HIGH frames
+ * (a fill drops the excess), which bounds the latency and absorbs the host/DSP clock drift.
+ */
+#define SERVE_FIFO	"/var/tmp/sweetaudio.pcm"
+#define SERVE_RING	24000u		/* frames: 500 ms */
+#define SERVE_HIGH	9600u		/* 200 ms */
+#define SERVE_LOW	2880u		/* 60 ms */
+#define SERVE_IDLE_MS	2000u
+static int serve_fd = -1;
+static int16_t serve_ring[SERVE_RING];
+static unsigned serve_head, serve_tail;	/* frames, free-running */
+static uint8_t serve_part[4];
+static unsigned serve_npart;
+static uint64_t serve_last_ms;
+static unsigned long serve_in, serve_dropped, serve_trimmed, serve_sessions;
+
+static int serve_open(void)
+{
+	struct stat sb;
+	if (lstat(SERVE_FIFO, &sb) == 0 && !S_ISFIFO(sb.st_mode)) {
+		printf("serve: %s exists and is not a FIFO\n", SERVE_FIFO);
+		return -1;
+	}
+	if (lstat(SERVE_FIFO, &sb) != 0 && mkfifo(SERVE_FIFO, 0666)) {
+		printf("serve: mkfifo %s: %s\n", SERVE_FIFO, strerror(errno));
+		return -1;
+	}
+	chmod(SERVE_FIFO, 0666);	/* mediaserverd runs as mobile */
+	serve_fd = open(SERVE_FIFO, O_RDONLY | O_NONBLOCK);
+	if (serve_fd < 0) {
+		printf("serve: open %s: %s\n", SERVE_FIFO, strerror(errno));
+		return -1;
+	}
+	printf("serve: reading %s (stereo S16, 48 kHz)\n", SERVE_FIFO);
+	return 0;
+}
+
+/* read what the FIFO has into the ring; 1 when anything came */
+static int serve_pump(void)
+{
+	uint8_t b[4096];
+	int got = 0;
+	for (;;) {
+		ssize_t n = read(serve_fd, b, sizeof b);
+		if (n <= 0)
+			break;
+		got = 1;
+		for (ssize_t i = 0; i < n; i++) {
+			serve_part[serve_npart++] = b[i];
+			if (serve_npart < 4)
+				continue;
+			serve_npart = 0;
+			int16_t l = (int16_t)(serve_part[0] | serve_part[1] << 8), r = (int16_t)(serve_part[2] | serve_part[3] << 8);
+			serve_in++;
+			if (serve_head - serve_tail >= SERVE_RING) {
+				serve_dropped++;
+				continue;
+			}
+			serve_ring[serve_head++ % SERVE_RING] = (int16_t)(((int)l + (int)r) / 2);
+		}
+	}
+	if (got)
+		serve_last_ms = adsp_link_ms();
+	return got;
+}
+
+static unsigned serve_fill(int16_t *pcm, unsigned frames)
+{
+	serve_pump();
+	unsigned level = serve_head - serve_tail;
+	if (level > SERVE_HIGH) {
+		serve_trimmed += level - SERVE_LOW;
+		serve_tail = serve_head - SERVE_LOW;
+		level = SERVE_LOW;
+	}
+	unsigned n = level < frames ? level : frames;
+	for (unsigned i = 0; i < frames; i++) {
+		int16_t v = i < n ? serve_ring[serve_tail++ % SERVE_RING] : 0;
+		pcm[2 * i] = pcm[2 * i + 1] = v;
+	}
+	return n;
+}
+
+static int serve_more(void)
+{
+	serve_pump();
+	return adsp_link_ms() - serve_last_ms < SERVE_IDLE_MS;
+}
+
+static const struct q6_src serve_src = { serve_fill, serve_more };
+
+/* between sessions: start one once samples arrive */
+static void serve_poll(void)
+{
+	if (serve_fd < 0 || !serve_pump())
+		return;
+	serve_sessions++;
+	unsigned long in0 = serve_in, dr0 = serve_dropped, tr0 = serve_trimmed;
+	printf("[%6llu] serve: samples arrive: session %lu\n", (unsigned long long)adsp_link_ms(), serve_sessions);
+	int rc = q6_play(0, &serve_src);
+	printf("[%6llu] serve: session %lu %s: %lu frames in, %lu dropped (ring full), %lu trimmed (latency)\n",
+	       (unsigned long long)adsp_link_ms(), serve_sessions, rc ? "FAILED" : "ended (idle)", serve_in - in0,
+	       serve_dropped - dr0, serve_trimmed - tr0);
+	serve_head = serve_tail = 0;
+	serve_npart = 0;
+	if (rc) {
+		/* don't spin on a broken path: drain and wait a little */
+		uint64_t e = adsp_link_ms() + 1000;
+		while (adsp_link_ms() < e)
+			run_idle();
+		serve_pump();
+		serve_head = serve_tail = 0;
+	}
+}
+
 static void run_idle(void)
 {
 	adsp_link_poll(5);
@@ -1073,16 +1199,19 @@ static void run_idle(void)
 	dsp_smmu_check();
 }
 
-static int cmd_run(unsigned secs)
+static int cmd_run(unsigned secs, bool serve)
 {
 	uint32_t v = 0;
 	int want_root = getenv("AUDIOD_ROOTPD") != NULL, sns = 0, root = 0, aud = 0, toned = 0, sreg = 0;
 	unsigned tone = getenv("AUDIOD_TONE") ? (unsigned)atoi(getenv("AUDIOD_TONE")) : 0;
-	if (tone && getenv("AUDIOD_SPK")) {
-		spk_db = atoi(getenv("AUDIOD_SPK"));
+	if (serve)
+		tone = 0;
+	if ((tone || serve) && (getenv("AUDIOD_SPK") || serve)) {
+		spk_db = getenv("AUDIOD_SPK") ? atoi(getenv("AUDIOD_SPK")) : -30;
 		if (spk_db > SPK_MAX_DB)
 			spk_db = SPK_MAX_DB;
-		printf("run: the tone goes to the speaker amp, digital volume %d dB (cap %d), gain %d\n", spk_db,
+		printf("run: %s goes to the speaker amp, digital volume %d dB (cap %d), gain %d\n",
+		       serve ? "iOS's output" : "the tone", spk_db,
 		       SPK_MAX_DB, SPK_GAIN);
 		q6_set_amp(&spk);
 	}
@@ -1114,9 +1243,11 @@ static int cmd_run(unsigned secs)
 	q6_start(run_idle);
 	if (frpc_start())
 		return 1;
-	int core = 0, listed = 0;
+	int core = 0, listed = 0, afe = 0;
+	if (serve && serve_open())
+		return 1;
 	uint64_t end = adsp_link_ms() + secs * 1000ull;
-	while (adsp_link_ms() < end) {
+	while (serve || adsp_link_ms() < end) {
 		adsp_link_poll(5);
 		smp2p_service();
 		frpc_poll();
@@ -1156,6 +1287,14 @@ static int cmd_run(unsigned secs)
 		if (tone && !toned && core > 0 && aud > 0 && adsp_link_ms() > 3000) {
 			toned = q6_tone(tone, 1000, -20) ? -1 : 1;
 		}
+		/* serve: once the audio PD's AFE answers (q6_play waits for it), play what the plug-in sends */
+		if (serve && core > 0 && aud > 0 && adsp_link_ms() > 3000) {
+			if (!afe) {
+				afe = 1;
+				printf("[%6llu] serve: ready\n", (unsigned long long)adsp_link_ms());
+			}
+			serve_poll();
+		}
 	}
 	adsp_link_list();
 	printf("[%6llu] run: DSP alive after %u s (state %x), QRTR %s, audio core %s, sensors PD %s, audio PD %s, "
@@ -1177,7 +1316,7 @@ int main(int argc, char **argv)
 #endif
 	(void)adsp_link_ms();
 	if (argc < 2) {
-		fprintf(stderr, "usage: audiod gpio | amp | adsp | state | reason | stop | run [SECS] | apr\n");
+		fprintf(stderr, "usage: audiod gpio | amp | adsp | state | reason | stop | run [SECS] | serve | apr\n");
 		return 2;
 	}
 	pm_init();
@@ -1206,7 +1345,9 @@ int main(int argc, char **argv)
 	if (!strcmp(argv[1], "stop"))
 		return cmd_stop();
 	if (!strcmp(argv[1], "run"))
-		return cmd_run(argc > 2 ? (unsigned)atoi(argv[2]) : 120);
+		return cmd_run(argc > 2 ? (unsigned)atoi(argv[2]) : 120, false);
+	if (!strcmp(argv[1], "serve"))
+		return cmd_run(0, true);
 	fprintf(stderr, "audiod: unknown command %s\n", argv[1]);
 	return 2;
 }

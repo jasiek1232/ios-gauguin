@@ -22,7 +22,17 @@ struct q6_amp {
 	void (*release)(void);
 };
 void q6_set_amp(const struct q6_amp *a);	/* NULL: nothing outside the SoC (the default) */
-int q6_tone(unsigned secs, unsigned hz, int dbfs);	/* speaker port + stream, a tone; 0 = it played */
+int q6_tone(unsigned secs, unsigned hz, int dbfs);
+/*
+ * Where q6_play's samples come from: fill() gives FRAMES (20 ms) of interleaved stereo S16 at
+ * 48 kHz, padding with silence, and returns how many frames were real; more() is polled every
+ * ~5 ms and ends the stream when it returns 0.
+ */
+struct q6_src {
+	unsigned (*fill)(int16_t *pcm, unsigned frames);
+	int (*more)(void);
+};
+int q6_play(unsigned secs, const struct q6_src *src);	/* secs 0: until more() says stop */	/* speaker port + stream, a tone; 0 = it played */
 void q6_teardown(void);			/* undo whatever q6_tone has set up (safe to call twice) */
 
 #endif
