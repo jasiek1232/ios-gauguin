@@ -1,0 +1,106 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index dbcbe02..1508cfd 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -69,6 +69,13 @@ extern void gauguin_haptic_init(void);
+ #define REG_UTRLDBR     0x58
+ #define REG_UTRLCLR     0x5c
+ #define REG_UTRLRSR     0x60
++#define REG_UECPA       0x38                    /* UIC error codes: PHY adapter, */
++#define REG_UECDL       0x3c                    /* data link, network, transport, DME */
++#define REG_UECN        0x40
++#define REG_UECT        0x44
++#define REG_UECDME      0x48
++#define CMD_SLOW_NS     (500ull * NSEC_PER_MSEC)
++#define HIST_N          16
+ 
+ #define HCS_DP          (1u << 0)
+ #define HCS_UTRLRDY     (1u << 1)
+@@ -119,6 +126,43 @@ static struct {
+ 	bool ready;
+ } su;
+ 
++/*
++ * Diagnostics for the storage freeze seen on some Wi-Fi boots (gauguin): the
++ * last HIST_N commands, and the host state at the first timeouts.
++ */
++static struct {
++	uint64_t start_ms;
++	uint32_t lba, blocks, us;
++	uint8_t op, err;
++} su_hist[HIST_N];
++static unsigned su_hist_next, su_timeouts;
++
++static uint64_t
++ufs_ms(uint64_t abs)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(abs, &ns);
++	return ns / NSEC_PER_MSEC;
++}
++
++static void
++ufs_dump(const uint8_t *cdb)
++{
++	printf("SWEET UFS: timeout #%u at %llu ms, op 0x%02x: IS 0x%08x HCS 0x%08x DBR 0x%x RSR 0x%x "
++	    "UEC pa 0x%08x dl 0x%08x n 0x%08x t 0x%08x dme 0x%08x\n", su_timeouts,
++	    ufs_ms(mach_absolute_time()), cdb[0], ufs_rd(REG_IS), ufs_rd(REG_HCS), ufs_rd(REG_UTRLDBR),
++	    ufs_rd(REG_UTRLRSR), ufs_rd(REG_UECPA), ufs_rd(REG_UECDL), ufs_rd(REG_UECN), ufs_rd(REG_UECT),
++	    ufs_rd(REG_UECDME));
++	for (unsigned i = 0; i < HIST_N; i++) {
++		unsigned k = (su_hist_next + i) % HIST_N;
++		if (su_hist[k].op) {
++			printf("SWEET UFS:   hist %llu ms op 0x%02x lba 0x%x blocks %u -> %u us err %u\n",
++			    su_hist[k].start_ms, su_hist[k].op, su_hist[k].lba, su_hist[k].blocks, su_hist[k].us,
++			    su_hist[k].err);
++		}
++	}
++}
++
+ static LCK_GRP_DECLARE(sweet_ufs_grp, "sweet_ufs");
+ static LCK_MTX_DECLARE(sweet_ufs_lock, &sweet_ufs_grp);
+ 
+@@ -209,6 +253,14 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	}
+ 	__builtin_arm_dsb(0xf);
+ 
++	uint64_t t0 = mach_absolute_time();
++	unsigned h = su_hist_next++ % HIST_N;
++	su_hist[h].start_ms = ufs_ms(t0);
++	su_hist[h].op = cdb[0];
++	su_hist[h].lba = cdb_len >= 10 ? (uint32_t)cdb[2] << 24 | (uint32_t)cdb[3] << 16 | (uint32_t)cdb[4] << 8 | cdb[5] : 0;
++	su_hist[h].blocks = cdb_len >= 10 ? (uint32_t)cdb[7] << 8 | cdb[8] : 0;
++	su_hist[h].us = UINT32_MAX;
++	su_hist[h].err = 0;
+ 	ufs_wr(REG_UTRLDBR, 1);
+ 	uint64_t deadline;
+ 	nanoseconds_to_absolutetime(CMD_TIMEOUT_NS, &deadline);
+@@ -224,6 +276,12 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	while (ufs_rd(REG_UTRLDBR) & 1) {
+ 		uint64_t now = mach_absolute_time();
+ 		if (now > deadline) {
++			su_hist[h].err = 1;
++			if (su_timeouts++ < 3) {
++				dma_sync(DMA_UTRL, sizeof(*utrd));
++				printf("SWEET UFS: UTRD dw2 (OCS) 0x%x\n", utrd->dw2);
++				ufs_dump(cdb);
++			}
+ 			ufs_wr(REG_UTRLCLR, ~1u);
+ 			printf("SWEET UFS: command 0x%02x timed out\n", cdb[0]);
+ 			return ETIMEDOUT;
+@@ -240,6 +298,15 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 		}
+ 	}
+ 	__builtin_arm_dsb(0xf);
++	uint64_t took = mach_absolute_time() - t0, slow;
++	nanoseconds_to_absolutetime(CMD_SLOW_NS, &slow);
++	uint64_t took_ns;
++	absolutetime_to_nanoseconds(took, &took_ns);
++	su_hist[h].us = (uint32_t)MIN(took_ns / NSEC_PER_USEC, UINT32_MAX - 1);
++	if (took > slow) {
++		printf("SWEET UFS: slow command 0x%02x lba 0x%x blocks %u: %llu ms (IS 0x%08x)\n", cdb[0],
++		    su_hist[h].lba, su_hist[h].blocks, ufs_ms(took), ufs_rd(REG_IS));
++	}
+ 	ufs_wr(REG_IS, ufs_rd(REG_IS));         /* acknowledge completion status */
+ 
+ 	dma_sync(DMA_UTRL, sizeof(*utrd));
