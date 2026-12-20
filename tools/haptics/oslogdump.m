@@ -2,6 +2,8 @@
  * oslogdump: print iOS unified-log entries on the phone, for bring-up.
  *   oslogdump [-p PROCESS] [-s SECONDS_BACK] [-g TEXT]   stored entries since SECONDS_BACK (default 120)
  *   oslogdump -l SECONDS [-p PROCESS] [-g TEXT]           live stream for SECONDS
+ * OSLOGDUMP_FLAGS=N (with -l): the live stream's flags (setFlags:, as `log stream
+ * --level info/debug` sets them), to also get info and debug messages.
  * -g keeps entries whose message, subsystem or category contains TEXT
  * (case-insensitive). Uses LoggingSupport's OSLogEventStore /
  * OSLogEventLiveStore (the classes behind the log tool), looked up at run
@@ -115,6 +117,14 @@ main(int argc, char **argv)
 				msg1(stream, @"setEventHandler:", onEvent);
 				if (pred) {
 					msg1(stream, @"setFilterPredicate:", pred);
+				}
+				const char *fl = getenv("OSLOGDUMP_FLAGS");
+				if (fl && [stream respondsToSelector:NSSelectorFromString(@"setFlags:")]) {
+					unsigned long long f = strtoull(fl, NULL, 0);
+					((void (*)(id, SEL, unsigned long long))objc_msgSend)(stream, NSSelectorFromString(@"setFlags:"), f);
+					fprintf(stderr, "live flags %#llx\n", f);
+				} else if (fl) {
+					fprintf(stderr, "the live stream has no setFlags:\n");
 				}
 				msg1(stream, @"setInvalidationHandler:", ^(int reason, id pos) {
 					fprintf(stderr, "live stream ended (%d)\n", reason);
