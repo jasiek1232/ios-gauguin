@@ -50,6 +50,9 @@
 #include "q6.h"
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <errno.h>
 
 /* ---- GPIO (TLMM), GCC, GENI I2C on wrapper 1 SE1 ---- */
 
@@ -857,19 +860,24 @@ static void write_socinfo(void)
 static const uint16_t dsp_sids[] = { 0x1003, 0x1004, 0x1005, 0x1001 };
 
 /*
- * The audio PD's remote heap, as msm adsprpc gives it at INIT_CREATE_STATIC: 3 MiB of contiguous
- * DRAM (quic/fastrpc's memlen) hyp-assigned from HLOS to the DT's qcom,adsp-remoteheap-vmid
- * <0x16 0x25>, read/write/exec each (secure_buffer.c hyp_assign_phys: SIP call MP 0xc, 0x16).
- * Once assigned, this side may not touch it: it is given back only after the DSP has stopped, and
- * freed only if that worked. pmem allocations outlive the process, so a crash leaks it (safely).
+ * The audio PD's remote heap, as msm adsprpc gives it at INIT_CREATE_STATIC: 3 MiB (quic/fastrpc's
+ * memlen) below 4 GiB (the DT's adsp_mem alloc-ranges) hyp-assigned from HLOS to the DT's
+ * qcom,adsp-remoteheap-vmid <0x16 0x25>, read/write/exec each (secure_buffer.c hyp_assign_phys:
+ * SIP call MP 0xc/0x16, the layout wland's scm.c uses for rmtfs). XNU runs in the high bank, so a
+ * pm_alloc buffer is above 4 GiB: the heap is fixed low RAM XNU leaves alone, in the free gap
+ * between rmtfs (0xc9001000 +0x280000) and the GPU (0xd0000000). It is accessed only through
+ * pmem's device mapping (zeroed before the assign: no cached lines to write back later).
+ * Given back to HLOS after the DSP has stopped. RHEAP_FILE says it is still the DSP's (this boot):
+ * a crashed run left it assigned, and assigning it again would fail (or, as rmtfs saw, hang).
  */
 #define VMID_HLOS	3u
 #define PERM_RWX	7u
 #define SCM_MEM_ASSIGN	0x42000c16ull
+#define RHEAP_PA	0xcc000000ull
 #define RHEAP_SIZE	(3u << 20)
+#define RHEAP_FILE	"/var/local/audiod-rheap"
 static const uint32_t rheap_vm[2] = { 0x16, 0x25 };
-static uint64_t rheap_pa;
-static int rheap_state;	/* 0 none, 1 HLOS's, 2 the DSP's, -1 unknown: never freed */
+static int rheap_state;	/* 0 HLOS's, 2 the DSP's */
 static int dsp_stopped;
 
 static int64_t hyp_assign(uint64_t pa, uint64_t size, const uint32_t *src, unsigned nsrc,
@@ -890,52 +898,75 @@ static int64_t hyp_assign(uint64_t pa, uint64_t size, const uint32_t *src, unsig
 	pm_wr(b, &info, sizeof(info));
 	pm_wr(b + 64, src, 4 * nsrc);
 	pm_wr(b + 128, d, sizeof(d[0]) * ndst);
-	pm_wr(b + 256, ext, sizeof(ext));
+	pm_wr(b + 512, ext, sizeof(ext));
 	/* SCM_ARGS(7, RO, VAL, RO, VAL, RO, VAL, VAL) */
-	uint64_t x[8] = { SCM_MEM_ASSIGN, 7 | 1u << 4 | 1u << 8 | 1u << 12, b, sizeof(info), b + 64, b + 256, 0, 0 };
+	uint64_t x[8] = { SCM_MEM_ASSIGN, 7 | 1u << 4 | 1u << 8 | 1u << 12, b, sizeof(info), b + 64, b + 512, 0, 0 };
 	pm_smc(x);
 	pm_free(b);
 	return (int64_t)x[0];
+}
+
+static long long boot_time(void)
+{
+	struct timeval bt = { 0, 0 };
+	size_t l = sizeof(bt);
+	sysctlbyname("kern.boottime", &bt, &l, NULL, 0);
+	return (long long)bt.tv_sec;
 }
 
 static uint64_t rheap_get(void)
 {
 	if (getenv("AUDIOD_NOHEAP"))
 		return 0;
-	uint64_t pa = pm_alloc(RHEAP_SIZE, 4u << 20);
-	if (!pa || pa + RHEAP_SIZE > 0x100000000ull) {	/* the DT's alloc-ranges: below 4 GiB */
-		printf("rheap: no 3 MiB below 4 GiB (%#llx)\n", (unsigned long long)pa);
-		if (pa)
-			pm_free(pa);
+	long long fb = 0;
+	unsigned long long fpa = 0;
+	FILE *f = fopen(RHEAP_FILE, "r");
+	if (f) {
+		if (fscanf(f, "%lld %llx", &fb, &fpa) != 2)
+			fb = 0;
+		fclose(f);
+	}
+	if (fb == boot_time() && fpa == RHEAP_PA) {
+		printf("rheap: %u KiB at %#llx still the DSP's from an earlier run\n", RHEAP_SIZE >> 10, fpa);
+		rheap_state = 2;
+		return RHEAP_PA;
+	}
+	static const uint32_t zero[1024];
+	for (uint32_t o = 0; o < RHEAP_SIZE; o += sizeof(zero))
+		pm_wr(RHEAP_PA + o, zero, sizeof(zero));
+	/* written first: if the call goes through and we die, the next run must not assign it again */
+	f = fopen(RHEAP_FILE, "w");
+	if (!f) {
+		printf("rheap: %s: %s\n", RHEAP_FILE, strerror(errno));
 		return 0;
 	}
-	rheap_pa = pa;
-	rheap_state = 1;
+	fprintf(f, "%lld %llx\n", boot_time(), RHEAP_PA);
+	fclose(f);
 	uint32_t hlos = VMID_HLOS;
-	int64_t rc = hyp_assign(pa, RHEAP_SIZE, &hlos, 1, rheap_vm, 2);
-	printf("rheap: %u KiB at %#llx assigned to VMs 0x16, 0x25 -> %lld\n", RHEAP_SIZE >> 10,
-	       (unsigned long long)pa, (long long)rc);
+	int64_t rc = hyp_assign(RHEAP_PA, RHEAP_SIZE, &hlos, 1, rheap_vm, 2);
+	printf("rheap: %u KiB at %#llx assigned to VMs 0x16, 0x25 -> %lld\n", RHEAP_SIZE >> 10, RHEAP_PA,
+	       (long long)rc);
 	if (rc) {
-		rheap_state = -1;	/* may be half-assigned: kept, never touched */
+		unlink(RHEAP_FILE);
 		return 0;
 	}
 	rheap_state = 2;
-	return pa;
+	return RHEAP_PA;
 }
 
 static void rheap_put(void)
 {
-	if (rheap_state == 1) {
-		pm_free(rheap_pa);
-	} else if (rheap_state == 2 && dsp_stopped) {
-		uint32_t hlos = VMID_HLOS;
-		int64_t rc = hyp_assign(rheap_pa, RHEAP_SIZE, rheap_vm, 2, &hlos, 1);
-		printf("rheap: given back to HLOS -> %lld%s\n", (long long)rc, rc ? " (kept, not freed)" : "");
-		if (!rc)
-			pm_free(rheap_pa);
-	} else if (rheap_state) {
-		printf("rheap: %#llx left with the DSP (not freed)\n", (unsigned long long)rheap_pa);
+	if (rheap_state != 2)
+		return;
+	if (!dsp_stopped) {
+		printf("rheap: left with the DSP (%s)\n", RHEAP_FILE);
+		return;
 	}
+	uint32_t hlos = VMID_HLOS;
+	int64_t rc = hyp_assign(RHEAP_PA, RHEAP_SIZE, rheap_vm, 2, &hlos, 1);
+	printf("rheap: given back to HLOS -> %lld\n", (long long)rc);
+	if (!rc)
+		unlink(RHEAP_FILE);
 	rheap_state = 0;
 }
 
