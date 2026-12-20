@@ -584,3 +584,8 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      timeouts, 0 UIC errors, 0 slow commands in 7+ minutes. Tally with Wi-Fi on: before 0123, 4 of 8
      boots froze (3 of the 6 earlier ones, two of them logged as wifi117c and vibadt, plus ufs122b); with
      0123, 0 of 2 so far.
+     **ufs124 boot (2026-12-20, 0124: vote result repeated each minute):** `SWEET POWER: qphy.lvl (UFS ref
+     clock) boot vote -> 0 (ok)`, so the vote does land. wland auto running, rmtfs write done, 0 UFS
+     timeouts, 0 UIC errors, 0 slow commands in 7+ minutes. Tally with Wi-Fi on: before 0123, 4 of 8
+     boots froze; with the vote, 0 of 3 (about a 1-in-8 chance at the old rate). Not yet proven. If
+     it holds over more boots, make Wi-Fi the default again (drop sweetwifi=0).
