@@ -264,16 +264,50 @@ static const char *str_in(const struct rq *r, uint32_t i)
 static int fds[64];
 static DIR *dirs[16];
 
-/* DSP path -> ours; 0 = ok */
-static int map_path(const char *dsp, char *out, size_t n)
+/* "." and ".." resolved by name (it asks for registry/registry/../temp.json); -1 if it climbs out */
+static int normalize(const char *in, char *out, size_t n)
 {
+	char tmp[320];
+	size_t len = 0;
+	if (strlen(in) >= sizeof(tmp))
+		return -1;
+	strcpy(tmp, in);
+	out[0] = 0;
+	for (char *save = NULL, *c = strtok_r(tmp, "/", &save); c; c = strtok_r(NULL, "/", &save)) {
+		if (!strcmp(c, "."))
+			continue;
+		if (!strcmp(c, "..")) {
+			if (!len)
+				return -1;
+			while (len && out[len - 1] != '/')
+				len--;
+			if (len)
+				len--;
+			out[len] = 0;
+			continue;
+		}
+		if (len + 1 + strlen(c) + 1 > n)
+			return -1;
+		out[len++] = '/';
+		strcpy(out + len, c);
+		len += strlen(c);
+	}
+	if (!len)
+		strcpy(out, "/");
+	return 0;
+}
+
+/* DSP path -> ours; 0 = ok */
+static int map_path(const char *dsp_in, char *out, size_t n)
+{
+	char dsp[320];
+	if (normalize(dsp_in, dsp, sizeof(dsp)))
+		return -1;
 	static const struct { const char *from, *to; } alias[] = {
 		{ "/mnt/vendor/persist/", "/persist/" },
 		{ "/system/vendor/", "/vendor/" },
 		{ "/sns/", "/persist/" },
 	};
-	if (strstr(dsp, ".."))
-		return -1;
 	for (unsigned i = 0; i < sizeof(alias) / sizeof(alias[0]); i++)
 		if (!strncmp(dsp, alias[i].from, strlen(alias[i].from))) {
 			snprintf(out, n, FRPC_ROOT "%s%s", alias[i].to, dsp + strlen(alias[i].from));
@@ -509,14 +543,29 @@ static int32_t apps_std(struct rq *r)
 			return EACCES;
 		return mkdir(path, 0755) && errno != EEXIST ? errno : 0;
 	}
+	case 32: {	/* ftrunc(FILE, offset) */
+		if ((fd = hfd(u32at(r, 0))) < 0)
+			return EBADF;
+		return ftruncate(fd, (off_t)u32at(r, 4)) ? errno : 0;
+	}
+	case 33: {	/* frename(oldname, newname) */
+		const char *a = str_in(r, 1), *b = str_in(r, 2);
+		char to[320];
+		if (!a || !b || map_path(a, path, sizeof(path)) || map_path(b, to, sizeof(to)))
+			return AEE_EBADPARM;
+		printf("fastrpc: apps_std rename \"%s\" -> \"%s\"\n", a, b);
+		if (!writable(path) || !writable(to))
+			return EACCES;
+		return rename(path, to) ? errno : 0;
+	}
 	case 31: {	/* stat(name, rout STAT) */
 		const char *s = str_in(r, 1);
 		if (!s || !(o = oput(r, 0, 96)))
 			return AEE_EBADPARM;
-		if (s[0] == '/')
-			map_path(s, path, sizeof(path));
-		else
-			snprintf(path, sizeof(path), FRPC_ROOT "/usr/lib/qcom/adsp/%s", s);
+		char dp[300];
+		snprintf(dp, sizeof(dp), "%s%s", s[0] == '/' ? "" : "/usr/lib/qcom/adsp/", s);
+		if (map_path(dp, path, sizeof(path)))
+			return AEE_EBADPARM;
 		if (stat(path, &st)) {
 			printf("fastrpc: apps_std stat \"%s\" -> %s\n", s, strerror(errno));
 			return errno;
