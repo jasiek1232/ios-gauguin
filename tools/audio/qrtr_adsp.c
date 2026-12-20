@@ -23,6 +23,20 @@
 #define GET_DOMAIN_LIST	0x21
 #define PFR		0x24
 
+/*
+ * Client of the DSP's service-registry notifier (Linux pdr_interface.c / audio_notifier.c): register
+ * as a listener for a PD's path, which answers with its current state; state changes come as
+ * indications that must be acked.
+ */
+#define SERVREG_SERVICE	0x42
+#define SERVREG_INSTANCE 74
+#define SERVREG_PORT	0x13
+#define SERVREG_REGISTER_LISTENER 0x20
+#define SERVREG_STATE_UPDATED	0x22
+#define SERVREG_SET_ACK		0x23
+static uint32_t sreg_node, sreg_port;
+static int sreg_known;
+
 unsigned link_stats[4];
 int verbose_link = 1;
 static uint32_t remote_node = 5;	/* until the DSP's HELLO says */
@@ -122,6 +136,78 @@ static void pdmapper_handle(const struct qrtr_hdr *h, const uint8_t *d, uint32_t
 	qrtr_send(QRTR_TYPE_DATA, PDMAPPER_PORT, h->src_node, h->src_port, q.b, (uint32_t)qmi_finish(&q));
 }
 
+static const char *pd_state(uint32_t v)
+{
+	switch (v) {
+	case 0x0fffffff: return "DOWN";
+	case 0x1fffffff: return "UP";
+	case 0x2fffffff: return "EARLY DOWN";
+	case 0x7fffffff: return "UNINIT";
+	default: return "?";
+	}
+}
+
+int qrtr_servreg_ready(void)
+{
+	return sreg_known;
+}
+
+int qrtr_servreg_listen(const char *path)
+{
+	static uint16_t txn = 1;
+	struct qmi_buf q;
+	if (!sreg_known)
+		return -1;
+	qmi_start(&q, QMI_REQUEST, txn++, SERVREG_REGISTER_LISTENER);
+	qmi_tlv_u8(&q, 1, 1);
+	qmi_tlv(&q, 2, path, (uint16_t)strlen(path));
+	printf("[%6llu] servreg: listen to \"%s\" (txn %u)\n", (unsigned long long)link_ms(), path, txn - 1);
+	return qrtr_send(QRTR_TYPE_DATA, SERVREG_PORT, sreg_node, sreg_port, q.b, (uint32_t)qmi_finish(&q));
+}
+
+static void servreg_handle(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
+{
+	struct qmi_msg m;
+	if (qmi_parse(d, n, &m)) {
+		printf("servreg: bad message (%u bytes)\n", n);
+		return;
+	}
+	if (m.type == QMI_RESPONSE && m.id == SERVREG_REGISTER_LISTENER) {
+		uint16_t l = 0;
+		const uint8_t *r = qmi_get(&m, 2, &l);
+		uint16_t res = 0xffff, err = 0xffff;
+		if (r && l >= 4) {
+			memcpy(&res, r, 2);
+			memcpy(&err, r + 2, 2);
+		}
+		uint32_t st = 0;
+		int have = qmi_get_u32(&m, 0x10, &st) == 0;
+		printf("[%6llu] servreg: txn %u: result %u error %#x, state %#x %s\n", (unsigned long long)link_ms(), m.txn,
+		       res, err, have ? st : 0, have ? pd_state(st) : "(none)");
+		return;
+	}
+	if (m.type == QMI_INDICATION && m.id == SERVREG_STATE_UPDATED) {
+		uint32_t st = 0;
+		uint16_t l = 0, tid = 0, tl = 0;
+		qmi_get_u32(&m, 1, &st);
+		const uint8_t *path = qmi_get(&m, 2, &l), *t = qmi_get(&m, 3, &tl);
+		if (t && tl >= 2)
+			memcpy(&tid, t, 2);
+		printf("[%6llu] servreg: \"%.*s\" is now %#x %s (transaction %u): ack\n", (unsigned long long)link_ms(),
+		       path ? l : 0, path ? (const char *)path : "", st, pd_state(st), tid);
+		struct qmi_buf q;
+		static uint16_t atxn = 0x100;
+		qmi_start(&q, QMI_REQUEST, atxn++, SERVREG_SET_ACK);
+		qmi_tlv(&q, 1, path ? path : (const uint8_t *)"", path ? l : 0);
+		qmi_tlv(&q, 2, &tid, 2);
+		qrtr_send(QRTR_TYPE_DATA, SERVREG_PORT, h->src_node, h->src_port, q.b, (uint32_t)qmi_finish(&q));
+		return;
+	}
+	if (m.type == QMI_RESPONSE && m.id == SERVREG_SET_ACK)
+		return;
+	qmi_dump(&m);
+}
+
 static void announce(void)
 {
 	if (qrtr_new_server(PDMAPPER_SERVICE, 1, 1, PDMAPPER_PORT) == 0)
@@ -148,6 +234,8 @@ static void rx(const uint8_t *d, uint32_t n)
 			qrtr_resume_tx(&h);
 		if (h.dst_port == PDMAPPER_PORT)
 			pdmapper_handle(&h, p, len);
+		else if (h.dst_port == SERVREG_PORT)
+			servreg_handle(&h, p, len);
 		else if (h.dst_port == TFTP_PORT || (h.dst_port >= TFTP_XFER_PORT0 && h.dst_port < TFTP_XFER_PORT0 + TFTP_XFERS))
 			tftp_handle(&h, p, len);
 		else
@@ -160,6 +248,11 @@ static void rx(const uint8_t *d, uint32_t n)
 	if (w[0] == QRTR_TYPE_NEW_SERVER) {
 		printf("[%6llu] qrtr: DSP server service %#x v%u instance %#x at %u:%x\n", (unsigned long long)link_ms(),
 		       w[1], w[2] & 0xff, w[2] >> 8, w[3], w[4]);
+		if (w[1] == SERVREG_SERVICE && (w[2] >> 8) == SERVREG_INSTANCE) {
+			sreg_node = w[3];
+			sreg_port = w[4];
+			sreg_known = 1;
+		}
 		return;
 	}
 	printf("[%6llu] qrtr: < ctrl type %u (cmd %u) from %u:%x: %x %x %x %x\n", (unsigned long long)link_ms(), h.type,

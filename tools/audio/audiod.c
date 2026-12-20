@@ -994,7 +994,7 @@ static void run_idle(void)
 static int cmd_run(unsigned secs)
 {
 	uint32_t v = 0;
-	int want_root = getenv("AUDIOD_ROOTPD") != NULL, sns = 0, root = 0, aud = 0, toned = 0;
+	int want_root = getenv("AUDIOD_ROOTPD") != NULL, sns = 0, root = 0, aud = 0, toned = 0, sreg = 0;
 	unsigned tone = getenv("AUDIOD_TONE") ? (unsigned)atoi(getenv("AUDIOD_TONE")) : 0;
 	smp2p_in_value("slave-kernel", &v);
 	if (v & 1) {
@@ -1033,8 +1033,15 @@ static int cmd_run(unsigned secs)
 		dsp_smmu_check();
 		if (!sns && frpc_channel_open())
 			sns = frpc_attach("sensors", 2) ? -1 : 1;
+		/* the PDs' states from the DSP's service registry, as Linux's audio notifier listens */
+		if (!sreg && qrtr_servreg_ready()) {
+			qrtr_servreg_listen("msm/adsp/root_pd");
+			qrtr_servreg_listen("msm/adsp/sensor_pd");
+			qrtr_servreg_listen("msm/adsp/audio_pd");
+			sreg = 1;
+		}
 		/* the audio PD (AFE, ADM, ASM live there) is created from our side, as audioadsprpcd does */
-		if (!aud && sns && frpc_channel_open()) {
+		if (!aud && sns && (sreg || adsp_link_ms() > 5000) && frpc_channel_open()) {
 			uint64_t h = rheap_get();
 			aud = frpc_create_static("audiopd", 1, h, h ? RHEAP_SIZE : 0) ? -1 : 1;
 		}
