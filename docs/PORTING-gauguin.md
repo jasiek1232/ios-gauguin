@@ -685,8 +685,19 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
        partition (`port/backup/dsp.img`, read with debugfs; files on the phone only under
        `/var/local/fw/adsp-fs/vendor/{dsp/adsp,etc/acdbdata,lib/rfsa/adsp}`), maps 4 buffers through apps_mem,
        and the core state goes 1 -> 5 within ~6 s. The AFE still does not answer in 40 s.
-     - Not given yet: the 3 MiB remote heap stock passes with the create (`qcom,adsp-remoteheap-vmid = <22 37>`:
-       hyp-assigned to the DSP); the PD looks for `remote_heap_config.so`. Next suspect.
+     - **Remote heap (2026-12-20): given, not the cause.** As adsprpc does at the create: 3 MiB (quic/fastrpc
+       memlen) below 4 GiB (adsp_mem alloc-ranges), hyp-assigned HLOS -> VMIDs 0x16, 0x25 RWX (MP 0xc/0x16,
+       wland's rmtfs layout), passed as the create's page. pm_alloc memory is above 4 GiB (XNU runs in the
+       high bank), so it is fixed low RAM **0xcc000000 +3 MiB** (free gap between rmtfs 0xc9001000 +0x280000
+       and the GPU's 0xd0000000), zeroed through pmem's device mapping. Given back to HLOS after the DSP
+       stops; `/var/local/audiod-rheap` records "the DSP's, this boot" so a crashed run does not assign it
+       again (rmtfs saw repeated assigns hang). Run 14: assign 0, PD created with 3145728 bytes, given back
+       0 at exit; the PD no longer asks for apps_mem pages, but the AFE is still silent for 40 s.
+       `AUDIOD_NOHEAP=1` skips it.
+     - Still to look at: after the create no new QRTR server appears and the PD asks the pd-mapper nothing;
+       next, ask the root PD's servreg notifier (0x42 instance 74) for the state of `msm/adsp/audio_pd`.
+     - One DSP restart (run 12, right after the previous run's exit stop) never reached ready in 30 s
+       (state 0); the next run booted it normally. Intermittent.
      - **Phone reset**: after a run that left the DSP up with the audio PD (no listener, streams faulting),
        the phone reset by itself ~6 min later (console ends mid-command, no panic). audiod now stops the
        DSP at exit (stream teardown, DSP stop, then streams fault); `AUDIOD_KEEP=1` keeps it running.
