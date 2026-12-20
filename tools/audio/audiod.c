@@ -41,6 +41,9 @@
 #include "smem.h"
 #include "adsp_link.h"
 #include "qrtr_adsp.h"
+#include "dsp_smmu.h"
+#include "fastrpc.h"
+#include <signal.h>
 
 /* ---- GPIO (TLMM), GCC, GENI I2C on wrapper 1 SE1 ---- */
 
@@ -903,9 +906,19 @@ static int apr_core_ready(unsigned tries)
 	return 0;
 }
 
+static void on_signal(int sig)
+{
+	printf("run: signal %d\n", sig);
+	exit(1);	/* atexit: dsp_smmu_shutdown */
+}
+
+/* stock DT: fastrpc compute banks 10-12 for the ADSP */
+static const uint16_t dsp_sids[] = { 0x1003, 0x1004, 0x1005 };
+
 static int cmd_run(unsigned secs)
 {
 	uint32_t v = 0;
+	int want_root = getenv("AUDIOD_ROOTPD") != NULL, sns = 0, root = 0;
 	smp2p_in_value("slave-kernel", &v);
 	if (v & 1) {
 		printf("run: the DSP crashed earlier:\n");
@@ -914,17 +927,32 @@ static int cmd_run(unsigned secs)
 			return 1;
 		v = 0;
 	}
+	/* the DSP's fastrpc streams get their page-table bank before it boots */
+	if (dsp_smmu_init(dsp_sids, 3))
+		return 1;
+	atexit(dsp_smmu_shutdown);
+	signal(SIGINT, on_signal);
+	signal(SIGTERM, on_signal);
+	signal(SIGHUP, on_signal);
 	if (!((v & 2) && !(v & 1)) && cmd_adsp())
 		return 1;
 	if (adsp_link_init())
 		return 1;
 	qrtr_adsp_start();
 	adsp_link_want(APR_CHAN, apr_rx);
+	if (frpc_start())
+		return 1;
 	int core = 0, listed = 0;
 	uint64_t end = adsp_link_ms() + secs * 1000ull;
 	while (adsp_link_ms() < end) {
-		adsp_link_poll(100);
+		adsp_link_poll(5);
 		smp2p_service();
+		frpc_poll();
+		dsp_smmu_check();
+		if (!sns && frpc_channel_open())
+			sns = frpc_attach("sensors", 2) ? -1 : 1;
+		if (want_root && !root && sns && frpc_channel_open())
+			root = frpc_attach("root", 0) ? -1 : 1;
 		if (dsp_state != 0xffffffffu && (dsp_state & 1)) {
 			printf("[%6llu] run: the DSP crashed\n", (unsigned long long)adsp_link_ms());
 			print_reason();
@@ -952,8 +980,10 @@ static int cmd_run(unsigned secs)
 		}
 	}
 	adsp_link_list();
-	printf("[%6llu] run: DSP alive after %u s (state %x), QRTR %s, audio core %s\n", (unsigned long long)adsp_link_ms(),
-	       secs, dsp_state, qrtr_adsp_up() ? "up" : "silent", core > 0 ? "ready" : core < 0 ? "NOT ready" : "not asked");
+	printf("[%6llu] run: DSP alive after %u s (state %x), QRTR %s, audio core %s, sensors PD %s, %u reverse calls\n",
+	       (unsigned long long)adsp_link_ms(), secs, dsp_state, qrtr_adsp_up() ? "up" : "silent",
+	       core > 0 ? "ready" : core < 0 ? "NOT ready" : "not asked", sns > 0 ? "attached" : sns < 0 ? "NOT attached" : "-",
+	       frpc_calls());
 	return 0;
 }
 
