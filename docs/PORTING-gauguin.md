@@ -574,3 +574,9 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      skips it) and logs any UIC error when it happens. If freezes stop across several Wi-Fi boots, this
      is the cause. If not, the next step is host/link recovery in sweet_ufs (HCE reset, link startup,
      power mode change).
+     **ufs123 boot (2026-12-20, 0123 QLink vote, Wi-Fi on):** wland auto started, the modem's EFS sync
+     (rmtfs write) happened, and in 7+ minutes there were 0 UFS timeouts, 0 UIC errors and 0 slow commands.
+     One clean boot proves little (ufs122 was clean too). The vote's own log line is printed before USB
+     networking is up, so the log helper never receives it, and the phone has no dmesg/sysctl to read the
+     message buffer: the vote result isn't confirmed. Next kernel: repeat the vote result in a later
+     status line so it can be checked.
