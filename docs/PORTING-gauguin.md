@@ -669,3 +669,24 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      - Not done: when audiod exits the DSP keeps running but its fastrpc streams fault and the sensors
        PD has no listener; audiod has to become a daemon before the DSP is left running. The root PD
        listener (AUDIOD_ROOTPD=1) is untested.
+   - **Speaker port and stream code; the AFE does not answer yet (2026-12-20).** `q6.c` now holds APR (moved out
+     of audiod.c) plus the AFE/ADM/ASM path, after Xiaomi's own gauguin-r-oss audio-kernel
+     (MiCode/vendor_qcom_opensource_audio-kernel 91b2cd73): the speaker is **TERT_TDM_RX_0** (port 0x9020,
+     group 0x9120; not MI2S: vendor `mixer_paths_lagoonqrd.xml` and `audio_platform_info_intcodec.xml`),
+     8 slots x 32 bits, channels in slots 0/1, bit clock = rate x 256 (TER TDM IBIT 0x204), then a COPP
+     (ADM open v5, default topology), ASM session 1 (shared memory through the audio ion stream 0x1001,
+     now a fourth SID on CB5; address msw = 1), 16-bit stereo 48 kHz writes. `AUDIOD_TONE=SECS audiod run`
+     plays 1 kHz at -20 dBFS; amps and TDM pins are not touched, so nothing leaves the SoC.
+     - Findings: AVS 2.9.0.0 (`AVCS_CMD_GET_FWK_VERSION`): core 3 v5, AFE 4 v9, ASM 7 v2, ADM 8 v4, ...
+       The core answers; AFE and ASM take the packets (GLINK releases them) but never reply. They live in
+       the DSP's **audio PD**, which the apps side creates: adsprpc `INIT_CREATE_STATIC "audiopd"` (handle 1,
+       method 8, pd 1) as `audioadsprpcd` does; audiod now does this and serves its files. It reads
+       `adsp_avs_config.acdb` (vendor `etc/acdbdata`), loads `fluence_voiceplus`/`mmecns` from the `dsp`
+       partition (`port/backup/dsp.img`, read with debugfs; files on the phone only under
+       `/var/local/fw/adsp-fs/vendor/{dsp/adsp,etc/acdbdata,lib/rfsa/adsp}`), maps 4 buffers through apps_mem,
+       and the core state goes 1 -> 5 within ~6 s. The AFE still does not answer in 40 s.
+     - Not given yet: the 3 MiB remote heap stock passes with the create (`qcom,adsp-remoteheap-vmid = <22 37>`:
+       hyp-assigned to the DSP); the PD looks for `remote_heap_config.so`. Next suspect.
+     - **Phone reset**: after a run that left the DSP up with the audio PD (no listener, streams faulting),
+       the phone reset by itself ~6 min later (console ends mid-command, no panic). audiod now stops the
+       DSP at exit (stream teardown, DSP stop, then streams fault); `AUDIOD_KEEP=1` keeps it running.
