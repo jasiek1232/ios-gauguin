@@ -706,7 +706,7 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
        **0 underflows, 0 write errors**, clean teardown, DSP stop, heap back to HLOS. **Step 2 done**: the
        DSP plays a 1 kHz tone into TERT_TDM_RX_0. Nothing left the SoC: amps untouched, TDM pins not muxed.
        (The heap and the servreg listener stay: stock does both; the heap was not what was missing.)
-   - **Sound, step 3 (2026-12-20): the speaker amp driven, first tone at -40 dB.** `AUDIOD_TONE=SECS
+   - **Sound, step 3 (2026-12-20): the speaker plays a tone.** `AUDIOD_TONE=SECS
      AUDIOD_SPK=DB audiod run` (tools/audio/cs35l41.c + hooks in q6.c, called in ASoC's order around the AFE
      port). The amps are **CS35L41LV** (DEVID 0x35a41, which Xiaomi's driver accepts; REVID B2, OTPID 1).
      Reference: Xiaomi's own cs35l41 driver in their audio-kernel (MiCode/vendor_qcom_opensource_audio-kernel
@@ -723,6 +723,13 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      Stock runs this port at 96 kHz S24_LE (mixer defaults); 48 kHz 16-bit here.
      - Run 17: -20 dBFS tone, -40 dB, gain 0, 5 s: amp set up with 0 I2C errors (VOL 0xb600 = -40 dB), on
        with no error bits, 253 buffers in 5.0 s, 0 underflows, off with PDN_DONE, pins and reset restored.
+       Not heard (-60 dB below full scale at the lowest gain).
+     - **Run 18: heard.** Same tone at -30 dB digital volume, gain 0, 8 s: 401 buffers in 8.0 s, 0 underflows,
+       no amp error bits, clean power-down. **Step 3 done: gauguin plays sound through its speaker under iOS**
+       (1 kHz from the audio DSP over TERT TDM into the CS35L41LV). Still without speaker protection: keep
+       the -10 dB digital cap and gain 0 until a limiter exists.
+     - Next (step 4): a "Speaker" output device in the SweetHaptics HAL plug-in feeding the ASM stream, and
+       audiod as a daemon (DSP, PDs and stream kept up) instead of a one-shot run.
      - One DSP restart (run 12, right after the previous run's exit stop) never reached ready in 30 s
        (state 0); the next run booted it normally. Intermittent.
      - **Phone reset**: after a run that left the DSP up with the audio PD (no listener, streams faulting),
