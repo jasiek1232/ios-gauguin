@@ -618,3 +618,26 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
        handover); inbound item 443 also has "smp2p" and "sleepstate_see" entries. No faults, wland unaffected.
      Next (step 2): the DSP's GLINK edge and APR (q6core ready, AFE port start on tertiary MI2S RX, an ASM
      playback stream with a shared-memory buffer), then a test tone; amp setup is step 3.
+   - **Sound, step 2 so far (2026-12-20): the DSP's audio core is ready, but its sensors PD kills it after
+     ~40 s.** audiod now has adsp_link.c (GLINK over SMEM, host 2, items 478-480, IPCC client 3 signal 0) and
+     qrtr_adsp.c (QRTR on IPCRTR, pd-mapper from adspr/adspua/adsps.jsn, wland's TFTP server with read-write
+     folder /var/local/fw/adsp-rw). `audiod run [SECS]` restarts a crashed DSP (PAS shutdown, AOP
+     load_state off/on, SMP2P SSR ack), boots it and serves the link. Results:
+     - First boot without QRTR: crashed some minutes later, SMEM item 423 = "err_qdi.c:1045:EF:sensor_process:
+       ... dog_virtual_user.c:240:USER-PD DOG detects stalled initialization".
+     - Run from SSH, iOS coalesced audiod's 100 ms sleeps to about 1 s each (it gets background QoS), so the
+       first restart attempt looked hung. Fixed: user-interactive QoS and clock-based waits. Restart now works.
+     - With QRTR: ready 118 ms after release; GLINK version features 0x7; the DSP opens fastrpcglink-apps-dsp,
+       LOOPBACK_CTL_LPASS, apr_audio_svc and IPCRTR; QRTR HELLO from node 5; 11 DSP servers (0x301, 0x42
+       inst 0x4a, 0x1004, 0x2b inst 0x14, 0xf x3, 0x190, 0x33 x2, 0x18); pd-mapper lookups tms/servreg (3
+       domains), avs/audio (1), tms/pdr_enabled and tms/pddump_disabled (0). No TFTP requests.
+       APR on apr_audio_svc: AVCS_CMD_ADSP_EVENT_GET_STATE answers **1 (ready)**; AVCS_GET_VERSIONS answers 80
+       bytes (audiod's parse of it is wrong: it starts with a build id).
+     - 40 s after boot, every time: pd-mapper gets a PD failure report for sensor_process ("USER-PD DOG detects
+       stalled initialization") and the DSP goes ERR-FATAL (state 0x107). TFTP is never asked for anything,
+       so the sensors PD is waiting on something else, most likely the fastrpc channel: on Android, sscrpcd
+       attaches to the sensors PD over fastrpc and serves its file reads (registry and config), and mainline
+       phones with sensors on the ADSP run hexagonrpcd for the same reason (from memory, not verified here).
+     Both ways forward need DSP DMA to our memory through the apps SMMU (DT: audio ion iommus <&apps_smmu
+     0x1001 0x0>, sid mask 0xf; fastrpc has its own context banks): the APR playback buffer, and fastrpc's
+     argument buffers. The audio core can be used within the 40 s window meanwhile (audiod run restarts it).
