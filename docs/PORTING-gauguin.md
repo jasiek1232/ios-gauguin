@@ -552,3 +552,7 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      Next: xnu 0122 logs the host state at the first timeouts (IS, HCS, doorbell, UIC error codes, OCS) and the
      last 16 commands with timings, plus any command slower than 500 ms. A Wi-Fi boot that freezes then says
      whether the link (UIC errors), the host (fatal error bits) or the device (nothing set) stopped.
+     **ufs122 boot (2026-12-20, Wi-Fi on, haptics ADT):** `wland auto` started at boot; the modem's EFS sync
+     (rmtfs write) happened; 0 UFS timeouts and 0 commands slower than 500 ms in 6+ minutes. No freeze this
+     time (it hit about half the Wi-Fi boots before), so nothing caught yet. shim-boot-ufs122.img stays the
+     Wi-Fi test image: the next freeze prints its diagnostics in the kernel log.
