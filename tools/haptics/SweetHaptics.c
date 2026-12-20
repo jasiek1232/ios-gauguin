@@ -67,6 +67,15 @@
 #define kSpkName	"Speaker"
 #define kSpkUID		"Speaker"
 #define kSpkFifo	"/var/tmp/sweetaudio.pcm"
+/*
+ * The speaker is published kSpkDelay seconds after Initialize (spkdelay=S in
+ * kConfPath, 0 = at once). VirtualAudio admits it only once its serialization
+ * context is ready, after it has built the default VAD on the null device, and
+ * a port added during that start-up does not re-route; one that appears later,
+ * like a hot-plugged USB device, should.
+ */
+#define kSpkDelay	10
+static atomic_int gSpkPublished;
 #define kManufacturer	"Sweet"
 
 static AudioServerPlugInHostRef gHost;
@@ -259,6 +268,34 @@ typedef struct {
 } SHCompDesc;
 
 static void *
+sh_publish(void *arg)
+{
+	(void)arg;
+	int delay = kSpkDelay;
+	FILE *f = fopen(kConfPath, "r");
+	char line[128];
+	while (f && fgets(line, sizeof line, f)) {
+		if (!strncmp(line, "spkdelay=", 9)) {
+			delay = atoi(line + 9);
+		}
+	}
+	if (f) {
+		fclose(f);
+	}
+	if (delay > 0) {
+		sleep((unsigned)delay);
+	}
+	atomic_store(&gSpkPublished, 1);
+	AudioObjectPropertyAddress a[2] = {
+		{ kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, 0 },
+		{ kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, 0 },
+	};
+	OSStatus r = gHost ? gHost->PropertiesChanged(gHost, kPlugIn, 2, a) : -1;
+	vlog("speaker published after %d s (device list changed -> %d)", delay, (int)r);
+	return NULL;
+}
+
+static void *
 sh_diag(void *arg)
 {
 	(void)arg;
@@ -358,6 +395,9 @@ SH_Initialize(AudioServerPlugInDriverRef drv, AudioServerPlugInHostRef host)
 	if (pthread_create(&t, NULL, sh_diag, NULL) == 0) {
 		pthread_detach(t);
 	}
+	if (pthread_create(&t, NULL, sh_publish, NULL) == 0) {
+		pthread_detach(t);
+	}
 	return 0;
 }
 
@@ -451,7 +491,7 @@ sh_prop(AudioObjectID obj, const AudioObjectPropertyAddress *a, UInt32 qsize, co
 		case kAudioObjectPropertyOwner: v.u = kAudioObjectUnknown; n = 4; break;
 		case kAudioObjectPropertyManufacturer: str = CFSTR(kManufacturer); break;
 		case kAudioObjectPropertyOwnedObjects:
-		case kAudioPlugInPropertyDeviceList: v.ids[0] = kDevice; v.ids[1] = kSpk; n = 8; break;
+		case kAudioPlugInPropertyDeviceList: v.ids[0] = kDevice; v.ids[1] = kSpk; n = atomic_load(&gSpkPublished) ? 8 : 4; break;
 		case kAudioPlugInPropertyBoxList: n = 0; if (outsize) { *outsize = 0; } return 0;
 		case kAudioPlugInPropertyResourceBundle: str = CFSTR(""); break;
 		case kAudioPlugInPropertyTranslateUIDToDevice: {
@@ -459,7 +499,7 @@ sh_prop(AudioObjectID obj, const AudioObjectPropertyAddress *a, UInt32 qsize, co
 			v.u = kAudioObjectUnknown;
 			if (uid && CFStringCompare(uid, CFSTR(kDevUID), 0) == kCFCompareEqualTo) {
 				v.u = kDevice;
-			} else if (uid && CFStringCompare(uid, CFSTR(kSpkUID), 0) == kCFCompareEqualTo) {
+			} else if (uid && atomic_load(&gSpkPublished) && CFStringCompare(uid, CFSTR(kSpkUID), 0) == kCFCompareEqualTo) {
 				v.u = kSpk;
 			}
 			n = 4;
