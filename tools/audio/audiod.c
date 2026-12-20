@@ -30,6 +30,9 @@
  * CS35L41 sits in standby.
  */
 #include <stdbool.h>
+#ifdef __APPLE__
+#include <pthread.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -342,13 +345,15 @@ static void ipcc_send(unsigned client, unsigned signal)
 #define QMP_RAM		0x0c300000ull
 #define QMP_UP		0x0000ffffu
 
+/* waits go by the clock: run from SSH, iOS coalesces a background process's sleeps */
 static int wait_eq(uint64_t pa, uint32_t want, int ms)
 {
-	for (int i = 0; i < ms; i++) {
+	uint64_t end = adsp_link_ms() + (uint64_t)ms;
+	do {
 		if (rd32(pa) == want)
 			return 0;
 		usleep(1000);
-	}
+	} while (adsp_link_ms() < end);
 	return -1;
 }
 
@@ -691,14 +696,15 @@ static int cmd_adsp(void)
 		return 1;
 
 	/* 5. wait for SMP2P "ready" (bit 1) */
-	for (int t = 0; t < 300; t++) {
+	uint64_t start = adsp_link_ms();
+	while (adsp_link_ms() < start + 30000) {
 		smp2p_service();
 		if (smp2p_in_value("slave-kernel", &v) == 0 && (v & 2) && !(v & 1)) {
-			printf("adsp: ready after %d00 ms (state %x)\n", t, v);
+			printf("adsp: ready after %llu ms (state %x)\n", (unsigned long long)(adsp_link_ms() - start), v);
 			smp2p_show();
 			return 0;
 		}
-		usleep(100000);
+		usleep(20000);
 	}
 	printf("adsp: no ready in 30 s\n");
 	smp2p_show();
@@ -861,13 +867,14 @@ static int cmd_stop(void)
 	if ((v & 2) && !(v & 1) && smp2p_entry(SMP2P_OUT, "master-kernel", &mk) == 0) {
 		wr32(mk, rd32(mk) | 1u);
 		ipcc_send(IPCC_LPASS, IPCC_SIG_SMP2P);
-		int t;
-		for (t = 0; t < 50; t++) {
-			if (smp2p_in_value("slave-kernel", &v) == 0 && (v & 8))
-				break;
-			usleep(100000);
+		uint64_t end = adsp_link_ms() + 5000;
+		int acked = 0;
+		while (!acked && adsp_link_ms() < end) {
+			acked = smp2p_in_value("slave-kernel", &v) == 0 && (v & 8);
+			if (!acked)
+				usleep(20000);
 		}
-		printf("stop: %s (state %x)\n", t < 50 ? "stop-ack" : "no stop-ack in 5 s", v);
+		printf("stop: %s (state %x)\n", acked ? "stop-ack" : "no stop-ack in 5 s", v);
 	}
 	uint64_t r1 = 0;
 	int64_t rc = scm(6, 1, PAS_ADSP, 0, 0, &r1);
@@ -953,6 +960,11 @@ static int cmd_run(unsigned secs)
 int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
+#ifdef __APPLE__
+	/* not a background task: otherwise iOS stretches every short sleep (polling the DSP) */
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+	(void)adsp_link_ms();
 	if (argc < 2) {
 		fprintf(stderr, "usage: audiod gpio | amp | adsp | state | reason | stop | run [SECS] | apr\n");
 		return 2;
