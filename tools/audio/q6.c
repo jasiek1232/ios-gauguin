@@ -17,8 +17,8 @@
  *     0xf): the DSP takes IOVA | (sid & 0xf) << 32
  * Only the "v1" forms (no instance ids) are used, which every AVS takes.
  *
- * Nothing here touches the amps, and the TDM pins stay GPIOs (no LPASS pin
- * function), so no signal leaves the SoC: the DSP plays into its own port.
+ * Nothing here touches the amps or the TDM pins: without q6_set_amp() (audiod's AUDIOD_SPK) the
+ * pins stay GPIOs and no signal leaves the SoC: the DSP plays into its own port.
  */
 #include <math.h>
 #include <stdio.h>
@@ -470,13 +470,24 @@ static int asm_write(uint32_t iova, uint32_t handle, uint32_t seq)
 
 /* what is set up, so q6_teardown can undo it */
 static struct {
-	int clock, group, port, copp_open, mapped, stream, running;
+	int clock, group, port, copp_open, mapped, stream, running, amp_prep, amp_on;
 	uint16_t copp;
 	uint32_t handle;
 } st;
 
+static const struct q6_amp *amp;
+
+void q6_set_amp(const struct q6_amp *a)
+{
+	amp = a;
+}
+
 void q6_teardown(void)
 {
+	if (st.amp_on) {
+		amp->stop();
+		st.amp_on = 0;
+	}
 	if (st.running) {
 		q6_cmd(SVC_ASM, ASM_PORT, ASM_SESSION_CMD_PAUSE, NULL, 0, 0, 500, "asm: pause");
 		st.running = 0;
@@ -504,6 +515,10 @@ void q6_teardown(void)
 	if (st.clock) {
 		afe_clock(0);
 		st.clock = 0;
+	}
+	if (st.amp_prep) {
+		amp->release();
+		st.amp_prep = 0;
 	}
 }
 
@@ -557,9 +572,9 @@ int q6_tone(unsigned secs, unsigned hz, int dbfs)
 		return -1;
 	}
 	static int16_t pcm[FRAMES * CHANNELS];
-	double amp = 32767.0 * pow(10.0, dbfs / 20.0);
+	double level = 32767.0 * pow(10.0, dbfs / 20.0);
 	for (unsigned i = 0; i < FRAMES; i++) {
-		int16_t s = (int16_t)lrint(amp * sin(2.0 * M_PI * hz * i / RATE));
+		int16_t s = (int16_t)lrint(level * sin(2.0 * M_PI * hz * i / RATE));
 		pcm[2 * i] = pcm[2 * i + 1] = s;
 	}
 	for (unsigned b = 0; b < NBUF; b++)
@@ -570,6 +585,11 @@ int q6_tone(unsigned secs, unsigned hz, int dbfs)
 		printf("q6: the AFE does not answer in 40 s\n");
 		goto out;
 	}
+	if (amp) {
+		st.amp_prep = 1;	/* released even if prepare fails half-way */
+		if (amp->prepare())
+			goto out;
+	}
 	if (afe_clock(1))
 		goto out;
 	st.clock = 1;
@@ -579,6 +599,11 @@ int q6_tone(unsigned secs, unsigned hz, int dbfs)
 	if (afe_port_start())
 		goto out;
 	st.port = 1;
+	if (amp) {
+		st.amp_on = 1;		/* turned off even if start fails half-way */
+		if (amp->start())
+			goto out;
+	}
 	if (adm_open(DEFAULT_COPP_TOPOLOGY, &st.copp) && adm_open(NULL_COPP_TOPOLOGY, &st.copp))
 		goto out;
 	st.copp_open = 1;
@@ -603,10 +628,19 @@ int q6_tone(unsigned secs, unsigned hz, int dbfs)
 	if (q6_cmd(SVC_ASM, ASM_PORT, ASM_SESSION_CMD_RUN_V2, &run, sizeof(run), 0, 1000, "asm: run"))
 		goto out;
 	st.running = 1;
-	uint64_t t0 = adsp_link_ms(), end = t0 + secs * 1000ull, next = t0 + 1000;
+	uint64_t t0 = adsp_link_ms(), end = t0 + secs * 1000ull, next = t0 + 1000, chk = t0 + 100;
 	unsigned last = 0;
+	int amp_fault = 0;
 	while (adsp_link_ms() < end) {
 		idle();
+		if (amp && adsp_link_ms() >= chk) {
+			chk += 100;
+			if (amp->check()) {
+				amp_fault = 1;
+				printf("[%6llu] q6: the amp reports an error: stopping\n", (unsigned long long)adsp_link_ms());
+				break;
+			}
+		}
 		while (done_tail != done_head) {
 			uint32_t a = done_ring[done_tail++ % 32];
 			if (a >= iova && a < iova + NBUF * BUF_STRIDE)
@@ -624,7 +658,7 @@ int q6_tone(unsigned secs, unsigned hz, int dbfs)
 	       "%u underflows\n",
 	       (unsigned long long)adsp_link_ms(), writes_done, (unsigned long long)ms,
 	       ms ? writes_done * 1000.0 / (double)ms : 0.0, write_errs, underflows);
-	rc = writes_done > 0 && !write_errs ? 0 : -1;
+	rc = writes_done > 0 && !write_errs && !amp_fault ? 0 : -1;
 out:
 	if (rc)
 		adsp_link_list();

@@ -13,6 +13,8 @@
  *   audiod apr         GLINK to the DSP, its APR channel, the audio core's state and service versions
  *   AUDIOD_TONE=SECS audiod run ...: also play a 1 kHz tone at -20 dBFS into the speaker port (TERT TDM),
  *                      amps untouched, TDM pins not muxed: the DSP plays into its own port (q6.c)
+ *   AUDIOD_SPK=DB      with AUDIOD_TONE: mux the TERT TDM pins and drive the speaker amp (0x40, no DSP)
+ *                      at digital volume DB (capped at -10 dB), analog gain at its lowest
  *   AUDIOD_NOHEAP=1    create the audio PD without its 3 MiB remote heap (nothing hyp-assigned)
  *   AUDIOD_KEEP=1      leave the DSP running at exit (its remote heap then stays with it)
  *
@@ -30,8 +32,8 @@
  * CS35L41: 32-bit big-endian register addresses and values; DEVID (0x0) reads
  * 0x35a40 (Linux sound/soc/codecs/cs35l41.h).
  *
- * Nothing here enables an amp's output (GLOBAL_EN stays 0): out of reset the
- * CS35L41 sits in standby.
+ * Only AUDIOD_SPK enables an amp's output (cs35l41.c); otherwise GLOBAL_EN stays 0 and, out of
+ * reset, the CS35L41 sits in standby. gauguin's amps are the CS35L41LV (DEVID 0x35a41), REVID B2.
  */
 #include <stdbool.h>
 #ifdef __APPLE__
@@ -48,6 +50,7 @@
 #include "dsp_smmu.h"
 #include "fastrpc.h"
 #include "q6.h"
+#include "cs35l41.h"
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -187,7 +190,7 @@ static int se_init(void)
 	return 0;
 }
 
-/* One I2C message to addr: write n (<= 4) bytes or read n (<= 4) bytes. 0, or -1 (no ack: -2). */
+/* One I2C message to addr: write n (<= 8) bytes or read n (<= 4) bytes. 0, or -1 (no ack: -2). */
 static int i2c_msg(unsigned addr, bool rd, uint8_t *b, unsigned n, bool stretch)
 {
 	if (!wait_clear(SE + SE_STATUS, 1u))
@@ -196,10 +199,12 @@ static int i2c_msg(unsigned addr, bool rd, uint8_t *b, unsigned n, bool stretch)
 	wr32(SE + (rd ? I2C_RX_LEN : I2C_TX_LEN), n);
 	wr32(SE + SE_CMD, ((rd ? I2C_READ : I2C_WRITE) << 27) | (addr << 9) | (stretch ? STOP_STRETCH : 0u));
 	if (!rd) {
-		uint32_t w = 0;
-		for (unsigned j = 0; j < n; j++)
-			w |= (uint32_t)b[j] << (8 * j);
-		wr32(SE + SE_TXF, w);
+		for (unsigned o = 0; o < n; o += 4) {
+			uint32_t w = 0;
+			for (unsigned j = o; j < n && j < o + 4; j++)
+				w |= (uint32_t)b[j] << (8 * (j - o));
+			wr32(SE + SE_TXF, w);
+		}
 	}
 	unsigned got = 0;
 	for (unsigned spin = 0; spin < 20000u; spin++) {
@@ -226,7 +231,7 @@ static int i2c_msg(unsigned addr, bool rd, uint8_t *b, unsigned n, bool stretch)
 }
 
 /* CS35L41 register read: 32-bit address, then 32-bit value, both big-endian. */
-static int cs_rd(unsigned addr, uint32_t reg, uint32_t *v)
+int cs_rd(unsigned addr, uint32_t reg, uint32_t *v)
 {
 	uint8_t a[4] = { (uint8_t)(reg >> 24), (uint8_t)(reg >> 16), (uint8_t)(reg >> 8), (uint8_t)reg }, d[4];
 	int e = i2c_msg(addr, false, a, 4, true);
@@ -235,6 +240,14 @@ static int cs_rd(unsigned addr, uint32_t reg, uint32_t *v)
 	if (!e)
 		*v = (uint32_t)d[0] << 24 | (uint32_t)d[1] << 16 | (uint32_t)d[2] << 8 | d[3];
 	return e;
+}
+
+/* CS35L41 register write: address and value in one 8-byte message */
+int cs_wr(unsigned addr, uint32_t reg, uint32_t v)
+{
+	uint8_t b[8] = { (uint8_t)(reg >> 24), (uint8_t)(reg >> 16), (uint8_t)(reg >> 8), (uint8_t)reg,
+			 (uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v };
+	return i2c_msg(addr, false, b, 8, false);
 }
 
 static int cmd_amp(void)
@@ -267,11 +280,80 @@ static int cmd_amp(void)
 				break;
 			}
 			printf("amp %s (0x%02x): %s = 0x%08x%s\n", amps[a].name, amps[a].addr, regs[r].name, v,
-			       r == 0 ? (v == 0x35a40 ? " (CS35L41)" : " (not a CS35L41?)") : "");
+			       r == 0 ? (v == 0x35a40 ? " (CS35L41)" : v == 0x35a41 ? " (CS35L41LV)" : " (not a CS35L41?)") : "");
 		}
 	}
 	return bad ? 1 : 0;
 }
+
+/*
+ * ---- the speaker: TERT TDM pins and the CS35L41 at 0x40, around q6_tone (AUDIOD_SPK) ----
+ * Pins from the DT's tert_tdm_pinctl (qcom,msm-cdc-pinctrl), functions from pinctrl-lagoon.c:
+ * gpio72 SCLK, gpio74 WS (mi2s_2 = 1, 8 mA, no pull, output-high), gpio73 data out (mi2s_2 = 1),
+ * gpio60 data in (mi2s_2 = 3); asleep: GPIO, 2 mA, pull-down, input. The amp is the right channel
+ * (cirrus,right-channel-amp): slot 1. No speaker protection: digital volume capped at SPK_MAX_DB
+ * and the analog gain at its lowest.
+ */
+#define SPK_ADDR	0x40u
+#define SPK_MAX_DB	(-10)
+#define SPK_GAIN	0
+static int spk_db = -40;
+
+static void tdm_pins(bool on)
+{
+	static const struct { unsigned gpio, func; bool out; } p[] = { { 72, 1, true }, { 74, 1, true }, { 73, 1, false },
+								  { 60, 3, false } };
+	for (unsigned i = 0; i < 4; i++) {
+		if (on)
+			gpio_set(p[i].gpio, p[i].func, 8, 0, p[i].out, true);
+		else
+			gpio_set(p[i].gpio, 0, 2, 1, false, false);
+	}
+	printf("spk: TERT TDM pins %s\n", on ? "muxed (mi2s_2)" : "back to GPIO inputs, pulled down");
+}
+
+static int spk_prepare(void)
+{
+	if (clocks() || se_init())
+		return -1;
+	gpio_set(GPIO_SDA, 1, 2, 3, false, false);
+	gpio_set(GPIO_SCL, 1, 2, 3, false, false);
+	/* a fresh reset (both amps share gpio47): >= 2 ms low, then 2 ms before I2C (cs35l41_probe) */
+	gpio_set(GPIO_AMP_RST, 0, 2, 0, true, false);
+	usleep(3000);
+	gpio_set(GPIO_AMP_RST, 0, 2, 0, true, true);
+	usleep(3000);
+	tdm_pins(true);
+	return cs_amp_setup(SPK_ADDR, true, SPK_GAIN, spk_db);
+}
+
+static int spk_start(void)
+{
+	return cs_amp_on(SPK_ADDR);
+}
+
+static int spk_check(void)
+{
+	uint32_t e = cs_amp_errors(SPK_ADDR);
+	if (e)
+		printf("spk: IRQ1_STATUS1 error bits %#x\n", e);
+	return e != 0;
+}
+
+static void spk_stop(void)
+{
+	cs_amp_off(SPK_ADDR);
+}
+
+static void spk_release(void)
+{
+	tdm_pins(false);
+	/* back as found: amps held in reset (gpio47 an input pulled down) */
+	gpio_set(GPIO_AMP_RST, 0, 2, 1, false, false);
+	gpio_show(GPIO_AMP_RST, "amp reset, after");
+}
+
+static const struct q6_amp spk = { spk_prepare, spk_start, spk_check, spk_stop, spk_release };
 
 /* ---- cmd-db, RPMh votes, IPCC, AOSS QMP (as wland) ---- */
 
@@ -996,6 +1078,14 @@ static int cmd_run(unsigned secs)
 	uint32_t v = 0;
 	int want_root = getenv("AUDIOD_ROOTPD") != NULL, sns = 0, root = 0, aud = 0, toned = 0, sreg = 0;
 	unsigned tone = getenv("AUDIOD_TONE") ? (unsigned)atoi(getenv("AUDIOD_TONE")) : 0;
+	if (tone && getenv("AUDIOD_SPK")) {
+		spk_db = atoi(getenv("AUDIOD_SPK"));
+		if (spk_db > SPK_MAX_DB)
+			spk_db = SPK_MAX_DB;
+		printf("run: the tone goes to the speaker amp, digital volume %d dB (cap %d), gain %d\n", spk_db,
+		       SPK_MAX_DB, SPK_GAIN);
+		q6_set_amp(&spk);
+	}
 	smp2p_in_value("slave-kernel", &v);
 	if (v & 1) {
 		printf("run: the DSP crashed earlier:\n");
