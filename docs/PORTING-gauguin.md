@@ -581,5 +581,6 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      message buffer: the vote result isn't confirmed. Next kernel: repeat the vote result in a later
      status line so it can be checked.
      **ufs123b boot (2026-12-20, same image):** clean again: wland auto running, rmtfs write done, 0 UFS
-     timeouts, 0 UIC errors, 0 slow commands in 7+ minutes. Tally with Wi-Fi on: before 0123, 4 of 7
-     boots froze (wifi117c, vibadt, ufs122b and one earlier); with 0123, 0 of 2 so far.
+     timeouts, 0 UIC errors, 0 slow commands in 7+ minutes. Tally with Wi-Fi on: before 0123, 4 of 8
+     boots froze (3 of the 6 earlier ones, two of them logged as wifi117c and vibadt, plus ufs122b); with
+     0123, 0 of 2 so far.
