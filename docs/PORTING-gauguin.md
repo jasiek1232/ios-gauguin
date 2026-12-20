@@ -772,9 +772,22 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
        So the routing database for category csav has no route the Speaker port satisfies, or rejects it.
      - UID `Codec` (spkuid=Codec) is rejected: "The HAL returned input stream size of 0" (needs inputs).
      - Routing classes in use: `RoutingSettings_N71`, `RoutingHandler_Playback_GenericConfig1`.
-     Next: find the csav routes in VirtualAudio's routing database (product-dependent: "Unknown product ID
-     (%d): unable to return a valid iOS RoutingDatabase") and what the Speaker port lacks; or test whether
-     an explicit pick (Control Center output picker) can route to it at all.
+   - **Sound, step 4: iOS routes to the speaker (2026-12-21).** Cause found with VirtualAudio's own traces:
+     integer 6 for `traceroutingmanager`, `traceportmanager`, `traceroutinghandler` in
+     `/var/mobile/Library/Preferences/com.apple.coreaudio.plist` (mediaserverd runs as mobile; kill cfprefsd
+     after writing the file, restart mediaserverd). This was set for two restarts only and then the original
+     prefs were put back (backup `/var/local/com.apple.coreaudio.plist.orig`). Don't add `traceroutingutilities`:
+     with it VirtualAudio stalls in start-up while dumping the route lists ("PlugIn is not initialized yet").
+     The trace: the concrete route `pap -> pspk` builds, but each default route also needs routes for 9
+     alternate VADs, and the **mandatory Hawking VAD (`vhaw`, "Hey Siri" mic)** has only `[ phki / pap ]`
+     next to the speaker ("Connection [ phki / pap ] is required ... source is connected: 0"). Recursion
+     fails, so VirtualAudio falls back to pnul, where a null input (`pnli`) is allowed.
+     Fix (commits 1632a6e, 3438d01): the plug-in publishes a third device, UID `Hawking` (DeviceFactory ->
+     `Device_Hawking_Aspen`, port `phki` "Hawking Input"), one mono input reading silence; `hawking=0` in
+     `sweethaptics.conf` leaves it out. Result: "Route change reason: rnwd", vdef = `pap -> pspk` (Speaker),
+     vhaw on Hawking, vzzz still on Actuator. Other DeviceFactory UIDs: Codec, Baseband Voice, USB Audio
+     Output, USB IDAM, Voice, Reference, Speaker, AppleSongbirdDSP, PuffinInput/Output, Actuator, AOP Audio-1,
+     DigitalMic/Mic/Digital Mic, Hawking, Halogen. Not yet heard: needs a ringtone test with audiod serve.
      - One DSP restart (run 12, right after the previous run's exit stop) never reached ready in 30 s
        (state 0); the next run booted it normally. Intermittent.
      - **Phone reset**: after a run that left the DSP up with the audio PD (no listener, streams faulting),
