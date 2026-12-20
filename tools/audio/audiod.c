@@ -572,7 +572,7 @@ static bool loadable(const struct phdr *p)
 static int cmd_adsp(void)
 {
 	uint32_t v;
-	if (smp2p_in_value("slave-kernel", &v) == 0 && (v & 2) && !(v & 1)) {
+	if (smp2p_in_value("slave-kernel", &v) == 0 && (v & 2) && !(v & 9)) {
 		printf("adsp: already running (state %x)\n", v);
 		return 0;
 	}
@@ -989,7 +989,8 @@ static int cmd_run(unsigned secs)
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 	signal(SIGHUP, on_signal);
-	if (!((v & 2) && !(v & 1)) && cmd_adsp())
+	/* running = ready, no err-fatal, no stop-ack (after audiod stop the ready bit stays set) */
+	if (!((v & 2) && !(v & 9)) && cmd_adsp())
 		return 1;
 	if (adsp_link_init())
 		return 1;
