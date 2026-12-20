@@ -11,6 +11,8 @@
  *                      log for SECS (default 120), and the crash reason if it fails
  *   audiod reason      the DSP's crash reason (SMEM item 423, the DT's qcom,smem-id)
  *   audiod apr         GLINK to the DSP, its APR channel, the audio core's state and service versions
+ *   AUDIOD_TONE=SECS audiod run ...: also play a 1 kHz tone at -20 dBFS into the speaker port (TERT TDM),
+ *                      amps untouched, TDM pins not muxed: the DSP plays into its own port (q6.c)
  *
  * Hardware, from the phone's own device tree (port/dt/live.dts):
  *   - speaker amp cs35l41@40, earpiece amp cs35l41@41 ("RCV") on qupv3_se7_i2c,
@@ -43,6 +45,7 @@
 #include "qrtr_adsp.h"
 #include "dsp_smmu.h"
 #include "fastrpc.h"
+#include "q6.h"
 #include <signal.h>
 #include <sys/stat.h>
 
@@ -715,84 +718,6 @@ static int cmd_adsp(void)
 	return 1;
 }
 
-/* ---- APR over the apr_audio_svc channel (Linux include/linux/soc/qcom/apr.h, qdsp6/q6core.c) ---- */
-
-#define APR_CHAN		"apr_audio_svc"
-#define APR_HDR_FIELD_CMD	0x0150u	/* SEQ_CMD (1) << 8 | header 5 words << 4 | version 0 */
-#define APR_DOMAIN_APPS		5u
-#define APR_DOMAIN_ADSP		4u
-#define APR_SVC_CORE		3u
-#define APR_BASIC_RSP_RESULT	0x000110e8u
-#define AVCS_GET_VERSIONS	0x00012905u
-#define AVCS_GET_VERSIONS_RSP	0x00012906u
-#define AVCS_GET_STATE		0x0001290cu
-#define AVCS_GET_STATE_RSP	0x0001290du
-
-struct apr_hdr {
-	uint16_t hdr_field, pkt_size;
-	uint8_t src_svc, src_domain;
-	uint16_t src_port;
-	uint8_t dest_svc, dest_domain;
-	uint16_t dest_port;
-	uint32_t token, opcode;
-} __attribute__((packed));
-
-static uint8_t apr_rsp[4096];
-static uint32_t apr_rsp_len;
-static uint32_t apr_rsp_opcode;
-static int apr_got;
-
-static void apr_rx(const uint8_t *d, uint32_t n)
-{
-	struct apr_hdr h;
-	if (n < sizeof(h)) {
-		printf("apr: short packet (%u bytes)\n", n);
-		return;
-	}
-	memcpy(&h, d, sizeof(h));
-	uint32_t hl = ((h.hdr_field >> 4) & 0xf) * 4, plen = n > hl ? n - hl : 0;
-	printf("[%6llu] apr: < opcode %08x from svc %u domain %u port %u token %u, %u bytes payload",
-	       (unsigned long long)adsp_link_ms(), h.opcode, h.src_svc, h.src_domain, h.src_port, h.token, plen);
-	if (h.opcode == APR_BASIC_RSP_RESULT && plen >= 8) {
-		uint32_t r[2];
-		memcpy(r, d + hl, 8);
-		printf(": result of %08x = %u", r[0], r[1]);
-	}
-	printf("\n");
-	apr_rsp_opcode = h.opcode;
-	apr_rsp_len = plen < sizeof(apr_rsp) ? plen : sizeof(apr_rsp);
-	memcpy(apr_rsp, d + hl, apr_rsp_len);
-	apr_got = 1;
-}
-
-static int apr_send(uint8_t svc, uint16_t port, uint32_t opcode, uint32_t token, const void *payload, uint32_t len)
-{
-	uint8_t b[512];
-	struct apr_hdr h = {
-		.hdr_field = APR_HDR_FIELD_CMD, .pkt_size = (uint16_t)(sizeof(h) + len), .src_svc = svc,
-		.src_domain = APR_DOMAIN_APPS, .src_port = 0, .dest_svc = svc, .dest_domain = APR_DOMAIN_ADSP,
-		.dest_port = port, .token = token, .opcode = opcode,
-	};
-	if (sizeof(h) + len > sizeof(b))
-		return -1;
-	memcpy(b, &h, sizeof(h));
-	if (len)
-		memcpy(b + sizeof(h), payload, len);
-	return adsp_link_send(APR_CHAN, b, (uint32_t)(sizeof(h) + len));
-}
-
-/* send and wait for a reply (any opcode) for up to ms */
-static int apr_call(uint8_t svc, uint16_t port, uint32_t opcode, const void *payload, uint32_t len, unsigned ms)
-{
-	static uint32_t token = 1;
-	apr_got = 0;
-	if (apr_send(svc, port, opcode, token++, payload, len))
-		return -1;
-	for (unsigned t = 0; t < ms && !apr_got; t += 5)
-		adsp_link_poll(5);
-	return apr_got ? 0 : -1;
-}
-
 static int cmd_apr(void)
 {
 	uint32_t v;
@@ -802,42 +727,20 @@ static int cmd_apr(void)
 	}
 	if (adsp_link_init())
 		return 1;
-	adsp_link_want(APR_CHAN, apr_rx);
-	for (int t = 0; t < 1000 && !adsp_link_is_open(APR_CHAN); t++)
+	q6_start(NULL);
+	for (int t = 0; t < 1000 && !q6_open(); t++)
 		adsp_link_poll(10);
 	adsp_link_poll(200);	/* the other channels' opens, and intents */
 	adsp_link_list();
-	if (!adsp_link_is_open(APR_CHAN)) {
+	if (!q6_open()) {
 		printf("apr: channel %s not open in 10 s\n", APR_CHAN);
 		return 1;
 	}
-	int ready = 0;
-	for (int t = 0; t < 50 && !ready; t++) {
-		if (apr_call(APR_SVC_CORE, 0, AVCS_GET_STATE, NULL, 0, 500) == 0 && apr_rsp_opcode == AVCS_GET_STATE_RSP &&
-		    apr_rsp_len >= 4) {
-			memcpy(&v, apr_rsp, 4);
-			printf("apr: audio core state %u%s\n", v, v == 1 ? " (ready)" : "");
-			ready = v == 1;
-		}
-		if (!ready)
-			adsp_link_poll(200);
-	}
-	if (!ready) {
+	if (!q6_core_ready(25)) {
 		printf("apr: audio core not ready\n");
 		return 1;
 	}
-	if (apr_call(APR_SVC_CORE, 0, AVCS_GET_VERSIONS, NULL, 0, 1000) == 0 && apr_rsp_opcode == AVCS_GET_VERSIONS_RSP &&
-	    apr_rsp_len >= 4) {
-		uint32_t n;
-		memcpy(&n, apr_rsp, 4);
-		printf("apr: %u services:", n);
-		for (uint32_t i = 0; i < n && 4 + 8 * i + 8 <= apr_rsp_len; i++) {
-			uint32_t sv[2];
-			memcpy(sv, apr_rsp + 4 + 8 * i, 8);
-			printf(" %#x v%u", sv[0], sv[1]);
-		}
-		printf("\n");
-	}
+	q6_versions();
 	return 0;
 }
 
@@ -889,28 +792,10 @@ static int cmd_stop(void)
 	return rc || r1 ? 1 : 0;
 }
 
-static int apr_core_ready(unsigned tries)
-{
-	uint32_t v;
-	for (unsigned t = 0; t < tries; t++) {
-		if (apr_call(APR_SVC_CORE, 0, AVCS_GET_STATE, NULL, 0, 500) == 0 && apr_rsp_opcode == AVCS_GET_STATE_RSP &&
-		    apr_rsp_len >= 4) {
-			memcpy(&v, apr_rsp, 4);
-			printf("[%6llu] apr: audio core state %u%s\n", (unsigned long long)adsp_link_ms(), v,
-			       v == 1 ? " (ready)" : "");
-			if (v == 1)
-				return 1;
-		}
-		adsp_link_poll(500);
-		smp2p_service();
-	}
-	return 0;
-}
-
 static void on_signal(int sig)
 {
 	printf("run: signal %d\n", sig);
-	exit(1);	/* atexit: dsp_smmu_shutdown */
+	exit(1);	/* atexit: q6_teardown, then dsp_smmu_shutdown */
 }
 
 /*
@@ -966,13 +851,23 @@ static void write_socinfo(void)
 	       pname ? pname : "?", pver, sub, sname);
 }
 
-/* stock DT: fastrpc compute banks 10-12 for the ADSP */
-static const uint16_t dsp_sids[] = { 0x1003, 0x1004, 0x1005 };
+/* stock DT: fastrpc compute banks 10-12 for the ADSP, and the audio ion stream (buffers for ASM) */
+static const uint16_t dsp_sids[] = { 0x1003, 0x1004, 0x1005, 0x1001 };
+
+/* while we wait for the DSP: its links, SSR, the sensors PD's file server, SMMU faults */
+static void run_idle(void)
+{
+	adsp_link_poll(5);
+	smp2p_service();
+	frpc_poll();
+	dsp_smmu_check();
+}
 
 static int cmd_run(unsigned secs)
 {
 	uint32_t v = 0;
-	int want_root = getenv("AUDIOD_ROOTPD") != NULL, sns = 0, root = 0;
+	int want_root = getenv("AUDIOD_ROOTPD") != NULL, sns = 0, root = 0, toned = 0;
+	unsigned tone = getenv("AUDIOD_TONE") ? (unsigned)atoi(getenv("AUDIOD_TONE")) : 0;
 	smp2p_in_value("slave-kernel", &v);
 	if (v & 1) {
 		printf("run: the DSP crashed earlier:\n");
@@ -983,9 +878,10 @@ static int cmd_run(unsigned secs)
 	}
 	write_socinfo();
 	/* the DSP's fastrpc streams get their page-table bank before it boots */
-	if (dsp_smmu_init(dsp_sids, 3))
+	if (dsp_smmu_init(dsp_sids, 4))
 		return 1;
 	atexit(dsp_smmu_shutdown);
+	atexit(q6_teardown);	/* runs first: the stream stops before its memory goes */
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 	signal(SIGHUP, on_signal);
@@ -995,7 +891,7 @@ static int cmd_run(unsigned secs)
 	if (adsp_link_init())
 		return 1;
 	qrtr_adsp_start();
-	adsp_link_want(APR_CHAN, apr_rx);
+	q6_start(run_idle);
 	if (frpc_start())
 		return 1;
 	int core = 0, listed = 0;
@@ -1019,20 +915,14 @@ static int cmd_run(unsigned secs)
 			adsp_link_list();
 			listed = 1;
 		}
-		if (!core && adsp_link_is_open(APR_CHAN)) {
-			core = apr_core_ready(20) ? 1 : -1;
-			if (core > 0 && apr_call(APR_SVC_CORE, 0, AVCS_GET_VERSIONS, NULL, 0, 1000) == 0 &&
-			    apr_rsp_opcode == AVCS_GET_VERSIONS_RSP && apr_rsp_len >= 4) {
-				uint32_t n;
-				memcpy(&n, apr_rsp, 4);
-				printf("apr: %u services:", n);
-				for (uint32_t i = 0; i < n && 4 + 8 * i + 8 <= apr_rsp_len; i++) {
-					uint32_t sv[2];
-					memcpy(sv, apr_rsp + 4 + 8 * i, 8);
-					printf(" %#x v%u", sv[0], sv[1]);
-				}
-				printf("\n");
-			}
+		if (!core && q6_open()) {
+			core = q6_core_ready(20) ? 1 : -1;
+			if (core > 0)
+				q6_versions();
+		}
+		/* a tone once the core is up and the sensors PD has been served for a few seconds */
+		if (tone && !toned && core > 0 && sns && adsp_link_ms() > 15000) {
+			toned = q6_tone(tone, 1000, -20) ? -1 : 1;
 		}
 	}
 	adsp_link_list();
@@ -1040,6 +930,8 @@ static int cmd_run(unsigned secs)
 	       (unsigned long long)adsp_link_ms(), secs, dsp_state, qrtr_adsp_up() ? "up" : "silent",
 	       core > 0 ? "ready" : core < 0 ? "NOT ready" : "not asked", sns > 0 ? "attached" : sns < 0 ? "NOT attached" : "-",
 	       frpc_calls());
+	if (tone)
+		printf("run: tone %s\n", toned > 0 ? "played" : toned < 0 ? "FAILED" : "not tried");
 	return 0;
 }
 
