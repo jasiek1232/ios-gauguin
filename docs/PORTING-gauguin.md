@@ -808,6 +808,15 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      runs `audiod serve` and retries once if it exits within 2 minutes. Off: `touch /var/local/audiod.off`.
      Undo: copy launchd.plist.pre-audiod back over launchd.plist. Tested with a reboot (ufs124 boot,
      2026-12-21): launchd ran it, "try 1", -5 dB, DSP ready, "serve: ready", about a minute after boot.
+   - **Saved before the user formatted userdata (2026-12-21).** userdata holds the iOS root, so the
+     install must be redone. Local copies (gitignored) in `research/phone-save-2026-12-21/` (SHA256SUMS):
+     `var-local.tar` (all of /var/local except wlan.conf: firmware copies, sensors registry the DSP wrote,
+     SweetHaptics.driver.v1-v7, logs, sweethaptics.conf, coreaudio prefs backup, MobileGestalt backups),
+     `system-ours.tar` (/usr/local, the patched launchd.plist and its .pre-audiod/.pre-wland, the installed
+     SweetHaptics.driver), `prefs.tar` (MobileGestalt cache, com.apple.coreaudio.plist). After the
+     reinstall: put back /var/local, /usr/local and the plug-in, then rebuild launchd.plist from the new
+     install's own copy with launchd-add-wland.py and launchd-add-audiod.py (not the saved one, if the
+     install changed). The Wi-Fi network has to be entered again.
      - One DSP restart (run 12, right after the previous run's exit stop) never reached ready in 30 s
        (state 0); the next run booted it normally. Intermittent.
      - **Phone reset**: after a run that left the DSP up with the audio PD (no listener, streams faulting),
