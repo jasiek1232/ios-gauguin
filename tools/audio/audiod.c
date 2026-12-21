@@ -11,13 +11,13 @@
  *                      log for SECS (default 120), and the crash reason if it fails
  *   audiod serve       as run, until killed: play what the SweetHaptics plug-in's "Speaker" device
  *                      writes to /var/tmp/sweetaudio.pcm through the speaker amp (AUDIOD_SPK, default
- *                      -30 dB, capped at -10 dB); the port and amp run only while samples come
+ *                      -5 dB, capped at -5 dB); the port and amp run only while samples come
  *   audiod reason      the DSP's crash reason (SMEM item 423, the DT's qcom,smem-id)
  *   audiod apr         GLINK to the DSP, its APR channel, the audio core's state and service versions
  *   AUDIOD_TONE=SECS audiod run ...: also play a 1 kHz tone at -20 dBFS into the speaker port (TERT TDM),
  *                      amps untouched, TDM pins not muxed: the DSP plays into its own port (q6.c)
  *   AUDIOD_SPK=DB      with AUDIOD_TONE: mux the TERT TDM pins and drive the speaker amp (0x40, no DSP)
- *                      at digital volume DB (capped at -10 dB), analog gain at its lowest
+ *                      at digital volume DB (capped at -5 dB), analog gain at its lowest
  *   AUDIOD_NOHEAP=1    create the audio PD without its 3 MiB remote heap (nothing hyp-assigned)
  *   AUDIOD_KEEP=1      leave the DSP running at exit (its remote heap then stays with it)
  *
@@ -296,10 +296,12 @@ static int cmd_amp(void)
  * gpio72 SCLK, gpio74 WS (mi2s_2 = 1, 8 mA, no pull, output-high), gpio73 data out (mi2s_2 = 1),
  * gpio60 data in (mi2s_2 = 3); asleep: GPIO, 2 mA, pull-down, input. The amp is the right channel
  * (cirrus,right-channel-amp): slot 1. No speaker protection: digital volume capped at SPK_MAX_DB
- * and the analog gain at its lowest.
+ * and the analog gain at its lowest. -5 dB is the user's pick (2026-12-21): -30 and -20 dB were
+ * too quiet for a ringtone. With no thermal or excursion protection, long loud playback can still
+ * hurt the speaker.
  */
 #define SPK_ADDR	0x40u
-#define SPK_MAX_DB	(-10)
+#define SPK_MAX_DB	(-5)
 #define SPK_GAIN	0
 static int spk_db = -40;
 
@@ -1206,7 +1208,7 @@ static int cmd_run(unsigned secs, bool serve)
 	if (serve)
 		tone = 0;
 	if ((tone || serve) && (getenv("AUDIOD_SPK") || serve)) {
-		spk_db = getenv("AUDIOD_SPK") ? atoi(getenv("AUDIOD_SPK")) : -30;
+		spk_db = getenv("AUDIOD_SPK") ? atoi(getenv("AUDIOD_SPK")) : SPK_MAX_DB;
 		if (spk_db > SPK_MAX_DB)
 			spk_db = SPK_MAX_DB;
 		printf("run: %s goes to the speaker amp, digital volume %d dB (cap %d), gain %d\n",
