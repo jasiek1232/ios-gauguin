@@ -787,7 +787,19 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
      `sweethaptics.conf` leaves it out. Result: "Route change reason: rnwd", vdef = `pap -> pspk` (Speaker),
      vhaw on Hawking, vzzz still on Actuator. Other DeviceFactory UIDs: Codec, Baseband Voice, USB Audio
      Output, USB IDAM, Voice, Reference, Speaker, AppleSongbirdDSP, PuffinInput/Output, Actuator, AOP Audio-1,
-     DigitalMic/Mic/Digital Mic, Hawking, Halogen. Not yet heard: needs a ringtone test with audiod serve.
+     DigitalMic/Mic/Digital Mic, Hawking, Halogen.
+   - **Sound, step 4: heard (2026-12-21).** The user heard a ringtone preview (Settings -> Sounds) through
+     the speaker, iOS -> SweetHaptics Speaker -> FIFO -> `audiod serve` -> DSP -> CS35L41: "very quietly" at
+     -30 dB; still too quiet at -20 dB (session: 286720 frames in, 0 dropped). The user picked **-5 dB**,
+     now the cap and serve's default (commit 34bde39; SPK_MAX_DB was -10). No speaker protection yet, so
+     long loud playback is at the user's risk. Notes:
+     - `audiod serve` is started by hand after each boot:
+       `nohup /usr/local/bin/audiod serve > /var/local/audiod-serve.log 2>&1 < /dev/null &` (pid in
+       `/var/local/audiod.pid`). A launchd job needs the user's OK.
+     - Restarting it right after a stop can fail ("adsp: no ready in 30 s", DSP state 0): wait about a
+       minute between stop and start, or retry.
+     - The phone's toybox grep has no `\|`: use `grep -e A -e B`.
+     - Previous binary `/var/local/audiod.prev`.
      - One DSP restart (run 12, right after the previous run's exit stop) never reached ready in 30 s
        (state 0); the next run booted it normally. Intermittent.
      - **Phone reset**: after a run that left the DSP up with the audio PD (no listener, streams faulting),
