@@ -800,6 +800,13 @@ Items not tied to the SoC (AMFI, sandbox, HFS, BearSSL, the launchd tweaks, the 
        minute between stop and start, or retry.
      - The phone's toybox grep has no `\|`: use `grep -e A -e B`.
      - Previous binary `/var/local/audiod.prev`.
+   - **Sound at boot (2026-12-21, user's OK):** launchd job `org.sweet.audiod` runs `/bin/sh
+     /usr/local/bin/audiod-boot.sh` (tools/audio/audiod-boot.sh) as root, added to
+     /System/Library/xpc/launchd.plist with tools/launchd-add-audiod.py (original kept on the phone as
+     launchd.plist.pre-audiod; launchd.plist.pre-wland is the one before Wi-Fi). The script waits 30 s
+     (keeps the DSP's SMMU setup clear of wland's), keeps the last boot's log as audiod-serve.log.prev,
+     runs `audiod serve` and retries once if it exits within 2 minutes. Off: `touch /var/local/audiod.off`.
+     Undo: copy launchd.plist.pre-audiod back over launchd.plist. Not yet tested with a reboot.
      - One DSP restart (run 12, right after the previous run's exit stop) never reached ready in 30 s
        (state 0); the next run booted it normally. Intermittent.
      - **Phone reset**: after a run that left the DSP up with the audio PD (no listener, streams faulting),
